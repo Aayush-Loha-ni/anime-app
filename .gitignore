@@ -8,8 +8,10 @@ dataset/
 videos/
 images/
 voice/
-voice_user/
 music/
+# voice_user/ is deliberately TRACKED: the .m4a is the live XTTS reference
+# (cosy-server/server.py) and cannot be regenerated.
+voice_user/*.wav
 characters/pages/
 characters/sheets/
 characters/references/
