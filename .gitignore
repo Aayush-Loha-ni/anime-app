@@ -1,0 +1,43 @@
+# Heavy envs / binaries (regenerable, GB-scale)
+_training/
+_models/
+_temp/
+dataset/
+
+# Rendered + derived media
+videos/
+images/
+voice/
+voice_user/
+music/
+characters/pages/
+characters/sheets/
+characters/references/
+sfx/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Run state (rewritten every render)
+progress_live.json
+quality_log.json
+cost_log.json
+perf_log.json
+analytics_learning_log.json
+tuning_ledger.json
+tuning_proposals.json
+issues.json
+render.lock
+render.pid
+render_chapter
+render_crash.log
+.supervisor_crash_seen
+
+# Manual shell-redirect logs
+*.log
+*.err
+
+# OS
+Thumbs.db
+desktop.ini

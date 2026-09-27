@@ -1,0 +1,8 @@
+TTS voice licenses (studio shipping rules):
+
+1. Fun-CosyVoice3-0.5B (FunAudioLLM) — Apache 2.0. COMMERCIAL-SAFE.
+   Used for: everything (single user-voice narrator clone).
+   Reference: user's own recording (cosy-server/ref.json) — own voice,
+   no third-party consent issues.
+   Chatterbox / F5-TTS / Kokoro paths were DELETED 2026-09-17 along
+   with their servers, venvs and refs. This file stays as the record.

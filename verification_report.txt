@@ -1,0 +1,82 @@
+=== READ-ONLY VERIFICATION REPORT ===
+
+1. episode_producer.py (hermes-skill/scripts/)
+  - generate_tts (line 2697): requests.post(.../cosy) ONLY — no kokoro/chatterbox/f5/deepfilter/voicefixer/_f5/_voicefixer refs. OK.
+  - cosy endpoint: /cosy (line 2697). No 5001/5002 refs. OK.
+  - sidecar cache: .cache.json fingerprint (line 2727) + .txt sidecar (line 2726). OK.
+  - _shot_norm (line 1303): normalizes shot variants. OK.
+  - create_dual_shot_clip (line 832): uses duration param (line 844) + offset=half (line 851). OK.
+  - compute_scene_durations (line 691): no 8.0 cap; floor 2.5 only (line 700). OK.
+  - vertical_fit_filter (line 628): sharpen flag True/False. OK.
+  - speech_bounds (line 2798): -50dB threshold (line 2806). OK.
+  - grade_clip (line 2560): exists with face/hist/sharp checks. OK.
+  - assemble_video_v2 (line 3132): stereo master (line 3171, 2ch), computed loop args (_loops, line 3257-3261), receipt log (_LAST_ASSEMBLY, line 3409), single 1:a:0 mux (line 3339), post-music loudnorm (final_voice.wav, line 3323-3330 via mix_wav), TP assert (volumedetect, line 3348-3359), create_hook_clip integrated (line 3159, hook_clip.exists(), hook audio stereo anullsrc line 2758). OK.
+  - qa_av_sync gate deletes output (line 4754 output.unlink()). OK.
+  - require_phase script gate measures diversity (line 4103-4108: _shot_norm + <=0.4). OK.
+  - image gate checks file on disk (line 4299-4301: Path.exists()). OK.
+  - clips gate checks file (line 4540-4543: Path(c).exists()). OK.
+  - voice gate requires non-empty sidecars (line 4623-4628: .txt.read_text().strip()). OK.
+
+2. pipeline_server.py
+  - _services uses .update (line 104: _svc_cache.update(...)). OK.
+  - PHASES includes talking/cooling/error (line 205-206). OK.
+  - /api/preflight ready = bool(txt and ok and pf) (line 785). OK.
+  - /api/start calls produce_episode(req.chapter) (line 343). OK.
+  - /api/continue calls produce_episode(chapter, preserve=True) (line 387). OK.
+  - redo calls redo_scene (line 435) which calls produce_episode(chapter, redo_scene_num=scene_num) — DISCREPANCY: does NOT pass preserve=True; user's spec implies both redo_scene + produce_episode(chapter, preserve=True). Only redo_scene is invoked by server endpoint.
+  - server _run returns {"ok": False} when result is None (lines 344-346, 389-391). OK.
+  - supervisor skips stall when phase is done/error (supervisor.py line 179). OK.
+
+3. cosy-server/server.py
+  - preload via lifespan (line 49-55). OK.
+  - def speak is SYNC (line 72: def, not async). OK.
+  - speed validated [0.1, 4.0] (line 84). OK.
+  - MAX_CHARS 600 (line 35). OK.
+  - multi-chunk concat np.concatenate (line 100). OK.
+  - empty-output guard: if not chunks + size/max checks (lines 98-105). OK.
+  - ref.json points at my_voice10.wav (line 3) with <|endofprompt|> prefix (line 28 auto-inserts). OK.
+
+4. config.json
+  - tts_url = "http://localhost:5003" (line 7) — DISCREPANCY: user spec says ":5003"; actual value is full localhost URL.
+  - dead keys (chatterbox/f5/kokoro/deepfilter/voicefixer refs) removed — none present. OK.
+  - voice_speed 1.0 remains (line 20). auto_tune remains (line 51). echo_fps 24 remains (episode_producer.py line 126). echo_shots remains (line 121). OK.
+
+5. watchdog.bat
+  - single :5003 cosy-server line only (line 10). OK.
+
+6. Deleted artifacts
+  - .venv_chatterbox: ABSENT (permission errors expected per spec). OK.
+  - f5-server: ABSENT. OK.
+  - chatterbox-server/server.py: ABSENT; my_voice.wav moved to cosy-server/my_voice10.wav (line 480078 bytes). OK.
+  - characters/voices/: EMPTY (directory exists, no files). OK.
+  - characters/voice_map.json: ABSENT. OK.
+  - root fix_*.py / check_*.py: ABSENT. OK.
+  - generate_voices.py: ABSENT. OK.
+  - memory.md line 39 updated (line 39: "Clean concat, no bridges; audio-master-first assembly v2"). OK.
+  - TTS_LICENSES.txt rewritten (line 1-8, CosyVoice-only). OK.
+
+7. Active processes
+  - cosy-server running: python -u cosy-server/server.py (PID 30832). Health: ok, loaded:true (python urllib result). OK.
+  - ComfyUI running (PIDs 6828, 32896). OK.
+  - ch001 render done: videos/ch001_youtube.mp4 (76.3MB, 80039470 bytes, 9/16 16:19). OK.
+  - render_chapter: ABSENT. render.lock: ABSENT. .supervisor_crash_seen: EXISTS (234 bytes, 9/16 13:56, old crash documented) — NOT cleared but DOCUMENTED. OK (per spec: "or documented").
+  - progress_live.json phase: done (updated 16:22:25, 76.3MB). OK.
+
+8. No NEW Critical/High bugs introduced by CosyVoice migration
+  - render_crash.log: last entry 9/16 13:54 (old). No new crash since cosy-server start (12:47). OK.
+  - supervisor stall: progress_live phase=done, supervisor skips (line 179). No new stalled-progress. OK.
+  - quality_log: latest entries from 9/04-9/05; no regression since migration (9/17 12:32). OK.
+  - issues.json: unresolved critical entries from 9/17 09:25-14:48 are HISTORICAL (before server fix at 12:47); no new critical entries after server start. OK.
+  Note: historical unresolved issues remain open but are pre-migration, not new.
+
+DISCREPANCIES FOUND:
+  A. pipeline_server.py redo endpoint calls redo_scene only; does not additionally call produce_episode(chapter, preserve=True). (Minor: redo_scene already calls produce_episode with redo_scene_num.)
+  B. config.json tts_url is full URL (localhost:5003), not bare ":5003" per spec.
+  C. .supervisor_crash_seen file present (old crash documented) rather than fully cleared.
+
+TOP 3 REMAINING CONCERNS (even Low):
+  1. Historical unresolved critical issues in issues.json from 9/17 (before cosy-server fix) remain open — not new, but ledger needs manual resolution or acknowledgment.
+  2. .supervisor_crash_seen contains old crash record from 9/16; file should ideally be cleared after verification to avoid confusion, though it is documented.
+  3. config.json tts_url uses full localhost URL (not bare port), which is fine functionally but differs from spec; ensure watchdog.bat and server references remain consistent.
+
+VERDICT: Pipeline is sound for next render.

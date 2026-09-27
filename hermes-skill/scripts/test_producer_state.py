@@ -1,0 +1,307 @@
+﻿import io
+import json
+import wave
+import multiprocessing
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import episode_producer as ep
+
+
+TEMP_ROOT = Path(tempfile.gettempdir())
+
+
+def attempt_lock(root, queue):
+    ep.ROOT = Path(root)
+    try:
+        with ep._render_ownership():
+            queue.put(True)
+    except (OSError, RuntimeError):
+        queue.put(False)
+
+
+class ProducerStateTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=TEMP_ROOT)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = dict(ep.CONFIG)
+        for key, folder in (("images_dir", "images"), ("output_dir", "videos"),
+                            ("chapters_dir", "chapters"), ("scenes_dir", "scenes")):
+            path = self.root / folder
+            path.mkdir()
+            self.config[key] = str(path)
+        for folder in ("voice", "_temp", "cosy-server"):
+            (self.root / folder).mkdir()
+        self.ref = self.root / "reference.wav"
+        self.ref.write_bytes(b"reference one")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(16000)
+            f.writeframes(b"\x00\x04" * 16000)
+        self.mock_wav = buf.getvalue()
+        (self.root / "cosy-server" / "ref.json").write_text(
+            json.dumps({"wav": str(self.ref), "text": "reference words"}), encoding="utf-8")
+        for name, value in (("ROOT", self.root), ("CONFIG", self.config),
+                            ("LIVE_PROGRESS", self.root / "progress_live.json"),
+                            ("STOP_FILE", self.root / "stop.requested"),
+                            ("RENDER_PID", self.root / "render.pid")):
+            patcher = patch.object(ep, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name in ("_keep_awake_on", "_keep_awake_off"):
+            patcher = patch.object(ep, name)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_tts_speed_and_reference_content_invalidate_cache(self):
+        output = self.root / "voice" / "ch001_s01.wav"
+        response = Mock(status_code=200, content=self.mock_wav)
+        with patch("requests.post", return_value=response) as post, \
+                patch.object(ep, "check_tts_server", return_value=True), \
+                patch.object(ep.subprocess, "run", return_value=Mock(returncode=1)):
+            self.assertTrue(ep.generate_tts("Spoken words", output))
+            self.assertEqual(output.read_bytes(), self.mock_wav)
+            self.assertEqual(output.with_suffix(".txt").read_text(), "Spoken words")
+            self.assertTrue(ep.generate_tts("Spoken words", output))
+            self.assertEqual(post.call_count, 1)
+            self.config["voice_speed"] = 1.25
+            self.assertTrue(ep.generate_tts("Spoken words", output))
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args.kwargs["json"]["speed"], 1.25)
+            self.ref.write_bytes(b"reference two")
+            self.assertTrue(ep.generate_tts("Spoken words", output))
+            self.assertEqual(post.call_count, 3)
+
+    def test_tts_health_accepts_xtts_reference_path(self):
+        health = {"status": "ok", "loaded": True,
+                  "reference": str(self.root / "voice_user" / "rec.m4a")}
+        with patch.object(ep, "http_get", return_value=health):
+            self.assertTrue(ep.check_tts_server())
+            self.assertTrue(ep.check_voice_servers())
+        with patch.object(ep, "http_get",
+                          return_value={"status": "ok", "loaded": False}):
+            self.assertFalse(ep.check_tts_server())
+
+    def test_lock_excludes_threads_and_processes(self):
+        results = []
+        def contender():
+            try:
+                with ep._render_ownership():
+                    results.append(True)
+            except (OSError, RuntimeError):
+                results.append(False)
+        ctx = multiprocessing.get_context("spawn")
+        queue = ctx.Queue()
+        self.addCleanup(queue.close)
+        with ep._render_ownership():
+            thread = threading.Thread(target=contender)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [False])
+            process = ctx.Process(target=attempt_lock, args=(str(self.root), queue))
+            process.start()
+            process.join(15)
+            if process.is_alive():
+                process.terminate()
+                process.join()
+                self.fail("lock contender hung")
+            self.assertEqual(process.exitcode, 0)
+            self.assertFalse(queue.get(timeout=2))
+            self.assertEqual((self.root / "render.lock").read_text(), str(os.getpid()))
+        with ep._render_ownership():
+            pass
+        self.assertTrue((self.root / "render.lock").exists())
+
+    def test_stop_at_entry_is_not_cleared(self):
+        ep.STOP_FILE.touch()
+        with patch.object(ep, "ensure_services") as services, \
+                patch.object(ep, "_produce_inner") as inner:
+            self.assertIsNone(ep.produce_episode(1))
+        services.assert_not_called()
+        inner.assert_not_called()
+        self.assertTrue(ep.STOP_FILE.exists())
+        self.assertIsNone(ep._PROGRESS_OWNER)
+
+
+    def test_progress_monitoring_cannot_write_without_ownership(self):
+        monitoring = threading.Thread(target=ep.log, args=("poll",))
+        monitoring.start()
+        monitoring.join(5)
+        self.assertFalse(monitoring.is_alive())
+        self.assertFalse(ep.LIVE_PROGRESS.exists())
+        with ep._render_ownership():
+            ep._PROGRESS_OWNER = (os.getpid(), threading.get_ident())
+            ep.log("owned")
+            self.assertTrue(ep.LIVE_PROGRESS.exists())
+            stamp = json.loads(ep.LIVE_PROGRESS.read_text(encoding="utf-8"))
+            self.assertIn("owned", stamp["log"][0])
+            ep.set_progress("images", 1, 4, "Scene 2")
+            stamp = json.loads(ep.LIVE_PROGRESS.read_text(encoding="utf-8"))
+            self.assertEqual(stamp["phase"], "images")
+            self.assertGreater(stamp["heartbeat"], 0)
+            leftovers = list(ep.LIVE_PROGRESS.parent.glob("progress_live.json.*tmp"))
+            self.assertEqual(leftovers, [])
+
+    def test_redo_pinned_scene_refused_and_cache_kept(self):
+        still = self.root / "images" / "ch001_s02_a.png"
+        still.write_bytes(b"pinned frame")
+        (self.root / "pinned.json").write_text(
+            json.dumps({"ch001": {"2": {"still": str(still), "note": "keep"}}}),
+            encoding="utf-8")
+        scenes = [{"scene_number": 1}, {"scene_number": 2}]
+        with self.assertRaises(ValueError):
+            ep._invalidate_scene(1, 2, scenes, ep._chapter_pins(1))
+        self.assertTrue(still.exists())
+        with patch.object(ep, "produce_episode") as produce:
+            ep.redo_scene(1, 2)
+        produce.assert_called_once_with(1, redo_scene_num=2)
+
+    def test_redo_unpinned_scene_invalidates_only_that_scene(self):
+        images = self.root / "images"
+        (images / "ch001_s02_a.png").write_bytes(b"old still")
+        (images / "ch001_s03_a.png").write_bytes(b"other still")
+        (self.root / "voice" / "ch001_s02.wav").write_bytes(b"old voice")
+        scenes = [{"scene_number": 1}, {"scene_number": 2}, {"scene_number": 3}]
+        ep._invalidate_scene(1, 2, scenes, {})
+        self.assertFalse((images / "ch001_s02_a.png").exists())
+        self.assertFalse((self.root / "voice" / "ch001_s02.wav").exists())
+        self.assertTrue((images / "ch001_s03_a.png").exists())
+
+    def test_fresh_run_preserves_pinned_and_final_videos(self):
+        images = self.root / "images"
+        pinned = images / "ch001_s02_a.png"
+        pinned.write_bytes(b"pinned")
+        unpinned = images / "ch001_s03_a.png"
+        unpinned.write_bytes(b"unpinned")
+        final = self.root / "videos" / "ch001_youtube.mp4"
+        final.write_bytes(b"last good episode")
+        versioned = self.root / "videos" / "ch001_youtube.v1.mp4"
+        versioned.write_bytes(b"versioned")
+        (self.root / "pinned.json").write_text(
+            json.dumps({"ch001": {"2": {"still": str(pinned), "note": "keep"}}}),
+            encoding="utf-8")
+        with patch.object(ep, "_PROGRESS_OWNER", (os.getpid(), threading.get_ident())):
+            ep.clean_chapter(1)
+        self.assertTrue(pinned.exists())
+        self.assertFalse(unpinned.exists())
+        self.assertTrue(final.exists())
+        self.assertTrue(versioned.exists())
+
+    def test_fresh_run_invalidates_tts_cache_on_config_change(self):
+        output = self.root / "voice" / "ch001_s01.wav"
+        response = Mock(status_code=200, content=self.mock_wav)
+        with patch("requests.post", return_value=response) as post, \
+                patch.object(ep, "check_tts_server", return_value=True), \
+                patch.object(ep.subprocess, "run", return_value=Mock(returncode=1)):
+            ep.generate_tts("Spoken words", output)
+            ep.generate_tts("Different words", output)
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(output.with_suffix(".txt").read_text(), "Different words")
+
+    def test_assembly_failure_preserves_last_good_deliverable(self):
+        final = self.root / "videos" / "ch001_youtube.mp4"
+        final.write_bytes(b"current episode")
+        with patch.object(ep, "_PROGRESS_OWNER", (os.getpid(), threading.get_ident())), \
+                patch.object(ep, "log"):
+            ep._save_last_good(final)
+        backup = self.root / "last_good" / "ch001_youtube.mp4"
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_bytes(), b"current episode")
+        self.assertTrue(final.exists())
+
+    def test_echo_fingerprint_invalidates_on_audio_change(self):
+        aud = self.root / "voice" / "ch001_s01.wav"
+        aud.write_bytes(b"voice take one")
+        still = self.root / "images" / "ch001_s01_c.png"
+        still.write_bytes(b"face still")
+        echo = self.root / "images" / "ch001_echo01.mp4"
+        echo.write_bytes(b"lips")
+        fingerprint = {"text": "spoken", "audio": ep._file_fingerprint(aud)}
+        echo.with_suffix(".cache.json").write_text(json.dumps(fingerprint), encoding="utf-8")
+        self.assertTrue(ep._cache_matches(echo, dict(fingerprint, text="spoken")))
+        self.assertFalse(ep._cache_matches(echo, dict(fingerprint, text="revised")))
+        changed = self.root / "voice" / "ch001_s01.wav"
+        changed.write_bytes(b"voice take two")
+        self.assertFalse(ep._cache_matches(echo, dict(fingerprint, audio=ep._file_fingerprint(changed))))
+
+
+    def test_produce_episode_lifecycle_and_error_recovery(self):
+        output = self.root / "videos" / "ch001_youtube.mp4"
+        with patch.object(ep, "ensure_services", return_value=(True, {})), \
+                patch.object(ep, "_produce_inner") as inner:
+            inner.return_value = output
+            self.assertEqual(ep.produce_episode(1), output)
+            self.assertTrue((self.root / "render.lock").read_text() == "")
+            self.assertIsNone(ep._PROGRESS_OWNER)
+            self.assertEqual(ep._RUN_T0["t"], 0.0)
+            self.assertEqual(ep._PHASE_T0, {})
+            inner.assert_called_once_with(1, preserve=False, redo_scene_num=None)
+            inner.side_effect = RuntimeError("boom")
+            with self.assertRaises(RuntimeError):
+                ep.produce_episode(1)
+            self.assertEqual(inner.call_count, 2)
+        self.assertFalse(ep._run_lock_held())
+        self.assertFalse(ep.RENDER_PID.exists())
+        self.assertTrue(ep.LIVE_PROGRESS.exists())
+        self.assertEqual(json.loads(ep.LIVE_PROGRESS.read_text(encoding="utf-8"))["phase"], "error")
+
+    def test_preflight_failure_loses_no_cache(self):
+        (self.root / "chapters" / "ch001.txt").write_text("story", encoding="utf-8")
+        still = self.root / "images" / "ch001_s01_a.png"
+        still.write_bytes(b"cached frame")
+        with patch.object(ep, "ensure_services", return_value=(True, {})), \
+                patch.object(ep, "preflight", return_value=False), \
+                patch.object(ep, "clean_chapter") as clean:
+            self.assertIsNone(ep.produce_episode(1))
+        clean.assert_not_called()
+        self.assertTrue(still.exists())
+
+
+    def test_closeup_prompt_bans_torso_and_face_locks(self):
+        scene = {"scene_number": 1, "shot_size": "close-up",
+                 "image_prompt": "edvyn in street", "characters": ["edvyn_crael"],
+                 "negative_prompt": "", "narration": "he steps forward",
+                 "dialogue": "", "stages": [], "pose": ""}
+        captured = {}
+
+        def fake_post(url, payload, timeout=None):
+            captured["wf"] = payload["prompt"]
+            raise RuntimeError("capture-only")
+
+        with patch.object(ep, "http_post_json", side_effect=fake_post), \
+                patch.object(ep, "props_for_scene", return_value=[]), \
+                patch.object(ep, "pose_for_scene", return_value=""):
+            try:
+                ep.generate_image(scene, 0, 1)
+            except RuntimeError:
+                pass
+
+        pos = captured["wf"]["2"]["inputs"]["prompt"].lower()
+        neg = captured["wf"]["2"]["inputs"]["negative_prompt"].lower()
+        self.assertIn("face fills most of frame", pos)
+        self.assertNotIn("upper body portrait", pos)
+        self.assertIn("torso shot", neg)
+        self.assertIn("waist-up crop", neg)
+
+    def test_still_cache_requires_sidecar(self):
+        still = self.root / "images" / "ch001_s01_a.png"
+        still.write_bytes(b"still")
+        scene = {"image_prompt": "x", "shot_size": "close-up"}
+        self.assertFalse(ep._still_cache_valid(still, scene))
+        sidecar = still.with_suffix(".cache.json")
+        sidecar.write_text(json.dumps(ep._visual_fingerprint(scene, still_path=still)),
+                           encoding="utf-8")
+        self.assertTrue(ep._still_cache_valid(still, scene))
+        self.assertIn("framing", ep._visual_fingerprint(scene))
+
+
+if __name__ == "__main__":
+    unittest.main()
