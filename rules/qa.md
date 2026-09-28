@@ -33,8 +33,9 @@
 
 ## Ledger discipline
 
-- Every render appends: quality_log, cost_log, perf_log (cap 200 rows),
-  EDL. Logs are history — never delete to "clean up".
+- Every render appends: quality_log, cost_log (cap 200 rows), EDL.
+  Logs are history — never delete to "clean up". (perf_log was
+  write-only and has been removed.)
 - Every EDL carries an `"assembly"` receipt block: per-scene clip/slot/
   loops/seams + mix/mux return codes + music presence + TP check +
   `qa_av_sync`/`qa_auto_editor` outputs. Unreceipted work is

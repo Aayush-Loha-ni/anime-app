@@ -10,8 +10,8 @@ images/
 voice/
 music/
 # voice_user/ is deliberately TRACKED: the .m4a is the live XTTS reference
-# (cosy-server/server.py) and cannot be regenerated.
-voice_user/*.wav
+# (cosy-server/server.py) and cannot be regenerated. Track the whole dir
+# (176KB) so a re-recorded .wav ref is never silently untracked.
 characters/pages/
 characters/sheets/
 characters/references/
