@@ -1284,5 +1284,359 @@ class QualityTierVisibilityTests(unittest.TestCase):
         self.assertIn("relay_count", body)
 
 
+class ColourConsistencyTests(unittest.TestCase):
+    """Shot-to-shot exposure/tint jump was the largest unaddressed gap: a
+    grep for deflicker / colour-match across all 30 support modules and the
+    producer returned zero hits."""
+
+    W, H, N = 64, 64, 12
+
+    def _clip(self, tmp, name, r, g, b, flicker=0.0):
+        frames = b""
+        for i in range(self.N):
+            k = 1.0 + flicker * ((i % 2) * 2 - 1)
+            frames += bytes((min(255, int(r * k)), min(255, int(g * k)),
+                             min(255, int(b * k)))) * (self.W * self.H)
+        out = tmp / name
+        proc = subprocess.run(
+            [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
+             "-pix_fmt", "rgb24", "-s", f"{self.W}x{self.H}", "-r", "24",
+             "-i", "-", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+             "-pix_fmt", "yuv420p", str(out)],
+            input=frames, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
+        return out
+
+    def test_rgb_stats_measures_actual_colour(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            s = ep.clip_rgb_stats(self._clip(tmp, "g.mp4", 120, 120, 120))
+            self.assertIsNotNone(s)
+            for ch in ("r", "g", "b", "luma"):
+                self.assertAlmostEqual(s[ch], 120, delta=6)
+            warm = ep.clip_rgb_stats(self._clip(tmp, "w.mp4", 150, 110, 80))
+            self.assertGreater(warm["r"], warm["b"] + 40)
+        finally:
+            _rmtree(tmp)
+
+    def test_rgb_stats_returns_none_not_exception(self):
+        self.assertIsNone(ep.clip_rgb_stats(Path("nope.mp4")))
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            junk = tmp / "j.mp4"
+            junk.write_text("not a video")
+            self.assertIsNone(ep.clip_rgb_stats(junk))
+        finally:
+            _rmtree(tmp)
+
+    def test_filter_is_empty_when_clips_agree(self):
+        ref = {"r": 118.0, "g": 118.0, "b": 118.0, "luma": 118.0}
+        self.assertEqual(ep.grade_consistency_filter(ref, dict(ref)), "")
+        self.assertEqual(ep.grade_consistency_filter(None, ref), "")
+        self.assertEqual(ep.grade_consistency_filter(ref, None), "")
+
+    def test_distant_scene_is_refused_not_mangled(self):
+        """A night interior next to a day exterior is a different scene, not
+        exposure drift. Refuse rather than lift it to daylight."""
+        ref = {"r": 118.0, "g": 118.0, "b": 118.0, "luma": 118.0}
+        night = {"r": 20.0, "g": 18.0, "b": 16.0, "luma": 18.0}
+        with self.assertRaises(ValueError):
+            ep.grade_consistency_filter(ref, night)
+
+    def test_tint_gains_average_one(self):
+        """eq already moves the level; gains must be tint-only or the two
+        compound and overshoot."""
+        ref = {"r": 118.0, "g": 118.0, "b": 118.0, "luma": 118.0}
+        cur = {"r": 139.0, "g": 109.0, "b": 89.0, "luma": 115.7}
+        f = ep.grade_consistency_filter(ref, cur)
+        gains = [float(g.split("=")[1])
+                 for g in f.split("colorchannelmixer=")[1].split(":")]
+        self.assertAlmostEqual(sum(gains) / 3, 1.0, delta=0.02)
+        self.assertLess(gains[0], 1.0)     # too red  -> reduce r
+        self.assertGreater(gains[2], 1.0)  # not blue -> raise b
+
+    def test_grading_reduces_tint_error_end_to_end(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            ref_clip = self._clip(tmp, "ref.mp4", 120, 120, 120)
+            warm = self._clip(tmp, "warm.mp4", 145, 108, 82)
+            ref = ep.clip_rgb_stats(ref_clip)
+            before = ep._tint_error(ref, ep.clip_rgb_stats(warm))
+            ok, used, passes, resid = ep.grade_clip_to_reference(
+                warm, tmp / "out.mp4", ref, 320, 240, target_fps=24)
+            self.assertTrue(ok)
+            self.assertGreaterEqual(passes, 1)
+            self.assertTrue(used)
+            after = ep._tint_error(ref, ep.clip_rgb_stats(tmp / "out.mp4"))
+            self.assertLess(after, before,
+                            f"tint error not reduced: {before} -> {after}")
+            self.assertEqual(list(tmp.glob("*.g*.mp4")), [],
+                             "grade temp files left behind")
+        finally:
+            _rmtree(tmp)
+
+    def test_matching_clip_needs_no_pass(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            c = self._clip(tmp, "same.mp4", 120, 120, 120)
+            ok, used, passes, resid = ep.grade_clip_to_reference(
+                c, tmp / "out.mp4", ep.clip_rgb_stats(c), 320, 240, target_fps=24)
+            self.assertTrue(ok)
+            self.assertEqual(passes, 0)
+            self.assertEqual(used, "")
+        finally:
+            _rmtree(tmp)
+
+    def test_deflicker_reduces_temporal_swing(self):
+        """Diffusion video shimmers frame to frame; deflicker rides the
+        encode we already run, so it is free."""
+        import numpy as np
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            flick = self._clip(tmp, "f.mp4", 120, 120, 120, flicker=0.22)
+
+            def swing(p):
+                pr = subprocess.run(
+                    [ep.CONFIG["ffmpeg"], "-v", "error", "-i", str(p), "-vf",
+                     "scale=32:32", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                    capture_output=True)
+                n = len(pr.stdout) // 3072
+                a = np.frombuffer(pr.stdout[:n * 3072], np.uint8).reshape(n, -1)
+                return float(a.mean(axis=1).std())
+
+            ep._apply_clip_grade(flick, tmp / "d.mp4", "", 320, 240)
+            self.assertLess(swing(tmp / "d.mp4"), swing(flick))
+        finally:
+            _rmtree(tmp)
+
+    def test_deflicker_is_configurable_and_defaults_on(self):
+        self.assertTrue(ep._DEFAULTS.get("clip_deflicker", True))
+        self.assertIn("clip_deflicker", ep.CONFIG)
+
+    def test_grade_outcome_recorded_in_receipt(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == "_produce_inner")
+        body = ast.get_source_segment(src, fn)
+        self.assertIn('"colour_grade"', body)
+        self.assertIn("grade_applied", body)
+        self.assertIn("grade_rejected", body)
+
+
+class InterpolationTests(unittest.TestCase):
+    """The gate was `fps < 20` where fps is the OUTPUT rate we ask the
+    encoder for (echo_fps, 24) — so RIFE never ran, ever."""
+
+    def _clip(self, tmp, name, rate, n=12):
+        out = tmp / name
+        proc = subprocess.run(
+            [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
+             "-pix_fmt", "rgb24", "-s", "64x64", "-r", str(rate), "-i", "-",
+             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+             "-pix_fmt", "yuv420p", str(out)],
+            input=bytes((90, 90, 90)) * (64 * 64 * n), capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
+        return out
+
+    def test_needs_interpolation_uses_measured_source_fps(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            c24 = self._clip(tmp, "a24.mp4", 24)
+            self.assertFalse(ep.needs_interpolation(c24, 24))
+            # a 12fps source on a 24fps timeline judders -> must be flagged
+            self.assertTrue(ep.needs_interpolation(c24, 48))
+        finally:
+            _rmtree(tmp)
+
+    def test_needs_interpolation_false_for_junk(self):
+        self.assertFalse(ep.needs_interpolation(Path("nope.mp4"), 24))
+
+    def test_video_fps_duration_reads_real_values(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            fps, dur = ep.video_fps_duration(self._clip(tmp, "a.mp4", 24))
+            self.assertAlmostEqual(fps, 24, delta=0.5)
+            self.assertAlmostEqual(dur, 0.5, delta=0.1)
+        finally:
+            _rmtree(tmp)
+
+    def test_video_fps_duration_zero_on_junk(self):
+        self.assertEqual(ep.video_fps_duration(Path("nope.mp4")), (0.0, 0.0))
+
+    def test_frames_to_clip_no_longer_gates_on_output_fps(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == "frames_to_clip")
+        body = ast.get_source_segment(src, fn)
+        self.assertNotIn("if fps < 20 and rife_double", body)
+        self.assertIn("native_fps", body)
+
+
+class TtsSegmentationTests(unittest.TestCase):
+    """A whole scene went to /cosy in one POST. CosyVoice/XTTS are
+    autoregressive LMs: long requests drift and the speaker embedding
+    weakens as context grows."""
+
+    def test_splits_on_sentence_boundaries(self):
+        segs = ep.split_for_tts(
+            "The door was already open when she reached it. "
+            "Somebody had been waiting inside for hours. "
+            "Nobody in the house would ever admit to it.")
+        self.assertEqual(len(segs), 3)
+        for seg in segs:
+            self.assertTrue(seg.endswith("."), f"cut mid-sentence: {seg!r}")
+
+    def test_stub_fragments_merge_forward(self):
+        """The engines' guidance: never send a request under ~4 words, the
+        speaker anchor is per-request. Punctuation-only stubs must merge."""
+        segs = ep.split_for_tts("A. B. The lamp had been burning all night "
+                                "in the empty room.")
+        self.assertEqual(len(segs), 1)
+        self.assertIn("burning", segs[0])
+
+    def test_no_content_is_lost_or_altered(self):
+        for text in (
+            "First one. Second one. Third one closes it out.",
+            "word, " * 80,
+            "No punctuation at all just words " * 20,
+            "Hi. Ok. Yes. No. Maybe. Perhaps. Certainly. Absolutely. Indeed. Fine.",
+        ):
+            segs = ep.split_for_tts(text)
+            joined = " ".join(" ".join(segs).split())
+            self.assertEqual(joined, " ".join(text.split()),
+                             f"content changed for {text[:40]!r}")
+
+    def test_short_input_is_one_segment(self):
+        self.assertEqual(ep.split_for_tts("Short one."), ["Short one."])
+
+    def test_empty_input(self):
+        self.assertEqual(ep.split_for_tts(""), [])
+        self.assertEqual(ep.split_for_tts(None), [])
+        self.assertEqual(ep.split_for_tts("   "), [])
+
+    def test_no_stub_segments(self):
+        for seg in ep.split_for_tts("A. B. C. D. " * 30):
+            self.assertGreaterEqual(len(seg), 2, f"stub segment {seg!r}")
+
+    def test_long_paragraph_is_bounded(self):
+        segs = ep.split_for_tts("B " * 400)
+        self.assertGreater(len(segs), 1)
+        for seg in segs:
+            self.assertLessEqual(len(seg), 260, f"oversized segment {len(seg)}")
+
+    def test_unbreakable_run_is_returned_whole(self):
+        """A 500-char no-space run cannot be chopped without cutting mid-word;
+        the engine handles it and that is the documented behaviour."""
+        segs = ep.split_for_tts("A" * 500)
+        self.assertEqual(segs, ["A" * 500])
+
+    def test_concat_wavs_inserts_gap_and_preserves_audio(self):
+        import math
+        import struct
+        import wave
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            sr = 44100
+            parts = []
+            for i, amp in enumerate((0.6, 0.3, 0.9)):
+                p = tmp / f"s{i}.wav"
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(sr)
+                    w.writeframes(b"".join(
+                        struct.pack("<h", int(amp * 32767
+                                               * math.sin(2 * math.pi * 300 * j / sr)))
+                        for j in range(int(sr * 0.4))))
+                parts.append(p)
+            out = ep._concat_wavs(parts, tmp / "j.wav")
+            self.assertIsNotNone(out)
+            with wave.open(str(out), "rb") as w:
+                dur = w.getnframes() / w.getframerate()
+            self.assertAlmostEqual(dur, 3 * 0.4 + 2 * 0.12, delta=0.02)
+        finally:
+            _rmtree(tmp)
+
+    def test_concat_wavs_rejects_mismatched_format(self):
+        import wave
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            bad = tmp / "b.wav"
+            with wave.open(str(bad), "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(48000)
+                w.writeframes(b"\x00" * 400)
+            self.assertIsNone(ep._concat_wavs([bad, bad], tmp / "x.wav"))
+            self.assertIsNone(ep._concat_wavs([tmp / "no.wav"], tmp / "y.wav"))
+            self.assertIsNone(ep._concat_wavs([], tmp / "z.wav"))
+        finally:
+            _rmtree(tmp)
+
+    def test_generation_uses_the_segmenter(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "generate_tts")
+        body = ast.get_source_segment(src, fn)
+        self.assertIn("split_for_tts(text)", body)
+        self.assertIn("_concat_wavs", body)
+        self.assertIn("prior = output_path.read_bytes()", body)
+
+
+class LraGateTests(unittest.TestCase):
+    """LRA=11 was passed to loudnorm on every call and never asserted."""
+
+    def test_lra_is_checked(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_promote_media")
+        body = ast.get_source_segment(src, fn)
+        self.assertIn("loud[\"lra\"]", body)
+        self.assertIn("Loudness-range gate failed", body)
+
+    def test_lra_max_is_a_config_key(self):
+        self.assertIn("lra_max", ep._DEFAULTS)
+        self.assertIn("lra_max", ep.CONFIG)
+
+    def test_measure_loudness_returns_lra(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            wav = tmp / "a.wav"
+            subprocess.run([ep.CONFIG["ffmpeg"], "-y", "-v", "error",
+                            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                            "-c:a", "pcm_s16le", "-ar", "44100", str(wav)],
+                           capture_output=True)
+            m = ep.measure_loudness(wav)
+            self.assertIsNotNone(m)
+            for k in ("lufs", "true_peak", "lra"):
+                self.assertIn(k, m)
+        finally:
+            _rmtree(tmp)
+
+
+class ShardRoutingDecisionTests(unittest.TestCase):
+    """Shot-type routing is published best practice but unreachable here:
+    with one engine every branch returns the same answer."""
+
+    def test_decision_is_documented_at_the_call_site(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertIn("Shard-routing by shot type", src)
+        self.assertIn("YAGNI", src)
+
+    def test_motion_detect_is_not_wired(self):
+        """If someone adds a second engine this should change — assert the
+        current state so the test notices."""
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("select_motion_engine", src)
+        server = (HERE / "pipeline_server.py").read_text(encoding="utf-8")
+        self.assertNotIn("select_motion_engine", server)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

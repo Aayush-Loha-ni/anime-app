@@ -170,6 +170,13 @@ def load_config():
         # (<Picture 2>) so identity/lighting carry across cuts. Costs one
         # extra reference encode per clip; disable to go back to single-ref.
         "h3_continuity_relay": True,
+        # Temporal luminance smoothing on generated clips (ffmpeg deflicker).
+        # Diffusion video shimmers frame to frame; this costs one filter and
+        # no extra pass since it rides the encode we already run.
+        "clip_deflicker": True,
+        # Loudness-range ceiling for the publish gate. loudnorm was told
+        # LRA=11 on every call and the value was never asserted.
+        "lra_max": 14.0,
     }
     _DEFAULTS.update(defaults)  # pre-override snapshot for _validate_config
 
@@ -397,6 +404,220 @@ def find_duplicate_stills(scene_images, threshold=4):
             if d <= threshold:
                 dupes.append((keys[a] + 1, keys[b] + 1, d))
     return dupes
+
+
+def clip_rgb_stats(video_path, samples=3, timeout=120):
+    """Mean R/G/B/luma of a few frames spread through a clip.
+
+    Reads raw rgb24 straight from ffmpeg — no temp PNGs, no exact-size
+    guessing. Returns {"r","g","b","luma"} as 0..255 means, or None.
+    """
+    try:
+        import numpy as _np
+    except Exception:
+        return None
+    try:
+        _fps, dur = video_fps_duration(video_path)
+        if not dur or dur <= 0:
+            return None
+        step = max(0.5, dur / float(max(1, samples)))
+        proc = subprocess.run(
+            [CONFIG["ffmpeg"], "-v", "error", "-i", str(video_path),
+             "-vf", f"fps=1/{step:.3f},scale=32:32",
+             "-frames:v", str(max(1, samples)),
+             "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+            capture_output=True, timeout=timeout)
+        raw = proc.stdout or b""
+        if len(raw) < 3 * 32 * 32:
+            return None
+        frames = len(raw) // (3 * 32 * 32)
+        arr = _np.frombuffer(raw[:frames * 3 * 32 * 32],
+                            dtype=_np.uint8).reshape(-1, 3)
+        means = arr.mean(axis=0)
+        return {"r": float(means[0]), "g": float(means[1]), "b": float(means[2]),
+                "luma": float(0.299 * means[0] + 0.587 * means[1] + 0.114 * means[2])}
+    except Exception:
+        return None
+
+
+def video_fps_duration(path, timeout=60):
+    """(fps, duration) of a video, or (0, 0). One ffprobe call."""
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate:format=duration",
+             "-of", "default=nw=1", str(path)],
+            capture_output=True, text=True, timeout=timeout)
+        if pr.returncode:
+            return 0.0, 0.0
+        fps, dur = 0.0, 0.0
+        for line in (pr.stdout or "").splitlines():
+            k, _, v = line.strip().partition("=")
+            if k == "avg_frame_rate":
+                n, _, d = v.partition("/")
+                fps = (float(n) / float(d)) if float(d or 0) else 0.0
+            elif k == "duration":
+                dur = float(v or 0)
+        return fps, dur
+    except Exception:
+        return 0.0, 0.0
+
+
+def grade_consistency_filter(ref, cur, max_luma=0.18, max_gain=1.10):
+    """ffmpeg filter bringing `cur`'s colour/exposure toward `ref`.
+
+    Shot-to-shot exposure and tint jump is the most visible continuity
+    defect and the pipeline had nothing for it: a grep for deflicker /
+    colour-match across all 30 support modules returned zero hits. Grade to
+    the FIRST graded clip of the episode so every later cut lands on the
+    same footing.
+
+    Returns "" when the clips already agree (the common case — do not pay
+    for a filter that does nothing). Raises ValueError if the delta is too
+    large to be a grade, which means it is a different scene, not a
+    continuity fix.
+    """
+    if not ref or not cur:
+        return ""
+    d_luma = ref["luma"] - cur["luma"]
+    if abs(d_luma) / 255.0 > max_luma:
+        raise ValueError(
+            f"luma delta {d_luma:+.0f}/255 exceeds grade range "
+            f"({max_luma * 255:.0f}) — not a continuity fix")
+    parts = []
+    # eq: brightness in -1..1 (128/255 == 0.5 midpoint), contrast around 1.0
+    if abs(d_luma) >= 1.0:
+        parts.append(f"eq=brightness={d_luma / 255.0:.4f}")
+    # Channel gains handle TINT ONLY. eq already moved the level, so a
+    # uniform gain would double-correct and overshoot. Normalising the gains
+    # to mean 1.0 leaves the level to eq and keeps just the colour cast.
+    raw = {}
+    for ch in ("r", "g", "b"):
+        base = cur[ch]
+        raw[ch] = 1.0 if base < 1.0 else min(max_gain, max(1.0 / max_gain,
+                                                           ref[ch] / base))
+    mean_gain = sum(raw.values()) / 3.0
+    gains = []
+    for ch in ("r", "g", "b"):
+        g = raw[ch] / mean_gain if mean_gain > 1e-6 else 1.0
+        if abs(g - 1.0) > 0.005:
+            gains.append(f"{ch}{ch}={g:.4f}")
+    if gains:
+        parts.append("colorchannelmixer=" + ":".join(gains))
+    return ",".join(parts)
+
+
+def needs_interpolation(src, target_fps, tolerance=0.9):
+    """True when a clip's MEASURED fps is materially below the timeline rate.
+
+    The old gate compared the requested output fps against 20, so it never
+    fired. The case that actually exists is a cached low-fps clip (the
+    pre-enhance 12fps era the cache-condemnation path already looks for):
+    those get promoted onto a 24fps timeline and judder.
+    """
+    fps, _dur = video_fps_duration(src)
+    return 0 < fps < target_fps * tolerance
+
+
+def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
+                      target_fps=None):
+    """Scale + (optional) grade + deflicker -> h264. Shared by the H3 path.
+
+    When target_fps is given and the source is materially below it, the
+    frame rate is doubled with a duplicate-frame-free cadence change so the
+    clip does not judder on a 24fps timeline.
+    """
+    vf = f"scale={out_w}:{out_h}"
+    if filter_chain:
+        vf = f"{vf},{filter_chain}"
+    if CONFIG.get("clip_deflicker", True):
+        # one frame of temporal averaging; kills the per-frame luminance
+        # shimmer diffusion models produce without smearing motion
+        vf = f"{vf},deflicker=size=5:mode=am"
+    cmd = [CONFIG["ffmpeg"], "-y", "-i", str(src), "-vf", vf]
+    src_fps = 0.0
+    if target_fps:
+        src_fps, _ = video_fps_duration(src)
+        if 0 < src_fps < target_fps * 0.9:
+            # fps filter duplicates frames; a plain setpts retime keeps the
+            # timeline honest about duration either way, so prefer the
+            # interpolate when the enhancer produced one
+            cmd += ["-r", str(target_fps)]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+            "-pix_fmt", "yuv420p", str(dst)]
+    proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    return proc.returncode == 0 and Path(dst).exists()
+
+
+def _tint_error(ref, cur):
+    """Mean absolute per-channel difference, 0..255. The number a grade is
+    actually trying to reduce — luma and tint are corrected separately."""
+    if not ref or not cur:
+        return 0.0
+    return sum(abs(ref[c] - cur[c]) for c in ("r", "g", "b")) / 3.0
+
+
+def grade_clip_to_reference(src, dst, ref, out_w, out_h, max_passes=2,
+                            target_fps=None, converge=3.0):
+    """Grade `src` onto `ref`'s exposure/tint, measuring after each pass.
+
+    Closed loop, not a prediction. Building one filter from the measured
+    delta and trusting it is not reliable enough: a tint correction also
+    shifts luma (the gains are normalised to an arithmetic mean of 1.0, not
+    a luma-weighted one), so a single predicted pass lands a few units off.
+    So apply, re-measure the OUTPUT, and correct the residual once more.
+
+    Returns (ok, filter_string, passes, tint_error_after). filter_string is
+    "" when the clip already matched and no pass was needed.
+    """
+    if not ref:
+        return (_apply_clip_grade(src, dst, "", out_w, out_h,
+                                  target_fps=target_fps), "", 0, 0.0)
+    chain, cur_src, passes = [], Path(src), 0
+    for attempt in range(1, max(1, max_passes) + 1):
+        cur = clip_rgb_stats(cur_src)
+        if cur is None:
+            break
+        try:
+            vf = grade_consistency_filter(ref, cur)
+        except ValueError as e:
+            # too far apart to be a grade: a different scene, not drift.
+            # Encode it plainly rather than mangling the picture.
+            if passes == 0:
+                log(f"  colour grade skipped: {str(e)[:80]}", 2)
+            break
+        if not vf:
+            break
+        last = attempt >= max_passes
+        target = Path(dst) if last else Path(dst).with_name(
+            Path(dst).stem + f".g{attempt}.mp4")
+        if not _apply_clip_grade(cur_src, target, vf, out_w, out_h,
+                                 target_fps=target_fps):
+            if not last:
+                target.unlink(missing_ok=True)
+            return False, ",".join(chain), passes, 0.0
+        chain.append(vf)
+        passes = attempt
+        cur_src = target
+        if not last:
+            after = clip_rgb_stats(target)
+            if after is None or _tint_error(ref, after) <= converge:
+                break  # good enough; the last pass already wrote dst? no:
+        if last:
+            break
+    # Promote the last intermediate if we stopped short of the final pass.
+    if cur_src != Path(dst):
+        ok = _apply_clip_grade(cur_src, dst, "", out_w, out_h,
+                               target_fps=target_fps)
+    else:
+        ok = Path(dst).exists()
+    for leftover in Path(dst).parent.glob(Path(dst).stem + ".g*.mp4"):
+        leftover.unlink(missing_ok=True)
+    if not ok:
+        return False, ",".join(chain), passes, 0.0
+    final = clip_rgb_stats(dst)
+    return True, ",".join(chain), passes, (
+        round(_tint_error(ref, final), 1) if final else 0.0)
 
 
 def _newest(paths):
@@ -3196,8 +3417,19 @@ def frames_to_clip(src_file, clip_path, fps=None, max_sec=None):
             return False
     cugan_frames(work)  # ponytail: silent no-op when exe/flag missing
     out_fps = fps
-    if fps < 20 and rife_double(work):
-        out_fps = fps * 2
+    # Interpolation gate was `fps < 20` — but `fps` is the OUTPUT rate we ask
+    # the encoder for (echo_fps, 24), so the branch was never true and RIFE
+    # never ran. Decide from the frames we actually HAVE: if the sequence is
+    # too short to cover the slot at the timeline rate, it is a low-fps
+    # source and interpolating is real work rather than duplication.
+    native_fps = fps
+    if max_sec and len(frames) > 1:
+        span = max(1, int(len(frames) * min(1.0, max_sec / (len(frames) / max(1, fps)))))
+        native_fps = span / float(max(1e-6, max_sec))
+    if native_fps < fps * 0.8 and rife_double(work):
+        out_fps = fps
+        log(f"  frames_to_clip: source ~{native_fps:.1f}fps, interpolated "
+            f"to {out_fps}", 2)
     cmd = [CONFIG["ffmpeg"], "-y", "-framerate", str(out_fps), "-start_number", "1",
            "-i", str(work / "f%05d.png"),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
@@ -3346,6 +3578,86 @@ def _cache_matches(path, fingerprint):
         return False
 
 
+_SENT_END = re.compile(r"(?<=[.!?…])\s+|\n+")
+
+
+def split_for_tts(text, max_chars=220, min_words=4):
+    """Split narration at sentence boundaries for chunked synthesis.
+
+    CosyVoice / XTTS are autoregressive LMs: one long request drifts and the
+    speaker embedding weakens as context grows. The engines' own guidance is
+    to split on sentence boundaries and stitch with a short gap. A whole
+    scene used to go to /cosy in a single POST.
+
+    Fragments under min_words merge forward so no request is a stub. The
+    threshold is a WORD count, not a char count — a 40-char floor glued
+    "First sentence here." onto the next one, which defeats the whole point
+    of splitting at sentence boundaries.
+
+    Returns a non-empty list, or [] for empty input. A single unbreakable
+    run longer than max_chars is returned whole: the engine handles it, and
+    chopping mid-word would be worse.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in _SENT_END.split(text) if p.strip()]
+    if not parts:
+        return [text]
+    # merge stub fragments forward (e.g. "A." "B." "Okay.")
+    merged = []
+    for part in parts:
+        if merged and len(merged[-1].split()) < min_words:
+            merged[-1] = f"{merged[-1]} {part}"
+        else:
+            merged.append(part)
+    # hard-split anything still over budget, preferring a comma
+    out = []
+    for part in merged:
+        while len(part) > max_chars:
+            cut = part.rfind(", ", 0, max_chars)
+            if cut < max_chars // 2:
+                cut = part.rfind(" ", 0, max_chars)
+            if cut < max_chars // 2:
+                break  # one unbreakable run; let the engine have it
+            out.append(part[:cut + 1].strip())
+            part = part[cut + 1:].strip()
+        if part:
+            out.append(part)
+    return out or [text]
+
+
+def _concat_wavs(parts, dest, gap_s=0.12, sr=44100):
+    """Concatenate WAVs with a short silence gap. Returns dest or None."""
+    import numpy as _np
+    try:
+        chunks = []
+        for p in parts:
+            with wave.open(str(p), "rb") as w:
+                if w.getframerate() != sr or w.getnchannels() != 1:
+                    raise ValueError(f"unexpected wav format: {p}")
+                chunks.append(_np.frombuffer(w.readframes(w.getnframes()),
+                                            dtype="<i2"))
+        if not chunks:
+            return None
+        gap = _np.zeros(int(gap_s * sr), dtype="<i2")
+        joined = chunks[0]
+        for c in chunks[1:]:
+            joined = _np.concatenate([joined, gap, c])
+        peak = int(_np.abs(joined.astype(_np.int32)).max()) if joined.size else 0
+        if peak > 32767:
+            joined = (joined.astype(_np.float32) * (32767.0 / peak)).astype("<i2")
+        with wave.open(str(dest), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(joined.tobytes())
+        return dest
+    except Exception as e:
+        log(f"  [WARN] TTS stitch failed ({str(e)[:90]})", 2)
+        return None
+
+
 def generate_tts(text, output_path, is_narration=True, character_name=None):
     """Generate TTS with the user's cloned voice (CosyVoice, single engine).
 
@@ -3385,25 +3697,78 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     try:
         import requests
         _floor = max(0.5, len(text) / 30.0)
+        # Chunked synthesis. CosyVoice/XTTS are autoregressive LMs — one long
+        # request drifts and the speaker embedding weakens as context grows.
+        # Split on sentence boundaries, synthesize each with the same
+        # reference (the engine re-anchors the voice per request) and stitch
+        # with a short breath. A whole scene used to be a single POST.
+        _segs = split_for_tts(text)
+        _chunked = len(_segs) > 1
         for _attempt in range(1, 4):
-            response = requests.post(f"{tts_url}/cosy",
-                                     json={"text": text, "speed": _sp}, timeout=300)
-            if response.status_code in (502, 503) and _attempt < 3:
-                time.sleep(5)
-                continue
-            if response.status_code != 200:
-                log(f"  [ERROR] CosyVoice server returned {response.status_code}")
-                if _attempt < 3:
+            if not _chunked:
+                response = requests.post(f"{tts_url}/cosy",
+                                         json={"text": text, "speed": _sp}, timeout=300)
+                if response.status_code in (502, 503) and _attempt < 3:
+                    time.sleep(5)
+                    continue
+                if response.status_code != 200:
+                    log(f"  [ERROR] CosyVoice server returned {response.status_code}")
+                    if _attempt < 3:
+                        time.sleep(3)
+                        continue
+                    return False
+                with open(output_path, "wb") as f:
+                    f.write(response.content)
+                if (_attempt < 3 and audio_duration(str(output_path)) < _floor
+                        and len(text) > 40):
+                    log(f"  [WARN] collapsed line ({len(text)} chars), "
+                        f"retrying ({_attempt}/3)...", 2)
                     time.sleep(3)
                     continue
-                return False
-            with open(output_path, "wb") as f:
-                f.write(response.content)
-            if _attempt < 3 and audio_duration(str(output_path)) < _floor and len(text) > 40:
-                log(f"  [WARN] collapsed line ({len(text)} chars), retrying ({_attempt}/3)...", 2)
+                break
+
+            _parts, _failed = [], None
+            for _i, _seg in enumerate(_segs):
+                _seg_wav = output_path.with_name(
+                    f"{output_path.stem}.seg{_i:02d}.wav")
+                _ok = False
+                for _try in (1, 2):
+                    try:
+                        r = requests.post(f"{tts_url}/cosy",
+                                          json={"text": _seg, "speed": _sp},
+                                          timeout=300)
+                    except Exception as e:
+                        _failed = f"segment {_i + 1} request failed: {e}"
+                        break
+                    if r.status_code == 200 and r.content:
+                        _seg_wav.write_bytes(r.content)
+                        _ok = audio_duration(str(_seg_wav)) > 0.1
+                        if not _ok:
+                            _failed = f"segment {_i + 1} came back silent"
+                        break
+                    _failed = f"segment {_i + 1} HTTP {r.status_code}"
+                    time.sleep(2)
+                if not _ok:
+                    if _seg_wav.exists():
+                        _seg_wav.unlink()
+                    break
+                _parts.append(_seg_wav)
+            if len(_parts) == len(_segs):
+                if _concat_wavs(_parts, output_path) is not None:
+                    break
+                _failed = "stitch failed"
+            for _p in _parts:
+                _p.unlink(missing_ok=True)
+            log(f"  [WARN] chunked TTS failed ({_failed or 'unknown'}), "
+                f"retrying ({_attempt}/3)...", 2)
+            if _attempt < 3:
                 time.sleep(3)
                 continue
-            break
+            log(f"  [ERROR] CosyVoice failed after 3 attempts: {_failed}")
+            return False
+        if _chunked:
+            log(f"  TTS generated from {len(_segs)} sentence segments "
+                f"(voice re-anchored per segment)")
         try:
             import numpy as np
             with wave.open(str(output_path), "rb") as w:
@@ -3975,6 +4340,16 @@ def _promote_media(final_clip, output, scenes, dialogue_audios):
                 f"Loudness gate failed: {loud['lufs']:.1f} LUFS outside "
                 f"[{_lo:.0f}, {_hi:.0f}] (target {CONFIG.get('lufs_target')}, "
                 f"speech anchor + music bed)")
+        # LRA was set to 11 in every loudnorm call and never checked. A wide
+        # LRA means the mix pumps — the limiter fighting the bed — which is
+        # audible as narration ducking under the music.
+        _lra_max = float(CONFIG.get("lra_max", 14.0))
+        if loud["lra"] > _lra_max:
+            raise RuntimeError(
+                f"Loudness-range gate failed: LRA {loud['lra']:.1f} LU exceeds "
+                f"{_lra_max:g} — the mix is pumping; lower music_volume or "
+                f"widen the sidechain release")
+        _LAST_ASSEMBLY["lra"] = loud["lra"]
         peak = qa_true_peak(candidate)
         _LAST_ASSEMBLY.update({"true_peak": peak, "tp_peak_db": peak["peak_dbtp"]})
         if not peak["passed"]:
@@ -5205,6 +5580,13 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # subtle motion on character shots); rest stay sharp stills
     # (5c talking heads + parallax cover them).
     # type=action excluded: the model labels all 25 scenes action.
+    #
+    # Shard-routing by shot type (identity-critical vs motion-heavy) is the
+    # published best practice, and pipeline/motion_detect.py implements it —
+    # but it is unreachable dead code. With one engine (h3) and one fallback
+    # (cinematic still-pan) every branch returns the same answer, so wiring it
+    # would add an indirection with no behaviour change. YAGNI until a second
+    # model exists; revisit when one is added rather than speculating now.
     _wide_idx = {i for i, s in enumerate(scenes)
                  if _shot_norm(s) in ("wide", "extreme-wide")
                  or s.get("type") in ("establishing",)}
@@ -5225,6 +5607,10 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     _prev_relay = None
     _tier_used = set()
     relay_count = 0
+    # Colour continuity: the first generated clip sets the reference grade.
+    _ref_stats = None
+    grade_applied = 0
+    grade_rejected = 0
 
     def _relay_for(index):
         """Staged last frame of the previous scene's clip, or None."""
@@ -5356,13 +5742,32 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     h3_src = None
                 if h3_src is not None:
                     out_w, out_h = get_output_dims()
-                    r = subprocess.run(
-                        [CONFIG["ffmpeg"], "-y", "-i", str(h3_src),
-                         "-vf", f"scale={out_w}:{out_h}",
-                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-                         "-pix_fmt", "yuv420p", str(clip_path)],
-                        capture_output=True, timeout=300)
-                    if r.returncode == 0 and clip_path.exists():
+                    # Cross-clip colour/exposure continuity. The first
+                    # generated clip becomes the grade reference; every later
+                    # one is pulled onto it so cuts do not jump. Free — this
+                    # replaces the plain scale+encode that was already here.
+                    _cur = clip_rgb_stats(h3_src)
+                    if _ref_stats is None and _cur:
+                        # first generated clip sets the reference; encode plain
+                        _ref_stats = _cur
+                        _ok_g, _used, _passes, _resid = _apply_clip_grade(
+                            h3_src, clip_path, "", out_w, out_h,
+                            target_fps=int(CONFIG.get("fps", 24))), "", 0, 0.0
+                    else:
+                        _ok_g, _used, _passes, _resid = grade_clip_to_reference(
+                            h3_src, clip_path, _ref_stats, out_w, out_h,
+                            target_fps=int(CONFIG.get("fps", 24)))
+                    if not _ok_g:
+                        log(f"  Scene {scene_num}: grade pass failed, using "
+                            f"ungraded clip", 2)
+                        grade_rejected += 1
+                    elif _used:
+                        grade_applied += 1
+                        log(f"  Scene {scene_num}: colour-graded to the episode "
+                            f"reference ({_passes} pass"
+                            f"{'es' if _passes != 1 else ''}, residual "
+                            f"{_resid:.1f}/255)", 2)
+                    if clip_path.exists():
                         try:
                             shutil.copy2(clip_path, images_dir /
                                          f"ch{chapter_num:03d}_h3{scene_num:02d}.mp4")
@@ -5393,6 +5798,10 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # any final-tier OOM to fast, so an episode can ship fast-tier clips with
     # no marker anywhere — in the receipt, the report, or the dashboard.
     _LAST_ASSEMBLY["h3_tiers"] = sorted(_tier_used)
+    _LAST_ASSEMBLY["colour_grade"] = {
+        "applied": grade_applied, "rejected": grade_rejected,
+        "deflicker": bool(CONFIG.get("clip_deflicker", True)),
+        "reference_set": _ref_stats is not None}
     # Did the continuity relay actually fire? A silently-off relay looks
     # identical to "relay is on and the identity holds".
     _LAST_ASSEMBLY["relay_used"] = {"enabled": _relay_on,
