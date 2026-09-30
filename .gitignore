@@ -9,9 +9,10 @@ videos/
 images/
 voice/
 music/
-# voice_user/ is deliberately TRACKED: the .m4a is the live XTTS reference
-# (cosy-server/server.py) and cannot be regenerated. Track the whole dir
-# (176KB) so a re-recorded .wav ref is never silently untracked.
+# voice_user/ is deliberately TRACKED: the source .m4a and the derived
+# qwen_ref_24k.wav are the live Qwen3-TTS reference (cosy-server/ref.json
+# points at the .wav) and cannot be regenerated. Track the whole dir so a
+# re-recorded ref is never silently untracked.
 characters/pages/
 characters/sheets/
 characters/references/
@@ -34,6 +35,7 @@ render.lock
 render.pid
 render_chapter
 render_crash.log
+watchdog.lock/
 .supervisor_crash_seen
 
 # Manual shell-redirect logs

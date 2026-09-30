@@ -2,7 +2,7 @@
 """
 Anime Pipeline - Episode Producer
 Orchestrates the full video production pipeline:
-    llama-server (Qwen3-14B) -> ComfyUI (Qwen-Image-2.1 + MiniMax H3) -> CosyVoice clone -> FFmpeg
+    llama-server (Gemma-4-26B-A4B) -> ComfyUI (Qwen-Image-2.1 + MiniMax H3) -> Qwen3-TTS clone -> FFmpeg
 
 Usage:
   python episode_producer.py 63
@@ -38,9 +38,9 @@ from best_image_selector import BestImageSelector
 
 # Pipeline upgrade modules
 # ponytail: only what is actually called. comfy_patch (426 lines) and
-# migrate were imported here and never invoked from the render path; the
-# former is deleted outright, the latter survives only for its test.
-# style_bible and four rights symbols were also dead imports.
+# migrate were imported here and never invoked from the render path; both
+# are now deleted outright, along with style_bible and four rights symbols
+# that were also dead imports (2026-09-29).
 try:
     from pipeline.director_package import (generate_director_package as _gen_dp,
                                             save_director_package, load_director_package)
@@ -81,11 +81,11 @@ def load_config():
     """Load config with defaults + YAML two-tier engine config."""
     defaults = {
         "llm_url": "http://127.0.0.1:8080",
-        "llm_model": "Qwen3-14B-abliterated-Q4_K_M",
+        "llm_model": "gemma-4-26B-A4B-uncensored-IQ4_XS",
         "llm_temperature": 0.2,
         "llm_seed": 42,
         "llm_exe": _home("llama-server", "llama-cpp", "llama-server.exe"),
-        "llm_gguf": _home("llama-server", "models", "Qwen3-14B-abliterated-Q4_K_M.gguf"),
+        "llm_gguf": _home("llama-server", "models", "gemma-4-26B-A4B-it-ultra-uncensored-heretic.i1-IQ4_XS.gguf"),
         "llm_vlm_gguf": _home("llama-server", "models", "Qwen3VL-8B-Instruct-Q4_K_M.gguf"),
         "llm_vlm_mmproj": _home("llama-server", "models", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"),
         "llm_vision_enabled": True,
@@ -120,7 +120,18 @@ def load_config():
         "sfx_whoosh": True,
         "fps": 24,
         "scene_duration": 5,
-        "image_cfg": 6.0,
+        # Qwen-Image-2.1 is a FLOW-MATCHING model. Comfy-Org's own templates
+        # and Qwen's repo both ship: steps 25, cfg 1, euler, simple.
+        #   - karras sigmas are wrong for flow matching ("sigm are vastly
+        #     compressed under FlowMatch which negates their usability").
+        #     Measured on the real model, dpmpp_2m/euler + karras produced
+        #     near-black stills (mean luma 3.9/4.7) while every non-karras
+        #     schedule was healthy (simple 31.6, normal 31.7, beta 55.9).
+        #   - cfg above ~2 oversaturates and adds edge artefacts; the official
+        #     workflow does not use CFG at all.
+        "image_cfg": 1.0,
+        "image_sampler": "euler",
+        "image_scheduler": "simple",
         "face_check_enabled": True,
         # m1: retry offset 50000 — 5000 collided across chapters
         # (ch1-S1-retry == ch6-S1-normal under base+chapter*1000+scene).
@@ -128,12 +139,34 @@ def load_config():
         "face_check_max_reframes": 4,
         "video_engine": "h3",
         "motion_prompt_extend": False,
-        "h3_steps": 8,
+        # H3 follows Comfy-Org's video_minimax_h3_r2v recipe: 20 steps,
+        # res_multistep/simple, the int8 video VAE + the audio VAE, and the
+        # 32B Qwen3-VL encoder on the GPU. The old values (8 steps, fp16 VAE,
+        # encoder on CPU, a 3-LoRA LoraLoader chain) produced clips that
+        # ignored the reference still entirely.
+        "h3_steps": 20,
         "h3_frames": 124,
         "h3_fps": 24,
-        "h3_final_steps": 8,
+        "h3_final_steps": 20,
         "h3_final_frames": 243,
         "h3_final_fps": 24,
+        "h3_audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+        "h3_turbo_lora": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+        "h3_turbo_strength": 1.0,
+        "h3_encoder_device": "default",
+        "h3_sampler": "res_multistep",
+        "h3_scheduler": "simple",
+        # Stills: TRIED the GPU and reverted. Same seed, CPU 138s vs GPU 58s
+        # per still (2.4x) with an identical picture (correlation 0.99889,
+        # MAE 0.415). But in a real render the extra resident VRAM tips
+        # ComfyUI's memory planner over: "aimdo memory compile error" ->
+        # "Fatal Python error: Aborted", ComfyUI dies, and every remaining
+        # clip falls back to a panning still. A 2.4x still speedup is not
+        # worth losing the whole render, so the encoder stays on the CPU.
+        # ponytail: this is the one real speed lever left and it is closed.
+        # Revisit only on a card with more than 16 GB, or once the still UNET
+        # gets smaller.
+        "still_encoder_device": "cpu",
         "lora_strength": 0.7,
         "assembly_version": "v2",
         "cugan_enabled": True,
@@ -171,28 +204,70 @@ def load_config():
         # extra reference encode per clip; disable to go back to single-ref.
         "h3_continuity_relay": True,
         # Temporal luminance smoothing on generated clips (ffmpeg deflicker).
-        # Diffusion video shimmers frame to frame; this costs one filter and
-        # no extra pass since it rides the encode we already run.
+        # Safe: measured on the 19 real H3 clips of ch001 it moved episode
+        # mean luma by -0.33 and preserved scene ordering exactly (r=1.000).
+        # But only a ~3% median cut in frame-to-frame shimmer, because real
+        # H3 output is already temporally steady (1.3-20.7 luma std). It
+        # rides the encode we already run, so it stays on — the win is
+        # small but free and riskless.
         "clip_deflicker": True,
-        # Loudness-range ceiling for the publish gate. loudnorm was told
-        # LRA=11 on every call and the value was never asserted.
+        # Cross-clip colour/exposure matching. DEFAULT OFF, deliberately.
+        #
+        # Measured on the 19 real H3 clips of ch001: luma ranged 18.3..114.4
+        # (spread 96/255) and r-b ranged -40..+70. Grading every clip to a
+        # common reference cut that spread to 7.3 (a 94% "improvement") —
+        # but the brightness ORDERING correlation came out at -0.195. The
+        # fire scene went 114 -> 45 and the dark alley 18 -> 46. Every scene
+        # ended at the same luma.
+        #
+        # That spread was never drift. It was the content: a burning fire, a
+        # white sky, unlit corridors. All 19 clips shared the mood "somber",
+        # so mood is not a usable grouping key, and the pipeline has no
+        # location information to tell "same place" from "different place".
+        # Without a signal that separates intent from error, any global
+        # grade flattens the episode's lighting.
+        #
+        # Capping the correction does NOT rescue it. The cap is 107/255,
+        # wider than any real delta, so a fire/corridor/alley triple still
+        # inverts perfectly: 112 -> 45, 45 -> 45, 16 -> 47 (r = -1.0). The
+        # code is retained because it is correct and would work once scenes
+        # carry a location key, but it must stay off.
+        #
+        # ponytail: the synthetic-clip tests said this was a 20.0 -> 0.0 win.
+        # Solid-colour clips are useless for calibrating a colour filter;
+        # only real footage gives a valid number. Re-measure here before
+        # flipping this back on.
+        "clip_colour_grade": False,
         "lra_max": 14.0,
     }
     _DEFAULTS.update(defaults)  # pre-override snapshot for _validate_config
 
+    user_config = {}
     if CONFIG_FILE.exists():
         with open(CONFIG_FILE, "r", encoding="utf-8") as f:
             user_config = json.load(f)
-            defaults.update(user_config)
+        defaults.update(user_config)
 
-    # Merge YAML config (engine-specific params)
+    # Merge YAML config (engine-specific params).
+    # ponytail: config.json is authoritative (SKILL.md), but this merge used
+    # to run AFTER the JSON load and overwrite it, so editing config.json
+    # silently did nothing for every h3_* key. JSON now wins; the YAML file
+    # only fills gaps and warns on disagreement instead of quietly winning.
     try:
         yaml_cfg = yaml_config.load_config()
         engine_cfg = yaml_config.get_active_engine_config(yaml_cfg)
-        # Override with YAML engine config (h3 tier params)
-        defaults.update({f"{engine_cfg['_engine']}_{k}": v for k, v in engine_cfg.items() if not k.startswith("_")})
-        defaults["video_engine"] = engine_cfg["_engine"]
-        defaults["quality"] = engine_cfg["_quality"]
+        _yaml_vals = {f"h3_{k}": v for k, v in engine_cfg.items()
+                      if not str(k).startswith("_")}
+        _yaml_vals["video_engine"] = engine_cfg["_engine"]
+        _yaml_vals["quality"] = engine_cfg["_quality"]
+        for _k, _yv in _yaml_vals.items():
+            _in_json = _k in user_config
+            _jv = user_config.get(_k)
+            if _in_json and str(_jv) != str(_yv):
+                print(f"  [CONFIG] {_k}: config.yaml={_yv!r} ignored — "
+                      f"config.json={_jv!r} is authoritative", file=sys.stderr)
+            elif not _in_json:
+                defaults.setdefault(_k, _yv)
         defaults["_yaml_fallback"] = engine_cfg.get("_fallback", True)
     except Exception as e:
         print(f"  [CONFIG] YAML merge skipped: {e}", file=sys.stderr)
@@ -213,7 +288,10 @@ _CONFIG_SCHEMA = {
     # key: (type, min, max)  — None means no bound
     "llm_temperature": (float, 0.0, 2.0),
     "llm_seed": (int, 0, None),
-    "image_cfg": (float, 1.0, 15.0),
+    "image_cfg": (float, 0.0, 4.0),
+    "image_sampler": (str, None, None),
+    "still_encoder_device": (str, None, None),
+    "image_scheduler": (str, None, None),
     "image_seed_base": (int, 0, 999999),
     "h3_steps": (int, 1, 100),
     "h3_frames": (int, 5, 362),
@@ -382,6 +460,40 @@ def _phash_distance(a, b):
     return bin((a ^ b) & 0xFFFFFFFFFFFFFFFF).count("1")
 
 
+def still_luma(still_path):
+    """Mean 0-255 luma of a still, or None if it cannot be read."""
+    try:
+        import numpy as _np
+        from PIL import Image
+        with Image.open(still_path) as im:
+            g = im.convert("L").resize((128, 128), Image.BILINEAR)
+            return float(_np.asarray(g, dtype=_np.float32).mean())
+    except Exception:
+        return None
+
+
+def find_black_stills(scene_images, min_luma=3.0):
+    """A-stills that came back effectively black.
+
+    Found by a real ch900 render: 3 of 10 generated stills had mean luma
+    0.09 / 0.36 / 2.70, and the "stills complete on disk" gate passed them
+    because it only checked that the file EXISTS. H3 then animated scene 1
+    from a pure black frame and hallucinated a malformed face out of nothing,
+    which shipped. The VLM review that would have caught it was down and only
+    warns, so nothing failed the render.
+
+    Returns [(scene_number, luma), ...] below min_luma.
+    """
+    out = []
+    for i, img in enumerate(scene_images):
+        if not img or not Path(img).exists():
+            continue
+        l = still_luma(img)
+        if l is not None and l < min_luma:
+            out.append((i + 1, l))
+    return out
+
+
 def find_duplicate_stills(scene_images, threshold=4):
     """Pairs of near-identical stills across scenes in one episode.
 
@@ -411,6 +523,14 @@ def clip_rgb_stats(video_path, samples=3, timeout=120):
 
     Reads raw rgb24 straight from ffmpeg — no temp PNGs, no exact-size
     guessing. Returns {"r","g","b","luma"} as 0..255 means, or None.
+
+    Returns how many frames it ACTUALLY sampled in "frames": short clips
+    cannot supply `samples` evenly-spaced frames, and silently averaging one
+    frame instead of three would hand the grade loop a confident number
+    built from almost no evidence.
+
+    Known limit: 3 spot samples cannot see a ONE-frame flash. Use deflicker
+    for temporal stability and treat this as an exposure/tint measure only.
     """
     try:
         import numpy as _np
@@ -420,10 +540,14 @@ def clip_rgb_stats(video_path, samples=3, timeout=120):
         _fps, dur = video_fps_duration(video_path)
         if not dur or dur <= 0:
             return None
-        step = max(0.5, dur / float(max(1, samples)))
+        # step must not exceed the clip itself, or ffmpeg emits fewer frames
+        # than asked for and we average a fraction of the evidence
+        step = dur / float(max(1, samples))
+        if step <= 0.05:
+            return None
         proc = subprocess.run(
             [CONFIG["ffmpeg"], "-v", "error", "-i", str(video_path),
-             "-vf", f"fps=1/{step:.3f},scale=32:32",
+             "-vf", f"fps=1/{step:.4f},scale=32:32",
              "-frames:v", str(max(1, samples)),
              "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
             capture_output=True, timeout=timeout)
@@ -435,7 +559,8 @@ def clip_rgb_stats(video_path, samples=3, timeout=120):
                             dtype=_np.uint8).reshape(-1, 3)
         means = arr.mean(axis=0)
         return {"r": float(means[0]), "g": float(means[1]), "b": float(means[2]),
-                "luma": float(0.299 * means[0] + 0.587 * means[1] + 0.114 * means[2])}
+                "luma": float(0.299 * means[0] + 0.587 * means[1] + 0.114 * means[2]),
+                "frames": frames}
     except Exception:
         return None
 
@@ -463,39 +588,48 @@ def video_fps_duration(path, timeout=60):
         return 0.0, 0.0
 
 
-def grade_consistency_filter(ref, cur, max_luma=0.18, max_gain=1.10):
-    """ffmpeg filter bringing `cur`'s colour/exposure toward `ref`.
+def grade_consistency_filter(ref, cur, max_luma=0.42, max_gain=1.10):
+    """ffmpeg filter nudging `cur` toward `ref`'s exposure/tint.
 
     Shot-to-shot exposure and tint jump is the most visible continuity
     defect and the pipeline had nothing for it: a grep for deflicker /
-    colour-match across all 30 support modules returned zero hits. Grade to
-    the FIRST graded clip of the episode so every later cut lands on the
-    same footing.
+    colour-match across all 30 support modules returned zero hits.
 
-    Returns "" when the clips already agree (the common case — do not pay
-    for a filter that does nothing). Raises ValueError if the delta is too
-    large to be a grade, which means it is a different scene, not a
-    continuity fix.
+    MEASURED on the 19 real H3 clips from the last render: luma ranged
+    18.3..114.4 (spread 96/255) and r-b ranged -40..+70 (spread 110). So:
+
+    - The correction is CAPPED at max_luma, not refused. A hard refusal
+      above the cap did nothing useful — it skipped almost nothing, so the
+      extreme clips got no correction at all while near ones got a full
+      one. Capping gives every clip a bounded nudge and leaves the
+      deliberate lighting (a fire scene brighter than a dark alley)
+      recognisable.
+    - Channel gains handle TINT ONLY, normalised to a mean of 1.0. eq
+      already moves the level; a uniform gain would double-correct.
+    - The caller passes an episode-median reference, not clip #1: one very
+      dark or very bright shot should not define the look of all 19.
+
+    Returns "" when the clips already agree.
     """
     if not ref or not cur:
         return ""
     d_luma = ref["luma"] - cur["luma"]
-    if abs(d_luma) / 255.0 > max_luma:
-        raise ValueError(
-            f"luma delta {d_luma:+.0f}/255 exceeds grade range "
-            f"({max_luma * 255:.0f}) — not a continuity fix")
     parts = []
-    # eq: brightness in -1..1 (128/255 == 0.5 midpoint), contrast around 1.0
-    if abs(d_luma) >= 1.0:
-        parts.append(f"eq=brightness={d_luma / 255.0:.4f}")
-    # Channel gains handle TINT ONLY. eq already moved the level, so a
-    # uniform gain would double-correct and overshoot. Normalising the gains
-    # to mean 1.0 leaves the level to eq and keeps just the colour cast.
+    want = d_luma / 255.0
+    capped = False
+    if abs(want) > max_luma:
+        want = max_luma if want > 0 else -max_luma
+        capped = True
+    if abs(want) >= 0.002:
+        parts.append(f"eq=brightness={want:.4f}")
     raw = {}
     for ch in ("r", "g", "b"):
         base = cur[ch]
-        raw[ch] = 1.0 if base < 1.0 else min(max_gain, max(1.0 / max_gain,
-                                                           ref[ch] / base))
+        # floor at 1/max_gain rather than 1.0: a near-black channel must not
+        # get gain 1.0 while the others are corrected, which rotates the hue
+        # in proportion to how dark that channel happens to be
+        raw[ch] = (min(max_gain, max(1.0 / max_gain, ref[ch] / base))
+                   if base >= 1.0 else 1.0 / max_gain)
     mean_gain = sum(raw.values()) / 3.0
     gains = []
     for ch in ("r", "g", "b"):
@@ -504,7 +638,25 @@ def grade_consistency_filter(ref, cur, max_luma=0.18, max_gain=1.10):
             gains.append(f"{ch}{ch}={g:.4f}")
     if gains:
         parts.append("colorchannelmixer=" + ":".join(gains))
-    return ",".join(parts)
+    vf = ",".join(parts)
+    return vf if vf else ""
+
+
+def grade_reference_from(stats):
+    """Episode reference look = the MEDIAN clip, not the first one.
+
+    Measured across the 19 real clips, the first scene happened to be a
+    mid-dark corridor and clip #21 was a fire at luma 114. Anchoring on
+    clip #1 would drag the fire down to corridor level.
+    """
+    vals = [s for s in stats if s]
+    if not vals:
+        return None
+    def med(ch):
+        xs = sorted(s[ch] for s in vals)
+        n = len(xs)
+        return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+    return {"r": med("r"), "g": med("g"), "b": med("b"), "luma": med("luma")}
 
 
 def needs_interpolation(src, target_fps, tolerance=0.9):
@@ -524,8 +676,12 @@ def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
     """Scale + (optional) grade + deflicker -> h264. Shared by the H3 path.
 
     When target_fps is given and the source is materially below it, the
-    frame rate is doubled with a duplicate-frame-free cadence change so the
-    clip does not judder on a 24fps timeline.
+    output is resampled to the timeline rate with `-r`. Be clear about what
+    that is: a FRAME-RATE CONVERSION that duplicates frames, not optical
+    flow. It removes the timebase mismatch on a cached low-fps clip but it
+    does NOT synthesise intermediate motion — a 12fps source promoted this
+    way still shows each frame twice. Real interpolation needs the RIFE
+    enhancer (rife_double), which only runs on the frame-sequence path.
     """
     vf = f"scale={out_w}:{out_h}"
     if filter_chain:
@@ -535,13 +691,9 @@ def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
         # shimmer diffusion models produce without smearing motion
         vf = f"{vf},deflicker=size=5:mode=am"
     cmd = [CONFIG["ffmpeg"], "-y", "-i", str(src), "-vf", vf]
-    src_fps = 0.0
     if target_fps:
         src_fps, _ = video_fps_duration(src)
         if 0 < src_fps < target_fps * 0.9:
-            # fps filter duplicates frames; a plain setpts retime keeps the
-            # timeline honest about duration either way, so prefer the
-            # interpolate when the enhancer produced one
             cmd += ["-r", str(target_fps)]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
             "-pix_fmt", "yuv420p", str(dst)]
@@ -573,51 +725,70 @@ def grade_clip_to_reference(src, dst, ref, out_w, out_h, max_passes=2,
     if not ref:
         return (_apply_clip_grade(src, dst, "", out_w, out_h,
                                   target_fps=target_fps), "", 0, 0.0)
-    chain, cur_src, passes = [], Path(src), 0
+    chain, cur_src, passes, created = [], Path(src), 0, []
     for attempt in range(1, max(1, max_passes) + 1):
         cur = clip_rgb_stats(cur_src)
         if cur is None:
             break
-        try:
-            vf = grade_consistency_filter(ref, cur)
-        except ValueError as e:
-            # too far apart to be a grade: a different scene, not drift.
-            # Encode it plainly rather than mangling the picture.
-            if passes == 0:
-                log(f"  colour grade skipped: {str(e)[:80]}", 2)
-            break
+        vf = grade_consistency_filter(ref, cur)
         if not vf:
             break
         last = attempt >= max_passes
         target = Path(dst) if last else Path(dst).with_name(
             Path(dst).stem + f".g{attempt}.mp4")
+        if not last:
+            created.append(target)
         if not _apply_clip_grade(cur_src, target, vf, out_w, out_h,
                                  target_fps=target_fps):
-            if not last:
-                target.unlink(missing_ok=True)
+            target.unlink(missing_ok=True)
+            _drop(created)
             return False, ",".join(chain), passes, 0.0
         chain.append(vf)
         passes = attempt
         cur_src = target
-        if not last:
-            after = clip_rgb_stats(target)
-            if after is None or _tint_error(ref, after) <= converge:
-                break  # good enough; the last pass already wrote dst? no:
         if last:
             break
-    # Promote the last intermediate if we stopped short of the final pass.
+        after = clip_rgb_stats(target)
+        if after is None or _tint_error(ref, after) <= converge:
+            # Converged. RENAME rather than re-encode: deflicker is a
+            # temporal filter, so a second pass through it is neither free
+            # nor idempotent — this halved the encode count per clip.
+            target.replace(dst)
+            cur_src = Path(dst)
+            break
+        # The correction is capped, so a clip further than the cap from the
+        # reference can never converge. A second pass would stack another
+        # capped nudge and flatten deliberate lighting (a fire scene pulled
+        # down to a dark alley). Stop at one.
+        if abs(ref["luma"] - cur["luma"]) > 255.0 * 0.42:
+            break
+    # Promote the last intermediate when we stopped short of a final pass
+    # (cur is None, refused, or nothing to do) — one plain encode, no grade.
     if cur_src != Path(dst):
         ok = _apply_clip_grade(cur_src, dst, "", out_w, out_h,
                                target_fps=target_fps)
     else:
         ok = Path(dst).exists()
-    for leftover in Path(dst).parent.glob(Path(dst).stem + ".g*.mp4"):
-        leftover.unlink(missing_ok=True)
+    _drop(created)
     if not ok:
+        # ffmpeg leaves a partial file on failure; never let it reach the
+        # timeline (it would die at validate_media after all the GPU work).
+        Path(dst).unlink(missing_ok=True)
         return False, ",".join(chain), passes, 0.0
     final = clip_rgb_stats(dst)
     return True, ",".join(chain), passes, (
         round(_tint_error(ref, final), 1) if final else 0.0)
+
+
+def _drop(paths):
+    """Unlink only the files this function created. A directory-wide
+    `<stem>.g*.mp4` glob would happily delete an unrelated
+    `scene_07.gallery.mp4` sitting next to it."""
+    for p in paths:
+        try:
+            Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _newest(paths):
@@ -677,9 +848,9 @@ PHASE_RULES = {
     "ops": ("ops", "one engine at a time, heat guard, services up"),
     "script": ("script", "uncensored, JSON-only, guards + diversity enforced on cached loads"),
     "sheets": ("characters", "6 views, fullbody-first anchor, bible-required"),
-    "images": ("images", "shot-aware framing (no torso), dpmpp_2m/karras, CFG 6, sheet anchor, grade-once"),
-    "clips": ("motion", "H3 Ref2VA int8 8-step, 24fps cadence, grade 0.45"),
-    "voice": ("voice", "XTTS user-clone, sidecar-fresh, -50dB trim, stereo master"),
+    "images": ("images", "shot-aware framing (no torso), euler/simple CFG 1 (flow-match), sheet anchor, grade-once"),
+    "clips": ("motion", "H3 Ref2VA int8, turbo LoRA, res_multistep/simple 20 steps, prompt describes scene + identity, 24fps"),
+    "voice": ("voice", "Qwen3-TTS user-clone, sidecar-fresh, -50dB trim, stereo master"),
     "lips": ("lipsync", "close-up only, 24fps echo, fail-mark fast"),
     "assembly": ("assembly", "no bridges, stereo, ducked normalize=0 mix, post-music norm, -14 LUFS TP-2.0, receipt"),
     "qa": ("qa", "voice assert, sync gate (deletes on fail), VLM issues cap, ledger+receipt"),
@@ -842,6 +1013,11 @@ _PROGRESS_OWNER = None
 _PROGRESS_LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
 TIME_BUDGET_S = 5400  # ponytail: full episode must land inside ~90 min
+# Params evolve_quality() may auto-apply. GPU-spend knobs stay here ONLY if
+# a render measures them as having an effect; an inert knob in a closed loop
+# oscillates and burns a full render per cycle. bright_boost was here and was
+# removed — it was a prompt prefix Qwen-Image ignored (see evolve_quality).
+AUTO_ALLOWLIST = ("image_steps",)
 
 
 def note_phase(name):
@@ -1020,7 +1196,7 @@ FAILURE_MODES = {
     "comfyui_down": ("ComfyUI not responding", "launch Comfy Desktop backend"),
     "comfyui_400": ("ComfyUI rejected workflow (bad node/input)", "see node_errors, retry degraded"),
     "comfyui_oom": ("ComfyUI out of memory", "halve frames/steps, retry"),
-    "tts_down": ("CosyVoice server not responding", "run cosy-server/server.py"),
+    "tts_down": ("Qwen3-TTS server not responding", "run cosy-server/server.py"),
     "stale_cache": ("Cached file older than its source", "delete cache, regenerate"),
     "missing_output": ("Expected output file absent after success", "retry once, then fail loud"),
     "disk_full": ("Output disk nearly full", "free space before rendering"),
@@ -1049,13 +1225,45 @@ def _llm_launch_cmd(vision=False):
         mmproj = Path(CONFIG.get("llm_vlm_mmproj", _home("llama-server", "models", "mmproj-Qwen3VL-8B-Instruct-F16.gguf")))
         # VRAM budget (16GB): VLM ~4.8GB GPU + Qwen-Image-2.1 GGUF + TTS 3.5GB.
         # Partial offload keeps grading co-resident with Comfy; lower -ngl on OOM.
+        # --image-min-tokens 1024: the loader warns Qwen-VL "requires at minimum
+        # 1024 image tokens to function correctly on grounding tasks"
+        # (llama.cpp issue 16842). Without it the grader sees a low-res crop
+        # and misses defects it is supposed to catch.
+        # ctx 4096, not 2048: the clip-vs-still check sends BOTH images, and
+        # 2 x 1024 image tokens does not fit 2048 — it came back as a bare
+        # HTTP 400 with no usable message.
         return [str(exe), "--model", str(model), "--mmproj", str(mmproj),
                 "--port", "8080", "--host", "127.0.0.1", "-ngl", "24",
-                "--ctx-size", "2048", "-ctk", "q8_0", "-ctv", "q8_0"]
-    model = Path(CONFIG.get("llm_gguf", _home("llama-server", "models", "Qwen3-14B-abliterated-Q4_K_M.gguf")))
+                "--ctx-size", "4096", "-ctk", "q8_0", "-ctv", "q8_0",
+                "--image-min-tokens", "1024"]
+    model = Path(CONFIG.get("llm_gguf", _home("llama-server", "models", "gemma-4-26B-A4B-it-ultra-uncensored-heretic.i1-IQ4_XS.gguf")))
+    # --reasoning off: guards the hybrid-reasoning failure mode where the model
+    # spends the whole token budget in reasoning_content and returns content="",
+    # so every script/scene generation would have received empty text. Qwen3
+    # needed it; Gemma-4 defaults enable_thinking to false in its own template,
+    # so this is belt-and-braces now. See rules/script.md.
+    #
+    # ctx 32768, not 8192: scene_target_count returns up to 30 scenes and a
+    # 25-scene chapter needs ~4300 completion tokens, so 8192 ctx left 4552 for
+    # a 3640-token prompt and the JSON truncated mid-array (finish_reason
+    # "length" -> unparseable -> 3x retry -> abort). Gemma-4-26B-A4B keeps
+    # long-range KV on only 5 of 30 layers and llama.cpp puts the whole KV
+    # cache in SYSTEM RAM, not VRAM, so context costs RAM (~1.1 GiB at 32k),
+    # not the 12.96 GB of weights that actually fill the 16 GB card. Measured
+    # free: no speed cost (9-scene probe ~192 s at 32k vs ~225 s at 8k).
+    # Trained max is 262144; raise llm_ctx if chapters get bigger.
+    #
+    # --parallel 1 is load-bearing, not a tuning knob: llama-server splits
+    # --ctx-size across slots, so the default 4 slots gave each one only
+    # 32768/4 = 8192. A 3640-token script prompt then had 4552 left, and the
+    # response was cut mid-array with finish_reason "length" — which reads
+    # exactly like a max_tokens cap but is not one. The pipeline is strictly
+    # one request at a time, so give the single slot the whole window.
     return [str(exe), "--model", str(model), "--port", "8080",
-            "--host", "127.0.0.1", "-ngl", "99",
-            "--ctx-size", "8192", "-ctk", "q8_0", "-ctv", "q8_0"]
+            "--host", "127.0.0.1", "-ngl", "99", "--parallel", "1",
+            "--ctx-size", str(int(CONFIG.get("llm_ctx", 32768))),
+            "-ctk", "q8_0", "-ctv", "q8_0",
+            "--reasoning", "off", "--reasoning-budget", "0"]
 
 
 _svc_cache_ep = {"ts": 0.0, "data": None}
@@ -1146,7 +1354,7 @@ def check_services():
 PREFLIGHT_TRIAGE_S = 7 * 24 * 3600  # unresolved criticals older than this
 LAST_PREFLIGHT_PROBLEMS = []       # set by preflight(); read by the API
 
-# Zero-shot voice-clone reference specs (CosyVoice 3 / XTTS family).
+# Zero-shot voice-clone reference specs (Qwen3-TTS family).
 # 6s is the hard floor below which the speaker embedding is underspecified;
 # 10-20s is the recommended band, 30-60s the quality ceiling.
 VOICE_REF_MIN_S = 6.0
@@ -1231,9 +1439,8 @@ def preflight(chapter_num):
               "h3_checkpoint": ("diffusion_models",),
               "h3_text_encoder": ("text_encoders",),
               "h3_vae": ("vae",),
-              "h3_pdd_lora": ("loras",),
-              "h3_skin_lora": ("loras",),
-              "h3_camera_lora": ("loras",)}
+              "h3_audio_vae": ("vae",),
+              "h3_turbo_lora": ("loras",)}
     _mroots = [Path(_home("AppData", "Local", "Comfy-Desktop", "ComfyUI-Shared", "models")),
                Path(_home("AppData", "Local", "Comfy-Desktop", "ComfyUI-Installs", "Sinner's World", "ComfyUI", "models"))]
     # Fail loud on a missing model file as well as a missing root. The old
@@ -1295,24 +1502,51 @@ def preflight(chapter_num):
                   f"{PREFLIGHT_TRIAGE_S // 86400}d: "
                 + "; ".join(str(e.get("symptom", "?"))[:80] for e in _open[:3]))
     vref = Path(ROOT / "cosy-server" / "ref.json")
-    # ponytail: single-engine pipeline — the user-voice ref must exist
+    # ponytail: single-engine pipeline — the user-voice ref must be usable
     # before GPU spend (no voice = no episode, fail here not at scene 1).
+    #
+    # Validate the file the TTS SERVER actually loads, not just ref.json's
+    # copy of it: server.py hardcodes REF_WAV and reports the real path on
+    # /health as "reference". Gating ref.json alone gave false assurance —
+    # it validated a 25s wav while the server was synthesising from a
+    # different (41s) file.
+    _served = None
+    try:
+        # http_get returns the parsed body, NOT (code, body) — unpacking it
+        # into two names silently "worked" by yielding the dict's KEYS.
+        _health = http_get(f"{CONFIG.get('tts_url', 'http://localhost:5003')}/health",
+                           timeout=5)
+        if isinstance(_health, dict) and _health.get("reference"):
+            _served = Path(_health["reference"])
+    except Exception:
+        _served = None
     try:
         with open(vref, encoding="utf-8") as f:
             _rj = json.load(f)
         _wav = Path(_rj.get("wav", ""))
-        if not (_wav.exists() and _rj.get("text", "").strip()):
-            problems.append(f"bad user voice ref: {vref} (wav must exist, text non-empty)")
-        else:
-            # Existence is not quality. CosyVoice/XTTS zero-shot cloning is
-            # specified for 6-30s of clean speech; a 1.5s or silent reference
-            # passes a bare exists() and poisons the cloned voice for the
-            # WHOLE episode — discovered only after every still and clip has
-            # been paid for. Gate duration and level now, for free.
-            _ref_problems = voice_ref_problems(_wav)
-            problems.extend(f"voice ref: {p}" for p in _ref_problems)
-    except Exception:
-        problems.append(f"missing user voice ref: {vref}")
+        if not _wav.exists():
+            problems.append(f"bad user voice ref: {vref} (wav does not exist: {_wav})")
+        if not str(_rj.get("text", "")).strip() and _served is None:
+            problems.append(f"user voice ref text missing in {vref}")
+        # Existence is not quality. XTTS zero-shot cloning is specified for
+        # 6-30s of clean speech; a 1.5s or silent reference passes a bare
+        # exists() and poisons the cloned voice for the WHOLE episode —
+        # discovered only after every still and clip has been paid for.
+        # Gate duration and level now, for free.
+        # ponytail: build the list explicitly. The previous form was a
+        # 2-tuple whose FIRST element was `()` when /health was unreachable,
+        # so the loop raised "not enough values to unpack" and the bare
+        # except below reported it as "missing user voice ref" — the gate
+        # blocked every render whenever the TTS server was down, which is
+        # exactly when you most need the message to be accurate.
+        _refs = [("ref.json", _wav)]
+        if _served:
+            _refs.append(("served by the TTS server", _served))
+        for _label, _path in _refs:
+            problems.extend(f"voice ref ({_label}): {p}"
+                            for p in voice_ref_problems(_path))
+    except Exception as e:
+        problems.append(f"missing/unreadable user voice ref: {vref} ({e})")
     # Rights manifest preflight gate. Fail-CLOSED: the old bare
     # `except Exception: log(WARN)` meant a missing/corrupt manifest or any
     # bug in the gate SKIPPED the check and let a render through with
@@ -1451,7 +1685,7 @@ def _num_word(n):
 
 
 def clean_tts_text(text):
-    """Normalize text so CosyVoice reads smoothly and accurately."""
+    """Normalize text so the TTS engine reads smoothly and accurately."""
     t = text.strip().strip('"').strip("'")
     t = re.sub(r"\[.*?\]", "", t)          # stage directions
     t = t.replace("…", ",").replace("...", ",")
@@ -1541,7 +1775,9 @@ def create_cinematic_shot(image_path, output_path, duration=5, fps=None, scene=N
 def create_parallax_clip(image_path, output_path, duration=5, fps=None, scene=None):
     """2.5D parallax: face-anchored foreground drifts against zooming background.
 
-    Falls back to cinematic shot when no face is found.
+    Falls back to a static cinematic pan when no face is found. Returns
+    "parallax", "cinematic" or None, because a parallax clip IS motion and the
+    still-pan gate must not count it as a degraded scene.
     """
     import numpy as np
     fps = fps or int(CONFIG.get("fps", 24))
@@ -1561,9 +1797,18 @@ def create_parallax_clip(image_path, output_path, duration=5, fps=None, scene=No
             _, found = det.detect(img)
             if found is not None:
                 faces = [f[:4] for f in found]
-        if not faces:
-            raise ValueError("no face for parallax")
-        x, y, w, h = [int(v) for v in max(faces, key=lambda f: f[2] * f[3])]
+        if faces:
+            x, y, w, h = [int(v) for v in max(faces, key=lambda f: f[2] * f[3])]
+        else:
+            # ponytail: a face is a refinement here, not a requirement. YuNet
+            # is trained on photographic faces and found one in 2 of 25 anime
+            # stills (measured), so raising here made parallax unreachable for
+            # every anime scene and the still-pan gate could never pass. Anchor
+            # on the centre third instead: the pass still produces real
+            # foreground drift against a zooming background, which is the whole
+            # point, instead of degrading to a static pan.
+            w, h = out_w // 3, out_h // 3
+            x, y = (out_w - w) // 2, (out_h - h) // 2
         pad = int(max(w, h) * 0.35)
         x0, y0 = max(0, x - pad), max(0, y - pad)
         x1, y1 = min(out_w, x + w + pad), min(out_h, y + h + pad)
@@ -1604,10 +1849,17 @@ def create_parallax_clip(image_path, output_path, duration=5, fps=None, scene=No
             Path(tmp).unlink()
         except Exception:
             pass
-        return ok and output_path.exists()
+        # "parallax" is a real 2.5D move, "cinematic" is the static pan. The
+        # caller counts them separately: the still-pan gate exists to catch
+        # panning stills masquerading as video, and it cannot tell them apart
+        # from a bool.
+        return "parallax" if (ok and output_path.exists()) else None
     except Exception as e:
         log(f"  [WARN] Parallax failed ({e}), cinematic fallback")
-        return create_cinematic_shot(image_path, output_path, duration=duration, fps=fps, scene=scene)
+        if create_cinematic_shot(image_path, output_path, duration=duration,
+                                 fps=fps, scene=scene):
+            return "cinematic"
+        return None
 
 
 def create_dual_shot_clip(image_a, image_b, output_path, duration=5, fps=None):
@@ -1797,7 +2049,7 @@ def ensure_tts():
         r = http_get(f"{tts_url}/health", timeout=5)
         return bool(r and r.get("status") == "ok" and r.get("loaded", False))
     except Exception:
-        log("[FAIL] CosyVoice server not running")
+        log("[FAIL] Qwen3-TTS server not running")
         return False
 
 
@@ -1912,6 +2164,27 @@ def _parse_probe(content, target=None):
              for s in scenes]
     texts = [t for t in texts if t]
     return not texts or len(set(texts)) / len(texts) >= 0.5
+
+
+def _load_cached_scenes(scenes_file):
+    """Load a cached scenes file and put it through the same validation as a
+    freshly generated script.
+
+    P1: renumber like fresh gens — one gapped/dupe number misaligned every
+    later scene via positional lists keyed by scene_num.
+    This used to be an inline loop with no type guard, so a cached file
+    holding a dict instead of a list died deep inside produce_episode with
+    "TypeError: 'str' object does not support item assignment".
+    """
+    with open(scenes_file, encoding="utf-8") as f:
+        scenes = loads_json(f.read())
+    try:
+        _normalize_scenes(scenes)
+    except (ValueError, AttributeError, TypeError) as e:
+        raise RuntimeError(
+            f"{Path(scenes_file).name} is not a list of scene objects ({e}). "
+            f"Fix the file or delete it to regenerate.") from e
+    return scenes
 
 
 def _normalize_scenes(scenes):
@@ -2143,8 +2416,7 @@ STUDIO RULES (adhere strictly):
   No prose, no fences, never a single object.
 
 CHAPTER:
-{_chapter_excerpt(chapter_text)}
-/no_think"""
+{_chapter_excerpt(chapter_text)}"""
 
     temp0 = float(CONFIG.get("llm_temperature", CONFIG.get("ollama_temperature", 0.2)))
     seed0 = int(CONFIG.get("llm_seed", CONFIG.get("ollama_seed", 42))) + chapter_num
@@ -2152,10 +2424,17 @@ CHAPTER:
     result, last_err = None, None
     for attempt in range(3):
         try:
-            # Slightly raise temperature on retries for a parseable answer
+            # Slightly raise temperature on retries for a parseable answer.
+            # timeout 900 / max_tokens 8192: a 25-scene chapter measured 4281
+            # completion tokens in 419 s, so the old 300/4096 pair truncated
+            # mid-array AND timed out on every attempt. The two other long
+            # generators in this file (motion-prompt expand, narrative check)
+            # pass their own small budgets and are unaffected.
             _probe = llm_chat([{"role": "user", "content": prompt}],
-                              timeout=300, temperature=temp0 + attempt * 0.1,
-                              seed=seed0 + attempt * 1000, max_tokens=4096)
+                              timeout=int(CONFIG.get("llm_script_timeout", 900)),
+                              temperature=temp0 + attempt * 0.1,
+                              seed=seed0 + attempt * 1000,
+                              max_tokens=int(CONFIG.get("llm_script_max_tokens", 8192)))
             # Validate parse early so a bad answer retries instead of crashing
             if _probe and _parse_probe(_probe, target):
                 result = {"message": {"content": _probe}}
@@ -2314,19 +2593,23 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     prop_tags = props_for_scene(scene)
     if prop_tags:
         prompt_text = f"{prompt_text}, {prop_tags}"
-    # Setting bible: world-building environments (white-sky city, Vethmore)
+    # Setting bible: world-building environments (white-sky city, Vethmore).
+    # ponytail: the world is a DEFAULT, not an opt-in. This gate used to add the
+    # environment only when the scene text happened to contain "white sky",
+    # "city" or "fog", so every other scene got NO world tags at all and Qwen
+    # filled the gap with its own default: bright suburban daylight. That is how
+    # a sunless gothic city render came out with a blonde schoolgirl under a
+    # blue sky. The series is set in the copy, so white_sky_city is the default
+    # and Vethmore (the original) is the explicit opt-out.
     settings = CHAR_BIBLE.get("settings", {})
     scene_text = " ".join([scene.get("narration", ""), scene.get("dialogue", ""),
                            scene.get("image_prompt", "")]).lower()
-    setting_keys = {"white_sky_city": ["white sky", "city", "street", "canal",
-                                       "terrace", "lamp", "vethmore copy", "fog"],
-                    "vethmore": ["vethmore", "coal smoke", "morning", "kitchen"]}
-    for skey, words in setting_keys.items():
-        if skey in settings and any(w in scene_text for w in words):
-            vtags = settings[skey].get("visual_tags", "")
-            if vtags:
-                prompt_text = f"{prompt_text}, {vtags}"
-                break
+    _vethmore_words = ("vethmore", "coal smoke", "morning", "kitchen")
+    _skey = "vethmore" if any(w in scene_text for w in _vethmore_words) \
+        else "white_sky_city"
+    _vtags = settings.get(_skey, {}).get("visual_tags", "")
+    if _vtags:
+        prompt_text = f"{prompt_text}, {_vtags}"
     # Shot preset direction (storyboard discipline)
     shot = " ".join(x for x in [scene.get("shot_size", ""), scene.get("angle", ""),
                                 scene.get("mood", "") + " mood" if scene.get("mood") else ""]
@@ -2370,11 +2653,9 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
 
     # ANIME DNA (researched): hard cel-shadow bands, weighted ink lines,
     # character rooted IN a painted environment, disciplined palette
-    bright_boost = "bright vivid lighting, " if CONFIG.get("auto_tune", {}).get("bright_boost") else ""
     _style = ANIMATION_STYLES[_animation_style(scene)]
     prompt_text = (
         "2d anime, masterpiece, best quality, absurdres, highres, "
-        f"{bright_boost}"
         "detailed face, detailed eyes, sharp pronounced facial structure, "
         "defined jawline and cheekbones, crisp facial detail, "
         f"{prompt_text}, "
@@ -2424,7 +2705,8 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     # backdrop over the scene (verified across denoise 0.55/0.7/0.85 and
     # span 0.30/0.55). LoRA present -> pure T2I, identity from the LoRA.
     _qwen_lora = None
-    if _sano and "qwen" in str(CONFIG.get("checkpoint", "")).lower():
+    _is_qwen_dit = "qwen" in str(CONFIG.get("checkpoint", "")).lower()
+    if _sano and _is_qwen_dit:
         for _l in sorted(f for _d in _comfy_dirs("models") if (_d / "loras").exists()
                          for f in (_d / "loras").glob(f"{_sano[0]}*.safetensors")):
             if _lora_is_qwen(_l):
@@ -2432,7 +2714,16 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                 break
         if _qwen_lora:
             log(f"  Qwen LoRA identity, skipping sheet anchor: {_qwen_lora.name}", 2)
-    if _sano and not _qwen_lora:
+    # ponytail: on a Qwen DiT the anchor is never used, LoRA or not. Measured
+    # on ch001: five consecutive the_man_with_the_box scenes all anchored from
+    # the same sheet front at denoise 0.7 and came back at pHash distance 0-2 —
+    # one picture repeated, which is what tripped the duplicate-still gate. At
+    # that denoise the anchor outvotes the prompt (no box in the box scene, no
+    # vials in the vials scene) and drags the sheet's flat backdrop in. The
+    # bible's danbooru_tags already carry identity in the text prompt, so pure
+    # T2I keeps the character AND obeys the shot. Kept for the legacy non-Qwen
+    # path, where none of this was measured.
+    if _sano and not _qwen_lora and not _is_qwen_dit:
         _sp = ROOT / "characters" / "sheets" / f"{_sano[0]}_front.png"
         if _sp.exists():
             try:
@@ -2501,8 +2792,13 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                 _model_ref, _clip_ref, _trigger = ["20", 0], ["20", 1], _ck
                 log(f"  LoRA: {_hits[-1].name} @ {_ls}", 2)
                 break
-        # Qwen native: the trigger is the LoRA's own token, not the file stem
-        _trigger = str(CONFIG.get("qwen_lora_trigger", "")).strip() or _trigger
+        # Qwen native: the trigger is the LoRA's own token, not the file stem.
+        # ponytail: only when a LoRA actually loaded ("20" is that node).
+        # The configured token belongs to ONE character (ohwx_edvyn) and was
+        # being appended to every Qwen prompt — including scenes with no LoRA
+        # behind it, which dragged LoRA-less characters toward Edvyn's face.
+        if "20" in _extra:
+            _trigger = str(CONFIG.get("qwen_lora_trigger", "")).strip() or _trigger
         _ptest = prompt_text + (f", {_trigger}" if _trigger else "")
         if _is_qwen:
             wf = {
@@ -2511,8 +2807,10 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                       if _unet_cls == "UnetLoaderGGUF" else
                       {"class_type": "UNETLoader",
                        "inputs": {"unet_name": _ckpt, "weight_dtype": "default"}}),
-                "0": {"class_type": "CLIPLoader",
-                      "inputs": {"clip_name": _te, "type": "qwen_image", "device": "cpu"}},
+                 "0": {"class_type": "CLIPLoader",
+                       "inputs": {"clip_name": _te, "type": "qwen_image",
+                                  "device": str(CONFIG.get(
+                                      "still_encoder_device", "default"))}},
                 "7": {"class_type": "VAELoader",
                       "inputs": {"vae_name": _vae}},
                  "2": {"class_type": "TextEncodeQwenImage21",
@@ -2525,14 +2823,15 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                       if _anchor else
                       {"class_type": "EmptyLatentImage",
                        "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}}),
-                "5": {"class_type": "KSampler",
-                      "inputs": {"seed": seed,
-                                 "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 30)),
-                                 "cfg": float(CONFIG.get("image_cfg", 6.0)),
-                                 "sampler_name": "dpmpp_2m", "scheduler": "karras",
-                                 "denoise": _sdenoise, "model": _model_ref,
-                                 "positive": ["2", 0], "negative": ["2", 1],
-                                 "latent_image": ["4", 0]}},
+                 "5": {"class_type": "KSampler",
+                       "inputs": {"seed": seed,
+                                  "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
+                                  "cfg": float(CONFIG.get("image_cfg", 1.0)),
+                                  "sampler_name": str(CONFIG.get("image_sampler", "euler")),
+                                  "scheduler": str(CONFIG.get("image_scheduler", "simple")),
+                                  "denoise": _sdenoise, "model": _model_ref,
+                                  "positive": ["2", 0], "negative": ["2", 1],
+                                  "latent_image": ["4", 0]}},
                 "6": {"class_type": "VAEDecode",
                       "inputs": {"samples": ["5", 0], "vae": ["7", 0]}},
                 "7b": {"class_type": "SaveImage",
@@ -2560,9 +2859,10 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                    "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}}),
             "5": {"class_type": "KSampler",
                   "inputs": {"seed": seed,
-                             "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 30)),
-                             "cfg": float(CONFIG.get("image_cfg", 6.0)),
-                             "sampler_name": "dpmpp_2m", "scheduler": "karras",
+                             "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
+                             "cfg": float(CONFIG.get("image_cfg", 1.0)),
+                             "sampler_name": str(CONFIG.get("image_sampler", "euler")),
+                             "scheduler": str(CONFIG.get("image_scheduler", "simple")),
                              "denoise": _sdenoise, "model": _model_ref,
                              "positive": ["2", 0], "negative": ["3", 0],
                              "latent_image": ["4", 0]}},
@@ -2628,7 +2928,6 @@ def generate_character_sheet(char_key):
     neg = ("worst quality, low quality, blurry, deformed, 3d render, cgi, "
            "photorealistic, multiple people, multiple faces, collage, grid, "
            "expression sheet, turnaround, sketch, multiple views, crowd, text, watermark")
-    bright_boost = "bright vivid lighting, " if CONFIG.get("auto_tune", {}).get("bright_boost") else ""
     # ponytail: fullbody FIRST as the I2I anchor — a bust anchor has no
     # body/angle info to reveal, so every view collapsed back to busts.
     _vdir = dict(SHEET_VIEWS)
@@ -2640,7 +2939,7 @@ def generate_character_sheet(char_key):
             return None
         set_progress("sheets", _order.index(vname) + 1, len(_order), f"{char_key} {vname}")
         prompt = (f"2d anime, single clean portrait, {vdir}, {base}, "
-                  f"{bright_boost}plain light gray background, no scenery, single character, solo, "
+                  "plain light gray background, no scenery, single character, solo, "
                   "one face only, sharp pronounced facial structure, defined jawline and "
                   "cheekbones, crisp facial detail, neutral expression, consistent character "
                   "design, official anime art, "
@@ -2685,8 +2984,11 @@ def generate_character_sheet(char_key):
                                "resolution": 1024}},
             "4": latent_node,
             "5": {"class_type": "KSampler",
-                   "inputs": {"seed": seed, "steps": 30, "cfg": float(CONFIG.get("image_cfg", 6.0)),
-                              "sampler_name": "dpmpp_2m", "scheduler": "karras",
+                   "inputs": {"seed": seed,
+                              "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
+                              "cfg": float(CONFIG.get("image_cfg", 1.0)),
+                              "sampler_name": str(CONFIG.get("image_sampler", "euler")),
+                              "scheduler": str(CONFIG.get("image_scheduler", "simple")),
                               "denoise": denoise, "model": ["1", 0],
                               "positive": ["2", 0], "negative": ["2", 1],
                               "latent_image": ["4", 0]}},
@@ -2695,8 +2997,11 @@ def generate_character_sheet(char_key):
             "8": {"class_type": "VAEEncode",
                   "inputs": {"pixels": ["6", 0], "vae": ["30", 0]}},
             "9": {"class_type": "KSampler",
-                   "inputs": {"seed": seed + 999, "steps": 20, "cfg": float(CONFIG.get("image_cfg", 6.0)),
-                              "sampler_name": "dpmpp_2m", "scheduler": "karras",
+                   "inputs": {"seed": seed + 999,
+                              "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
+                              "cfg": float(CONFIG.get("image_cfg", 1.0)),
+                              "sampler_name": str(CONFIG.get("image_sampler", "euler")),
+                              "scheduler": str(CONFIG.get("image_scheduler", "simple")),
                               "denoise": 0.35, "model": ["1", 0],
                               "positive": ["11", 0], "negative": ["11", 1],
                               "latent_image": ["8", 0]}},
@@ -2943,65 +3248,83 @@ def h3_dims(quality=None):
 
 
 def _h3_cfg(quality: str) -> dict:
-    """Resolve H3 config for quality tier, with fast defaults."""
+    """Resolve H3 config for quality tier, with fast defaults.
+
+    The engine settings now follow Comfy-Org's `video_minimax_h3_r2v`
+    template, which was run unmodified and DID preserve the reference still
+    (see _h3_lora_chain). What changed versus the old values: the int8
+    video VAE, 20 steps, and the text encoder on the GPU rather than the CPU.
+
+    Resolution is NOT raised: the official template runs at 0.4 MP (864x480),
+    SMALLER than the 960x544 this used, and it worked there — so canvas size
+    was never the cause.
+    """
     q = (quality or "fast").lower()
     if q == "final":
         return {
             "checkpoint": CONFIG.get("h3_final_checkpoint", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
             "text_encoder": CONFIG.get("h3_text_encoder", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
-            "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_fp16.safetensors"),
-            "steps": int(CONFIG.get("h3_final_steps", 8)),
+            "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
+            "audio_vae": CONFIG.get("h3_audio_vae", "minimax_h3_audio_vae_fp32.safetensors"),
+            "steps": int(CONFIG.get("h3_final_steps", 20)),
             "frames": int(CONFIG.get("h3_final_frames", 243)),
             "fps": int(CONFIG.get("h3_final_fps", 24)),
             "width": 1280, "height": 720,
+            "sampler": str(CONFIG.get("h3_sampler", "res_multistep")),
+            "scheduler": str(CONFIG.get("h3_scheduler", "simple")),
+            "encoder_device": str(CONFIG.get("h3_encoder_device", "default")),
+            "turbo_lora": CONFIG.get("h3_turbo_lora", ""),
         }
     return {
         "checkpoint": CONFIG.get("h3_checkpoint", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
         "text_encoder": CONFIG.get("h3_text_encoder", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
-        "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_fp16.safetensors"),
-        "steps": int(CONFIG.get("h3_steps", 8)),
+        "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
+        "audio_vae": CONFIG.get("h3_audio_vae", "minimax_h3_audio_vae_fp32.safetensors"),
+        "steps": int(CONFIG.get("h3_steps", 20)),
         "frames": int(CONFIG.get("h3_frames", 124)),
         "fps": int(CONFIG.get("h3_fps", 24)),
         "width": 960, "height": 544,
+        "sampler": str(CONFIG.get("h3_sampler", "res_multistep")),
+        "scheduler": str(CONFIG.get("h3_scheduler", "simple")),
+        "encoder_device": str(CONFIG.get("h3_encoder_device", "default")),
+        "turbo_lora": CONFIG.get("h3_turbo_lora", ""),
     }
 
 
 def _h3_lora_chain(workflow, model_ref, clip_ref, start_id=20, tier="fast"):
-    """Chain PDD 8-step + skin + camera LoRAs (Tomw852 weights).
+    """Attach the official Ref2VA turbo LoRA, model-only.
 
-    Missing LoRA files are skipped with a warning (PDD is required for
-    8-step; skin/camera are polish). Returns (workflow, model_ref, clip_ref).
+    REPLACED a 3-deep chain (PDD Acc-8Step + a photoreal-skin LoRA + a camera
+    LoRA) loaded through `LoraLoader`, which patched the 32B Qwen3-VL text
+    encoder as well as the DiT. That chain was measured NOT to preserve the
+    reference image: given a correct still of a man before a burning mill it
+    produced a mangled doll face in frame 1, and the result was invariant to
+    LoRA subsets, LoRA strength, step count, sampler chain, encoder device
+    and reference size.
 
-    ponytail: strengths are tier-aware. PDD is an 8-step ACCELERATION LoRA —
-    at 1.0 with 20+ steps it just oversmooths, and the skin LoRA is a
-    photoreal-people LoRA that fights 2d anime linework. The final tier
-    trades both down; the fast tier keeps the draft values.
+    The official `video_minimax_h3_r2v` template, run unmodified with its own
+    weights, followed the same still correctly. The only substantive
+    difference left was this LoRA: Comfy-Org ships a 4-step turbo LoRA built
+    for reference-to-video specifically (`minimax_h3_ref2v_turbo_4step_*`),
+    loaded model-only so the text encoder is never touched.
+
+    ponytail: if the turbo LoRA is absent we run with NO LoRA rather than
+    falling back to the old chain — the old chain is what produced broken
+    clips, so a silent fallback would reintroduce the bug.
     """
-    final = (tier or "fast").lower() == "final"
-    loras = [
-        (CONFIG.get("h3_pdd_lora", "MiniMax-H3-Ref2VA-Acc-8Step.safetensors"),
-         float(CONFIG.get("h3_final_pdd_strength", 0.5) if final
-               else CONFIG.get("h3_pdd_strength", 1.0))),
-        (CONFIG.get("h3_skin_lora", "h3-realism-people-t2v-i2v-r2v.safetensors"),
-         float(CONFIG.get("h3_final_skin_strength", 0.5) if final
-               else CONFIG.get("h3_skin_strength", 0.85))),
-        (CONFIG.get("h3_camera_lora", "camera_motion_h3_lora_v1_3000_pruned.safetensors"),
-         float(CONFIG.get("h3_camera_strength", 0.80))),
-    ]
-    nid = start_id
-    for name, weight in loras:
-        if not name:
-            continue
-        found = any((r / "loras" / name).exists() for r in _model_roots())
-        if not found:
-            log(f"  [WARN] H3 LoRA missing, skipped: loras/{name}", 2)
-            continue
-        workflow[str(nid)] = {"class_type": "LoraLoader",
-                              "inputs": {"model": model_ref, "clip": clip_ref,
-                                         "lora_name": name,
-                                         "strength_model": weight, "strength_clip": weight}}
-        model_ref, clip_ref = [str(nid), 0], [str(nid), 1]
-        nid += 1
+    clip_ref = clip_ref  # model-only: the clip encoder is never patched
+    name = CONFIG.get("h3_turbo_lora",
+                      "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors")
+    weight = float(CONFIG.get("h3_turbo_strength", 1.0))
+    if name and any((r / "loras" / name).exists() for r in _model_roots()):
+        workflow[str(start_id)] = {
+            "class_type": "LoraLoaderModelOnly",
+            "inputs": {"model": model_ref, "lora_name": name,
+                       "strength_model": weight}}
+        log(f"  H3 turbo LoRA: {name} @ {weight}", 2)
+        return workflow, [str(start_id), 0], clip_ref
+    log(f"  [WARN] H3 turbo LoRA missing (loras/{name}) — running without it",
+        1)
     return workflow, model_ref, clip_ref
 
 
@@ -3056,6 +3379,62 @@ def _h3_references(image_path, relay_frame=None):
     return refs, roles
 
 
+def _h3_prompt(scene):
+    """The ref2v prompt for one shot: scene description FIRST, then motion.
+
+    The ref2v prompt is a FULL video description, not just a motion note.
+    With motion words alone the model has no subject to hold and invents
+    one: measured on a correct still of a man before a burning mill, a
+    motion-only prompt produced an anime woman in a white dress indoors,
+    while this prompt (the same motion text prefixed with the scene's own
+    image_prompt) produced the man and the mill.
+
+    Comfy-Org's video_minimax_h3_r2v template does the same — it describes
+    its subject as well as the motion. This is the single decisive fix for
+    clips that ignored their still.
+    """
+    anim_hint = scene.get("animation_hint", "")
+    cam_move = scene.get("camera_move", "")
+    move_txt = {"push-in": "slow push in toward subject",
+                "pull-out": "slow pull out revealing surroundings",
+                "pan-left": "smooth pan left across the scene",
+                "pan-right": "smooth pan right across the scene",
+                "tracking": "tracking shot following subject movement",
+                "handheld": "subtle handheld sway, nervous tension"}.get(
+                    cam_move, anim_hint)
+    ambient = "hair and clothing sway gently, light flickers subtly, dust drifts"
+    if scene.get("lock_face", True):
+        still = ("subtle natural motion, gentle breathing, slight head shifts, "
+                 "natural blinking, same face, no morphing, ")
+    else:
+        still = "natural character motion, fluid movement, "
+    motion = (f"subject from <Picture 1>, {move_txt}, {ambient}, {still}"
+              "smooth controlled motion, natural physics, realistic weight and "
+              "momentum, follow-through motion, cloth and hair respond to "
+              "movement and air, feet planted when standing, no sliding, "
+              f"steady pace, {ANIMATION_STYLES[_animation_style(scene)]['motion']}")
+    desc = str(scene.get("image_prompt", "") or "").strip().rstrip(".")
+    # Identity has to be named too. The scene sentence alone ("a mill on fire
+    # at night, wide establishing shot") says nothing about WHO is in it, so
+    # the model invents a person: measured, the man in a dark coat became a
+    # girl in a white dress while the mill stayed correct. Reuse the same
+    # bible tags the still builder injects so the two agree on the face.
+    ident = []
+    for char_name in scene.get("characters", []) or []:
+        key = str(char_name).lower().replace(" ", "_")
+        cd = (CHAR_BIBLE or {}).get("characters", {}).get(key, {})
+        tags = cd.get("danbooru_tags") or cd.get("prompt_tags") or ""
+        if not tags:
+            bits = [cd.get(k, "") for k in
+                    ("hair", "eyes", "clothing", "distinguishing_features")]
+            tags = ", ".join(b for b in bits if b)
+        if tags:
+            ident.append(str(tags).strip())
+    lead = ", ".join(x for x in [desc] + ident if x)
+    prompt = f"{lead}, {motion}" if lead else motion
+    return extend_motion_prompt(prompt, scene)
+
+
 def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, length=None,
                      seed_offset=0, relay_frame=None):
     """Generate H3 Ref2VA clip with quality tier + OOM fallback."""
@@ -3085,11 +3464,13 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
                  seed_offset=0, relay_frame=None):
     """Internal: try H3 Ref2VA clip. Returns filename or raises.
 
-    Graph: UNETLoader(int8) + LoRAs -> MiniMaxH3ReferenceToVideo(this shot's
-    keyframe as <Picture 1>, plus the previous shot's last frame as
-    <Picture 2> when a relay frame is staged) -> KSampler(8-step, CFG 1.0
-    guidance-free) -> VAEDecode -> SaveVideo. Video track only; episode
-    audio stays narration (XTTS).
+    Graph: UNETLoader(int8) + turbo LoRA (model-only) ->
+    MiniMaxH3ReferenceToVideo(this shot's keyframe as <Picture 1>, plus the
+    previous shot's last frame as <Picture 2> when a relay frame is staged) ->
+    the official sampler chain (RandomNoise/BasicGuider/KSamplerSelect/
+    BasicScheduler/SamplerCustomAdvanced, res_multistep+simple, 20 steps) ->
+    VAEDecode + VAEDecodeAudio -> CreateVideo -> SaveVideo. H3 also generates
+    audio, but the episode voice is XTTS, so the audio track is not used.
     """
     cfg = _h3_cfg(quality)
     if length is None:
@@ -3100,9 +3481,14 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
     ckpt = cfg["checkpoint"]
     t5 = cfg["text_encoder"]
     vae = cfg["vae"]
+    audio_vae = cfg.get("audio_vae") or ""
     h3_steps = int(scene.get("h3_steps", cfg["steps"]))
     h3_fps = cfg["fps"]
-    for _name, _sub in ((ckpt, "diffusion_models"), (t5, "text_encoders"), (vae, "vae")):
+    # device: official template runs the 32B Qwen3-VL encoder on the GPU
+    # ("default"), not the CPU. On 16GB it fits alongside the int8 DiT.
+    enc_device = str(CONFIG.get("h3_encoder_device", "default"))
+    for _name, _sub in ((ckpt, "diffusion_models"), (t5, "text_encoders"),
+                        (vae, "vae"), (audio_vae, "vae")):
         if _name and not any((r / _sub / _name).exists() for r in _model_roots()):
             raise FileNotFoundError(f"H3 model missing: {_sub}/{_name} — fix config or install file, fallback is parallax")
     scene_num = scene.get("scene_number", 1)
@@ -3110,71 +3496,70 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
     prefix = f"ch{chapter_num:03d}_h3{scene_num:02d}_{seed}_{uuid.uuid4().hex}"
     # ponytail: the old default "slow cinematic push in" fired on every scene
     # with no animation_hint, and H3 read it literally — the rain-dance test
-    # ended on a face close-up instead of a push-in. Default to NO camera
-    # instruction; the camera LoRA handles framing, and an explicit
-    # scene["camera_move"] still wins.
-    anim_hint = scene.get("animation_hint", "")
-    cam_move = scene.get("camera_move", "")
-    move_txt = {"push-in": "slow push in toward subject",
-                "pull-out": "slow pull out revealing surroundings",
-                "pan-left": "smooth pan left across the scene",
-                "pan-right": "smooth pan right across the scene",
-                "tracking": "tracking shot following subject movement",
-                "handheld": "subtle handheld sway, nervous tension"}.get(cam_move, anim_hint)
-    ambient = "hair and clothing sway gently, light flickers subtly, dust drifts"
-    if scene.get("lock_face", True):
-        still = "subtle natural motion, gentle breathing, slight head shifts, natural blinking, same face, no morphing, "
-    else:
-        still = "natural character motion, fluid movement, "
-    prompt_text = (f"subject from <Picture 1>, {move_txt}, {ambient}, {still}smooth controlled motion, "
-                   "natural physics, realistic weight and momentum, follow-through motion, "
-                   "cloth and hair respond to movement and air, feet planted when standing, "
-                   f"no sliding, steady pace, {ANIMATION_STYLES[_animation_style(scene)]['motion']}")
-    prompt_text = extend_motion_prompt(prompt_text, scene)
+    # ended on a face close-up instead of a push-in. _h3_prompt defaults to
+    # NO camera instruction; an explicit scene["camera_move"] still wins.
+    prompt_text = _h3_prompt(scene)
 
     workflow = {
         "1": {"class_type": "UNETLoader",
               "inputs": {"unet_name": ckpt, "weight_dtype": "default"}},
         "0": {"class_type": "CLIPLoader",
-              "inputs": {"clip_name": t5, "type": "minimax", "device": "cpu"}},
+              "inputs": {"clip_name": t5, "type": "minimax", "device": enc_device}},
         "7": {"class_type": "VAELoader", "inputs": {"vae_name": vae}},
         "4": {"class_type": "LoadImage", "inputs": {"image": image_path}},
     }
+    if audio_vae:
+        workflow["8"] = {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}}
     workflow, _mref, _cref = _h3_lora_chain(workflow, ["1", 0], ["0", 0],
                                             tier=(quality or "fast"))
     # Continuity relay: node "3" loads the previous shot's final frame as
     # <Picture 2>. Only wired when a relay frame was actually staged.
-    # ponytail: "3" is the free slot — "5" is the KSampler and workflow.update()
+    # ponytail: "3" is the free slot — "5" is the sampler and workflow.update()
     # below would clobber a LoadImage parked there.
     if relay_frame:
         workflow["3"] = {"class_type": "LoadImage",
                          "inputs": {"image": str(relay_frame)}}
     _refs, _roles = _h3_references(image_path, relay_frame)
-    workflow["2"] = {"class_type": "MiniMaxH3ReferenceToVideo",
-                     "inputs": {"clip": _cref, "vae": ["7", 0],
-                                "prompt": f"{_roles} {prompt_text}",
-                                "width": width, "height": height, "length": length,
-                                # autogrow slot is a dict (ref_images), not a
-                                # flat ref_image_1 kwarg (live-verified).
-                                # "match" is required for identity fidelity —
-                                # "max" can distort per the H3 docs.
-                                "ref_image_size": "match",
-                                "ref_images": _refs}}
+    _h3_inputs = {"clip": _cref, "vae": ["7", 0],
+                  "prompt": f"{_roles} {prompt_text}",
+                  "width": width, "height": height, "length": length,
+                  # autogrow slot is a dict (ref_images), not a flat
+                  # ref_image_1 kwarg (live-verified). "match" is the
+                  # official value.
+                  "ref_image_size": "match",
+                  "ref_images": _refs}
+    if audio_vae:
+        _h3_inputs["audio_vae"] = ["8", 0]
+    workflow["2"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": _h3_inputs}
+    # Official sampler chain (RandomNoise -> BasicGuider -> KSamplerSelect ->
+    # BasicScheduler -> SamplerCustomAdvanced). PDD/turbo are guidance-free,
+    # so the single conditioning output feeds the guider.
+    _sampler = str(CONFIG.get("h3_sampler", "res_multistep"))
+    _scheduler = str(CONFIG.get("h3_scheduler", "simple"))
     workflow.update({
-        # ponytail: PDD Acc-8Step is guidance-free (CFG 1.0) — negative carries
-        # no weight, so the single conditioning output feeds both sockets.
-        "5": {"class_type": "KSampler",
-              "inputs": {"seed": seed, "steps": h3_steps, "cfg": 1.0,
-                         "sampler_name": "euler", "scheduler": "normal",
-                         "denoise": 1.0, "model": _mref,
-                         "positive": ["2", 0], "negative": ["2", 0],
-                         "latent_image": ["2", 1]}},
-        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["7", 0]}},
-        "11": {"class_type": "CreateVideo", "inputs": {"images": ["6", 0], "fps": float(h3_fps)}},
-        "12": {"class_type": "SaveVideo",
-               "inputs": {"video": ["11", 0], "filename_prefix": prefix,
-                          "format": "mp4", "codec": "h264"}},
+        "40": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
+        "41": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": _sampler}},
+        "42": {"class_type": "BasicScheduler",
+               "inputs": {"model": _mref, "scheduler": _scheduler,
+                          "steps": h3_steps, "denoise": 1.0}},
+        "43": {"class_type": "BasicGuider",
+               "inputs": {"model": _mref, "conditioning": ["2", 0]}},
+        "44": {"class_type": "SamplerCustomAdvanced",
+               "inputs": {"noise": ["40", 0], "guider": ["43", 0],
+                          "sampler": ["41", 0], "sigmas": ["42", 0],
+                          "latent_image": ["2", 1]}},
+        "6": {"class_type": "VAEDecode", "inputs": {"samples": ["44", 0], "vae": ["7", 0]}},
     })
+    if audio_vae:
+        workflow["9"] = {"class_type": "VAEDecodeAudio",
+                         "inputs": {"samples": ["44", 0], "vae": ["8", 0]}}
+    workflow["11"] = {"class_type": "CreateVideo",
+                      "inputs": {"images": ["6", 0], "fps": float(h3_fps)}}
+    if audio_vae:
+        workflow["11"]["inputs"]["audio"] = ["9", 0]
+    workflow["12"] = {"class_type": "SaveVideo",
+                      "inputs": {"video": ["11", 0], "filename_prefix": prefix,
+                                 "format": "mp4", "codec": "h264"}}
     result = http_post_json(f"{CONFIG['comfyui_url']}/prompt",
                             {"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=30)
     prompt_id = result["prompt_id"]
@@ -3417,19 +3802,23 @@ def frames_to_clip(src_file, clip_path, fps=None, max_sec=None):
             return False
     cugan_frames(work)  # ponytail: silent no-op when exe/flag missing
     out_fps = fps
-    # Interpolation gate was `fps < 20` — but `fps` is the OUTPUT rate we ask
-    # the encoder for (echo_fps, 24), so the branch was never true and RIFE
-    # never ran. Decide from the frames we actually HAVE: if the sequence is
-    # too short to cover the slot at the timeline rate, it is a low-fps
-    # source and interpolating is real work rather than duplication.
-    native_fps = fps
-    if max_sec and len(frames) > 1:
-        span = max(1, int(len(frames) * min(1.0, max_sec / (len(frames) / max(1, fps)))))
-        native_fps = span / float(max(1e-6, max_sec))
-    if native_fps < fps * 0.8 and rife_double(work):
-        out_fps = fps
-        log(f"  frames_to_clip: source ~{native_fps:.1f}fps, interpolated "
-            f"to {out_fps}", 2)
+    # The old gate compared fps against the literal 20 — but `fps` is the
+    # OUTPUT rate we hand the encoder (echo_fps, 24), so that branch was
+    # never true and RIFE never ran once.
+    #
+    # The honest question for a frame SEQUENCE is: did the engine hand back
+    # enough frames to cover the slot at the timeline rate? If it returned
+    # fewer than max_sec*fps frames, the sequence really is low-fps and
+    # interpolating synthesises new motion rather than duplicating frames.
+    # (An earlier version computed a "native_fps" from the already-trimmed
+    # list, which was self-referentially always ~fps and never fired.)
+    if max_sec and fps > 0:
+        needed = max(1, int(round(float(max_sec) * fps)))
+        delivered = len(frames)
+        if delivered < needed * 0.95 and rife_double(work):
+            out_fps = fps
+            log(f"  frames_to_clip: engine returned {delivered} frames for a "
+                f"{needed}-frame slot — RIFE interpolated to {out_fps}fps", 2)
     cmd = [CONFIG["ffmpeg"], "-y", "-framerate", str(out_fps), "-start_number", "1",
            "-i", str(work / "f%05d.png"),
            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
@@ -3482,6 +3871,86 @@ def _count_faces(img_path):
         return -1
 
 
+def still_drift(clip_frame, still):
+    """How far a clip's first frame has drifted from the still it came from.
+
+    1.0 = identical structure, 0.0 = unrelated. This is the check
+    grade_clip() structurally cannot do: it compares a clip's first and last
+    frames, so a model that invents a DIFFERENT subject and then stays
+    consistent with itself scores perfectly. A real ch900 render turned a wide
+    night mill into a mangled doll-face close-up and every internal check
+    passed.
+
+    ponytail: NOT calibrated as a gate. Measured on 3 real clips the clean
+    ones scored 0.084 and the broken one 0.366, so a single spatial threshold
+    does not separate them and any number I picked would be fitted to noise.
+    Recorded as a receipt fact and escalated by the VLM (which can actually
+    judge) instead. Promote to a hard gate once enough real clips exist to
+    fit a threshold on.
+    """
+    try:
+        import numpy as _np
+        from PIL import Image
+        with Image.open(clip_frame) as im:
+            a = _np.asarray(im.convert("L").resize((32, 32), Image.BILINEAR),
+                            dtype=_np.float32)
+        with Image.open(still) as im:
+            b = _np.asarray(im.convert("L").resize((32, 32), Image.BILINEAR),
+                            dtype=_np.float32)
+        if a.std() == 0 or b.std() == 0:
+            return 0.0
+        return round(float(_np.corrcoef(a.ravel(), b.ravel())[0, 1]), 3)
+    except Exception:
+        return None
+
+
+def _vlm_clip_matches_still(clip_frame, still, scene):
+    """Ask the vision model whether a clip still shows what the scene asked
+    for. Returns (ok, note) or (None, '') when the VLM is down.
+
+    The histogram and face heuristics cannot see a subject swap in a wide
+    shot: there is no face to count, and a consistent hallucination keeps its
+    own histogram. This is the only check that can.
+    """
+    if not vlm_available():
+        return None, ""
+    want = str(scene.get("image_prompt", ""))[:300]
+    try:
+        import base64 as _b64
+        from json_util import oai_chat as _chat, oai_image_part as _part
+        with open(clip_frame, "rb") as f:
+            cb = _b64.b64encode(f.read()).decode()
+        with open(still, "rb") as f:
+            sb = _b64.b64encode(f.read()).decode()
+        txt = _chat(_llm_base(), [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text":
+                    f"The first image is the STILL the clip was animated from. "
+                    f"The second image is the first frame of the clip itself. "
+                    f"The clip should depict: {want!r}\n"
+                    "Reply ONLY valid JSON: "
+                    '{"matches": true|false, "subject": "short", '
+                    '"deformed": true|false, "note": "short"}. '
+                    "Report matches=false if the clip's subject, framing or "
+                    "scene changed into something else, or if the first "
+                    "frame is a different character or place than the still. "
+                    "deformed=true if the face or anatomy is malformed "
+                    "(blown-out eyes, melted features, asymmetric skull)."},
+                _part(sb), _part(cb)]}],
+            # Two 1024-token images is heavy vision prefill on a partial
+            # offload; 120s timed out on a 5080. Runs once per clip and only
+            # warns, so the wait is worth it.
+            timeout=420, max_tokens=180)
+        m = re.search(r"\{.*\}", txt or "", flags=re.DOTALL)
+        if not m:
+            return None, "unparseable"
+        d = json.loads(m.group(0))
+        return bool(d.get("matches", True)), str(d.get("note", ""))[:80]
+    except Exception as e:
+        return None, str(e)[:60]
+
+
 def grade_clip(first_frame, last_frame):
     """Grade a clip: fail on hallucinated faces or subject jumps.
 
@@ -3527,7 +3996,7 @@ def clip_frames(src_file):
     base = re.sub(r"_\d+_\.png$", "", src_file.name)
     return sorted(src_file.parent.glob(base + "_*.png"))
 
-# --- TTS Engine (CosyVoice clone server, single engine) -----------
+# --- TTS Engine (Qwen3-TTS clone server, single engine) -----------
 def check_tts_server():
     try:
         tts_url = CONFIG.get("tts_url", "http://localhost:5003")
@@ -3560,13 +4029,19 @@ def _tts_fingerprint(text, speed):
     wav = Path(ref["wav"])
     if not wav.is_absolute():
         wav = ref_path.parent / wav
-    model = Path(CONFIG.get("tts_model_dir", ROOT / "cosy-server" / "repo" /
-                            "pretrained_models" / "Fun-CosyVoice3-0.5B"))
+    # Weights live in the HF hub cache, not a local dir, so there is no
+    # model_files walk. `tts_model` is the cache-invalidation key: bumping it
+    # is what retires every cached wav when the engine changes.
+    # ponytail: x_vector_only_mode MUST be in the fingerprint. It is set in
+    # cosy-server/server.py, not in config.json, so editing the server left
+    # every cached wav "valid" and the pipeline kept shipping the pre-fix
+    # audio — which had the reference lyric ("was meant to be") prefixed to
+    # every scene. A cache key that omits a generation parameter is worse
+    # than no cache: it looks correct and serves stale output.
     return {"text": text, "speed": speed, "reference": _file_fingerprint(ref_path),
-            "wav": _file_fingerprint(wav), "model": str(model.resolve()),
-            "model_id": CONFIG.get("tts_model", "Fun-CosyVoice3-0.5B"),
-            "model_files": [[str(p.relative_to(model)), p.stat().st_size, p.stat().st_mtime_ns]
-                            for p in sorted(model.rglob("*")) if p.is_file()],
+            "wav": _file_fingerprint(wav),
+            "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+            "x_vector_only": True,  # cosy-server pins this; see its _get()
             "url": CONFIG.get("tts_url", "http://localhost:5003")}
 
 
@@ -3584,7 +4059,7 @@ _SENT_END = re.compile(r"(?<=[.!?…])\s+|\n+")
 def split_for_tts(text, max_chars=220, min_words=4):
     """Split narration at sentence boundaries for chunked synthesis.
 
-    CosyVoice / XTTS are autoregressive LMs: one long request drifts and the
+    Autoregressive TTS (Qwen3-TTS) drifts on one long request and the
     speaker embedding weakens as context grows. The engines' own guidance is
     to split on sentence boundaries and stitch with a short gap. A whole
     scene used to go to /cosy in a single POST.
@@ -3627,18 +4102,34 @@ def split_for_tts(text, max_chars=220, min_words=4):
     return out or [text]
 
 
-def _concat_wavs(parts, dest, gap_s=0.12, sr=44100):
-    """Concatenate WAVs with a short silence gap. Returns dest or None."""
+def _concat_wavs(parts, dest, gap_s=0.12, sr=None):
+    """Concatenate WAVs with a short silence gap. Returns dest or None.
+
+    The sample rate is read off the FIRST segment, not hardcoded. The TTS
+    server is XTTS v2, whose native output is 24000 Hz — a hardcoded 44100
+    made `_concat_wavs` raise on every real segment, so 100% of chunked
+    synths failed and the render aborted on the voiceless-scene gate.
+    Resampling is unnecessary: the segments come from one engine and are
+    already uniform, so the only thing to verify is that they AGREE.
+    """
     import numpy as _np
     try:
         chunks = []
         for p in parts:
             with wave.open(str(p), "rb") as w:
-                if w.getframerate() != sr or w.getnchannels() != 1:
-                    raise ValueError(f"unexpected wav format: {p}")
+                if w.getnchannels() != 1 or w.getsampwidth() != 2:
+                    raise ValueError(f"unexpected wav format "
+                                     f"({w.getnchannels()}ch/"
+                                     f"{w.getsampwidth() * 8}bit): {p}")
+                rate = w.getframerate()
+                if sr is None:
+                    sr = rate
+                elif rate != sr:
+                    raise ValueError(
+                        f"mixed sample rates ({rate} vs {sr}): {p}")
                 chunks.append(_np.frombuffer(w.readframes(w.getnframes()),
                                             dtype="<i2"))
-        if not chunks:
+        if not chunks or not sr:
             return None
         gap = _np.zeros(int(gap_s * sr), dtype="<i2")
         joined = chunks[0]
@@ -3659,7 +4150,7 @@ def _concat_wavs(parts, dest, gap_s=0.12, sr=44100):
 
 
 def generate_tts(text, output_path, is_narration=True, character_name=None):
-    """Generate TTS with the user's cloned voice (CosyVoice, single engine).
+    """Generate TTS with the user's cloned voice (Qwen3-TTS, single engine).
 
     One narrator voice for everything. Sidecar cache decides freshness.
     """
@@ -3683,7 +4174,7 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         except OSError:
             pass
     if not check_tts_server():
-        log("  [ERROR] CosyVoice server not running or stale reference loaded")
+        log("  [ERROR] Qwen3-TTS server not running or stale reference loaded")
         return False
 
     tts_url = CONFIG.get("tts_url", "http://localhost:5003")
@@ -3697,11 +4188,13 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     try:
         import requests
         _floor = max(0.5, len(text) / 30.0)
-        # Chunked synthesis. CosyVoice/XTTS are autoregressive LMs — one long
-        # request drifts and the speaker embedding weakens as context grows.
-        # Split on sentence boundaries, synthesize each with the same
-        # reference (the engine re-anchors the voice per request) and stitch
-        # with a short breath. A whole scene used to be a single POST.
+        # Chunked synthesis. Autoregressive TTS (XTTS, Qwen3-TTS) drifts on one
+        # long request and the speaker embedding weakens as context grows, so
+        # split on sentence boundaries, synthesize each with the same
+        # reference, and stitch with a short breath. The server builds its
+        # clone prompt once at startup and reuses it, so every segment is
+        # anchored to the identical reference. A whole scene used to be a
+        # single POST.
         _segs = split_for_tts(text)
         _chunked = len(_segs) > 1
         for _attempt in range(1, 4):
@@ -3755,6 +4248,10 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 _parts.append(_seg_wav)
             if len(_parts) == len(_segs):
                 if _concat_wavs(_parts, output_path) is not None:
+                    # clean the segments here too: the success path used to
+                    # break out and leave .segNN.wav littering voice/
+                    for _p in _parts:
+                        _p.unlink(missing_ok=True)
                     break
                 _failed = "stitch failed"
             for _p in _parts:
@@ -3768,7 +4265,7 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
             return False
         if _chunked:
             log(f"  TTS generated from {len(_segs)} sentence segments "
-                f"(voice re-anchored per segment)")
+                f"(one voice anchor reused per segment)")
         try:
             import numpy as np
             with wave.open(str(output_path), "rb") as w:
@@ -3781,15 +4278,30 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         except (wave.Error, OSError) as e:
             raise RuntimeError(f"unusable TTS audio: {e}")
         # Trim dead air + headroom (engine-agnostic): clean slot edges.
+        #
+        # ponytail 2026-09-30: the previous chain ran
+        #   silenceremove(...-50dB) , areverse , silenceremove(...-50dB) , areverse
+        # and it was DELETING SPOKEN AUDIO, not silence. silenceremove gates on
+        # LEVEL, so the decaying tail of a word and any inter-word pause fall
+        # under the threshold and get removed. Measured on real output, scene
+        # "He opened it." lost 1.02s of 1.68s — 61% — and became "Ope". Whisper
+        # on the same wav before the trim heard the whole sentence; after it,
+        # "open." The bug was invisible because the file still "looked fine"
+        # and still measured loud.
+        #
+        # Fix: head trim only, gated on a true-silence level (-60dB) with a
+        # short min duration. The TAIL is left alone on purpose: the
+        # assembler's scene durations already come from the narration length
+        # (compute_scene_durations), so trailing dead air costs nothing there,
+        # whereas trimming it costs the last syllable.
         try:
             trimmed = output_path.with_suffix(".trim.wav")
             trim = subprocess.run(
                 [CONFIG["ffmpeg"], "-y", "-i", str(output_path),
-                 "-af", "silenceremove=start_periods=1:start_duration=0.2:"
-                        "start_threshold=-50dB,areverse,silenceremove=start_periods=1:"
-                        "start_duration=0.15:start_threshold=-50dB,areverse,"
+                 "-af", "silenceremove=start_periods=1:start_duration=0.1:"
+                        "start_threshold=-60dB,"
                         "apad=pad_dur=0.25,volume=-3dB",
-                 str(trimmed)],
+                 "-ar", "24000", "-ac", "1", str(trimmed)],
                 capture_output=True, timeout=60)
             if trim.returncode == 0 and trimmed.exists() and trimmed.stat().st_size > 0:
                 trimmed.replace(output_path)
@@ -4331,25 +4843,32 @@ def _promote_media(final_clip, output, scenes, dialogue_audios):
         if loud is None:
             raise RuntimeError("Loudness measurement failed — cannot verify the mix")
         _LAST_ASSEMBLY["loudness"] = loud
-        # programme = speech anchor + bed, so the ceiling is the target plus
-        # the bed's contribution; the floor catches an un-normalised master.
+        # Programme = speech anchor + bed, so the ceiling is the target plus
+        # the bed's contribution (EBU R128 s4 anchor-based normalisation).
+        # The floor is deliberately wide: the BED pushes measured LUFS DOWN,
+        # and a 1.0 LU floor false-failed normal mixes. The ceiling is the
+        # part that catches real problems (an un-normalised master is far
+        # LOUDER, not quieter).
         _hi = float(CONFIG.get("lufs_target", -14)) + 3.0
-        _lo = float(CONFIG.get("lufs_target", -14)) - 1.0
+        _lo = float(CONFIG.get("lufs_target", -14)) - 3.0
         if not (_lo <= loud["lufs"] <= _hi):
             raise RuntimeError(
                 f"Loudness gate failed: {loud['lufs']:.1f} LUFS outside "
                 f"[{_lo:.0f}, {_hi:.0f}] (target {CONFIG.get('lufs_target')}, "
                 f"speech anchor + music bed)")
-        # LRA was set to 11 in every loudnorm call and never checked. A wide
-        # LRA means the mix pumps — the limiter fighting the bed — which is
-        # audible as narration ducking under the music.
+        # LRA is a WARNING, never a block. Measured on this project's own
+        # music beds at the default music_volume, LRA lands at 10.6-17.3 LU —
+        # so a hard threshold at 14 aborted renders deterministically on two
+        # of three tracks, and which track you get is a mood-hash coin flip.
+        # loudnorm's LRA is also a 3-second-window estimate, not a
+        # broadcast-grade meter, so it is not trustworthy enough to abort on.
+        _LAST_ASSEMBLY["lra"] = loud["lra"]
         _lra_max = float(CONFIG.get("lra_max", 14.0))
         if loud["lra"] > _lra_max:
-            raise RuntimeError(
-                f"Loudness-range gate failed: LRA {loud['lra']:.1f} LU exceeds "
-                f"{_lra_max:g} — the mix is pumping; lower music_volume or "
-                f"widen the sidechain release")
-        _LAST_ASSEMBLY["lra"] = loud["lra"]
+            log(f"  [WARN] mix is wide (LRA {loud['lra']:.1f} LU > "
+                f"{_lra_max:g}) — narration may pump against the bed. "
+                f"RAISING music_volume compresses it; lowering it does not.",
+                1)
         peak = qa_true_peak(candidate)
         _LAST_ASSEMBLY.update({"true_peak": peak, "tp_peak_db": peak["peak_dbtp"]})
         if not peak["passed"]:
@@ -4441,8 +4960,9 @@ _LAST_ASSEMBLY = {}
 # _LAST_ASSEMBLY.clear(), which silently threw these away — so a still-pan
 # downgrade or a fast-tier episode was invisible in the final receipt, which
 # is exactly when someone reads the receipt.
-_CLIP_PHASE_KEYS = ("cinematic_fallbacks", "video_clips", "h3_tiers",
-                    "duplicate_stills", "relay_used")
+_CLIP_PHASE_KEYS = ("cinematic_fallbacks", "video_clips", "parallax_clips",
+                    "h3_tiers", "duplicate_stills", "relay_used", "colour_grade",
+                    "clip_still_drift", "clip_still_vlm_flags")
 
 
 def _clear_assembly_keys():
@@ -4455,6 +4975,13 @@ def _clear_assembly_keys():
 # measure a different target than the mix was normalised to.
 _TP_LIMIT = -2.0
 _TP_TOL = 0.1
+# The limiter works on SAMPLE peak; the gate measures TRUE peak. Inter-sample
+# overshoot from the resample/convert runs ~0.15 dB above sample peak, so a
+# limiter set exactly at the ceiling publishes a file the gate then rejects.
+# A real ch900 render measured -1.85 dBTP against a -1.9 limit and refused to
+# promote: 0.05 dB over, on a chain whose margin was zero by construction.
+# Give the limiter headroom so the ceiling is met, and keep the gate tight.
+_TP_LIMIT_HEADROOM = 0.3
 
 
 def _limit_only(src_wav, dst_wav, sr=44100, timeout=300):
@@ -4474,7 +5001,8 @@ def _limit_only(src_wav, dst_wav, sr=44100, timeout=300):
     voice pass alone.
     """
     try:
-        filt = f"alimiter=limit={_TP_LIMIT}dB:level=disabled:attack=5:release=50"
+        filt = (f"alimiter=limit={_TP_LIMIT - _TP_LIMIT_HEADROOM:.2f}dB"
+                f":level=disabled:attack=5:release=50")
         p = subprocess.run(
             [CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(src_wav),
              "-af", filt, "-c:a", "pcm_s16le", "-ar", str(sr), str(dst_wav)],
@@ -4512,7 +5040,17 @@ def measure_loudness(path, lufs_target=None):
 def _loudnorm_dual(src_wav, dst_wav, lufs, sr=44100, timeout=300):
     """Two-pass loudnorm: measure, then apply with measured values + linear.
     Single-pass loudnorm overshoots TP by ~0.3dB on hot mixes (measured
-    -1.7dBFS vs -2.0 target) and trips the QA true-peak gate. Returns bool."""
+    -1.7dBFS vs -2.0 target) and trips the QA true-peak gate. Returns bool.
+
+    ponytail: the LRA target is raised to the MEASURED input LRA when the
+    source is wider than our 11 LU target. ffmpeg reverts linear=true to
+    dynamic mode unless "target LRA >= source LRA" (ffmpeg loudnorm docs),
+    and a dynamic fallback pumps the narration against the bed — silently,
+    because the alimiter downstream still holds true peak, so every gate
+    stays green. Narration currently measures LRA ~5.3 so this is a no-op
+    today; it is here so a wide-dynamic delivery (a shouted line over a
+    whisper) cannot silently lose linear gain later.
+    """
     try:
         filt = f"loudnorm=I={lufs}:TP={_TP_LIMIT}:LRA=11:print_format=json"
         # ponytail: no -v error here — loudnorm JSON is INFO-level; error
@@ -4525,10 +5063,49 @@ def _loudnorm_dual(src_wav, dst_wav, lufs, sr=44100, timeout=300):
         if p1.returncode or not blocks:
             return False
         m = json.loads(blocks[-1])
-        apply = (f"loudnorm=I={lufs}:TP={_TP_LIMIT}:LRA=11:"
-                 f"measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
-                 f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
-                 f"offset={m['target_offset']}:linear=true,"
+        # Every value that reaches the filter string must be finite AND inside
+        # ffmpeg's accepted range, or ffmpeg rejects the whole filter and
+        # this function returns False — which downgrades the publish to an
+        # un-normalized master. Probed against the installed ffmpeg 9.0.1
+        # (accepted / rejected):
+        #   LRA              1 .. 50      /  0.5, 51, -inf, nan
+        #   measured_I      -99 .. 0      /  -100, inf, -inf, nan
+        #   measured_TP     -99 .. 99     /  +/-100
+        #   measured_LRA      0 .. 99     /  100, 999, -inf, nan
+        #   measured_thresh -99 .. 0      /  1, +/-1e9, -inf, nan
+        #   offset          -99 .. 99     /  100, +/-1e9, inf, -inf, nan
+        # A silent master measures input_i=-inf and target_offset=inf, which
+        # is the case that used to reach ffmpeg verbatim.
+        _RANGES = {                      # key: (lo, hi, default)
+            "input_i": (-99.0, 0.0, None),
+            "input_tp": (-99.0, 99.0, _TP_LIMIT),
+            "input_lra": (0.0, 99.0, 11.0),
+            "input_thresh": (-99.0, 0.0, -70.0),
+            "target_offset": (-99.0, 99.0, 0.0),
+        }
+
+        def _num(key):
+            lo, hi, dflt = _RANGES[key]
+            if dflt is None:
+                dflt = float(lufs)      # input_i: the value we are targeting
+            try:
+                v = float(m.get(key, dflt))
+            except (TypeError, ValueError):
+                return float(dflt)
+            if v != v or v in (float("inf"), float("-inf")):
+                return float(dflt)       # NaN and +/-inf both reject the filter
+            return max(lo, min(hi, v))
+
+        lra_src = _num("input_lra")
+        lra_target = max(1.0, min(50.0, lra_src))
+        if lra_target <= 11.0:
+            lra_target = 11.0  # keep the shipped target when the source is narrower
+        apply = (f"loudnorm=I={lufs}:TP={_TP_LIMIT}:LRA={lra_target:g}:"
+                 f"measured_I={_num('input_i'):g}:"
+                 f"measured_TP={_num('input_tp'):g}:"
+                 f"measured_LRA={lra_src:g}:"
+                 f"measured_thresh={_num('input_thresh'):g}:"
+                 f"offset={_num('target_offset'):g}:linear=true,"
                  f"alimiter=limit={_TP_LIMIT}dB:level=disabled:attack=5:release=50")
         p2 = subprocess.run(
             [CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(src_wav),
@@ -4742,6 +5319,10 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
         else:
             voice_track = str(norm_wav)
     else:
+        # Load-bearing, do not "simplify" away. With no music bed there is no
+        # second pass at all — but that is correct, because `_loudnorm_dual`
+        # already appends its own alimiter, so the narration is both at
+        # target and peak-safe without a separate limit stage.
         voice_track = str(norm_wav)
     _mux_rc, _tp_peak = None, None
     if vcopy:
@@ -4807,7 +5388,7 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
         "chapter": chapter_num, "total": round(total, 2), "hook_duration": 1.5 if hook_on else 0.0,
         "scenes": _receipt, "music_bed": _bed_name,
         "voice_track": Path(voice_track).name,
-        "mix_rc": _mix_rc, "final_norm_rc": _fnorm_rc,
+        "mix_rc": _mix_rc, "final_limit_rc": _fnorm_rc,
         "vcopy": bool(vcopy), "mux_rc": _mux_rc, "tp_peak_db": _tp_peak,
         "lufs_target": lufs,
         "output_mb": round(final_clip.stat().st_size / 1048576, 1)
@@ -5248,15 +5829,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     dp = None  # director's package (Phase 1.5)
     scenes_file = Path(CONFIG["scenes_dir"]) / f"ch{chapter_num:03d}.json"
     if scenes_file.exists():
-        with open(scenes_file, encoding="utf-8") as f:
-            scenes = loads_json(f.read())
-        # P1: renorm like fresh gens — one gapped/dupe number misaligned
-        # every later scene via positional lists keyed by scene_num.
-        for i, s in enumerate(scenes):
-            s["scene_number"] = i + 1
-        # m3: explicit raise (bare assert vanishes under python -O, no message).
-        if [s["scene_number"] for s in scenes] != list(range(1, len(scenes) + 1)):
-            raise RuntimeError("scene_number renorm failed")
+        scenes = _load_cached_scenes(scenes_file)
         # ponytail: codex binds CACHED scripts too — shot diversity applies
         # to file-loaded scripts, not just fresh gens (25x-static ch001
         # shipped because the cache path skipped it). Deterministic rotation.
@@ -5374,11 +5947,20 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         if not existing:
             existing = list(images_dir.glob(f"ch{chapter_num:03d}_wc{scene_num:02d}_*.png"))
         if existing and all(_still_cache_valid(p, scene) for p in existing):
-            # ponytail: C1 — the selectors were wired to the TEXT model
+            # ponytail: a single cached still needs no selector. Asking a VLM to
+            # choose between one option cost ~3 min per scene on every resume —
+            # 75 min to re-pick index 0 of 1 — and could not change the answer:
+            # its own failure path returns this same file. Real selection still
+            # runs whenever regeneration left 2+ candidates to choose between.
+            if len(existing) == 1:
+                scene_images[si] = existing[0]
+                log(f"  Scene {scene_num}: reference picked (1/1, single cached "
+                    f"still, no re-grade)", 2)
+            # C1 — the selectors were wired to the TEXT model
             # (CONFIG["llm_model"]) while the LLM server is stopped for VRAM, so
             # they could raise or hang 120s per still. Only run when a real
             # VL model is present; otherwise keep the newest A-still.
-            if vlm_available():
+            elif vlm_available():
                 try:
                     sel = _reference_selector()
                     scene_desc = scene.get("image_prompt", "") or scene.get("narration", "")
@@ -5547,11 +6129,67 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
          and len(scene_images) == len(scenes)),
     ])
 
+    # A file that EXISTS is not a file with PICTURE in it. A real ch900 render
+    # produced 3 near-black stills (mean luma 0.09/0.36/2.70) that sailed past
+    # the check above, and H3 animated scene 1 out of a pure black frame into a
+    # hallucinated face. Fail closed: regen the black ones on a fresh seed.
+    _black = find_black_stills(scene_images)
+    if _black:
+        _bad = ", ".join(f"s{n}={l:.2f}" for n, l in _black)
+        log(f"  [FAIL] black still(s): {_bad} — regenerating on a new seed", 1)
+        for n, _l in _black:
+            si = n - 1
+            if not (0 <= si < len(scene_images)):
+                continue
+            # seed_offset, not force: the point is a different seed, which is
+            # what the arg exists for. A black frame is usually one bad roll.
+            try:
+                _fresh = generate_image(scenes[si], n, chapter_num,
+                                        seed_offset=1000 + si)
+            except Exception as e:
+                log(f"  [WARN] black-still regen failed for scene {n} ({e})", 1)
+                continue
+            if _fresh:
+                scene_images[si] = _fresh
+        _still_black = find_black_stills(scene_images)
+        require_phase("images", [
+            ("stills not black",
+             not _still_black or
+             f"still black after retry: "
+             f"{', '.join(f's{n}' for n, _ in _still_black)} — "
+             f"delete them or fix the model"),
+        ])
+
     # Perceptual duplicate gate. sha256 fingerprints cannot detect the case
     # that actually bites: two different prompts collapsing to the SAME
     # picture (the "25x static" incident). Prompt-level shot diversity
     # heuristics cannot see it either, because the prompts really do differ.
     _dupes = find_duplicate_stills(scene_images)
+    # ponytail: re-roll before gating, exactly like the black-still retry above.
+    # The collapse is a SEED basin, not the prompt and not the tag soup. On
+    # ch001, scenes 7/8/9/10/12 drew consecutive seeds (3007..3012) and all five
+    # landed on the same character-card portrait at pHash distance 0-2, while
+    # the IDENTICAL prompt at seed 10007 came back correct, on-model and
+    # varied (distance 27). So a fresh seed is the whole fix — blocking a
+    # two-hour render on a seed roll is not.
+    if _dupes:
+        _hit = sorted({n for a, b, _ in _dupes for n in (a, b)})
+        log(f"  [FIX] {len(_hit)} still(s) in a collapse basin {_hit} — "
+            f"re-rolling on fresh seeds", 1)
+        _reroll = int(CONFIG.get("face_check_retry_offset", 50000))
+        for n in _hit:
+            si = n - 1
+            if not (0 <= si < len(scene_images)):
+                continue
+            try:
+                _fresh = generate_image(scenes[si], n, chapter_num,
+                                        seed_offset=_reroll + si)
+            except Exception as e:
+                log(f"  [WARN] dupe re-roll failed for scene {n} ({e})", 1)
+                continue
+            if _fresh:
+                scene_images[si] = _fresh
+        _dupes = find_duplicate_stills(scene_images)
     _LAST_ASSEMBLY["duplicate_stills"] = [
         {"scene_a": a, "scene_b": b, "distance": d} for a, b, d in _dupes]
     if _dupes:
@@ -5574,6 +6212,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     scene_clips = [None] * len(scenes)
     video_count = 0
     filler_count = 0
+    parallax_count = 0
 
     # ponytail: H3 Ref2VA only (2026-09-25). Wide/
     # establishing + is_motion_scene get real video (face-locked 0.5,
@@ -5582,11 +6221,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # type=action excluded: the model labels all 25 scenes action.
     #
     # Shard-routing by shot type (identity-critical vs motion-heavy) is the
-    # published best practice, and pipeline/motion_detect.py implements it —
-    # but it is unreachable dead code. With one engine (h3) and one fallback
-    # (cinematic still-pan) every branch returns the same answer, so wiring it
-    # would add an indirection with no behaviour change. YAGNI until a second
-    # model exists; revisit when one is added rather than speculating now.
+    # published best practice. It lived in pipeline/motion_detect.py, which
+    # was unreachable dead code and is deleted (2026-09-29). With one engine
+    # (h3) and one fallback (cinematic still-pan) every branch returned the
+    # same answer, so wiring it would add indirection with no behaviour
+    # change. YAGNI until a second model exists; revisit when one is added
+    # rather than speculating now.
     _wide_idx = {i for i, s in enumerate(scenes)
                  if _shot_norm(s) in ("wide", "extreme-wide")
                  or s.get("type") in ("establishing",)}
@@ -5607,8 +6247,24 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     _prev_relay = None
     _tier_used = set()
     relay_count = 0
-    # Colour continuity: the first generated clip sets the reference grade.
-    _ref_stats = None
+    # Clip-vs-still fidelity receipt. grade_clip() only compares a clip's own
+    # first and last frames, which cannot see a subject swap; these record how
+    # far each clip drifted from the still it was made from.
+    _drift_log = {}
+    _clip_vlm_flags = []
+    _clip_checks = []
+    # Frames for the deferred vision check. Kept on disk (not in _temp) so a
+    # crash does not lose them, and cleaned up after Phase 8.
+    _clip_check_dir = temp / "clipcheck"
+    _clip_check_dir.mkdir(parents=True, exist_ok=True)
+    # Colour continuity. The reference is the episode MEDIAN look, built as
+    # clips are graded. Measured on the 19 real H3 clips of ch001: luma
+    # ranged 18.3..114.4 (spread 96/255) and r-b ranged -40..+70. Every clip
+    # was the same mood, so mood cannot be the grouping key — and some of
+    # that spread is deliberate (a fire scene SHOULD be brighter than a dark
+    # alley), which is why the correction is capped rather than absolute.
+    _ref_stats = []
+    _grade_on = bool(CONFIG.get("clip_colour_grade", False))
     grade_applied = 0
     grade_rejected = 0
 
@@ -5674,6 +6330,10 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             else:
                 shutil.copy2(_ev, clip_path)
                 scene_clips[i] = clip_path
+                # ponytail: a reused clip is still a generated clip. It `continue`d
+                # before video_count was touched, so a resumed render reported
+                # "0 video clips" next to 14 clips sitting on disk.
+                video_count += 1
                 _remember(clip_path)
                 log(f"  Scene {scene_num}: video exists", 2)
                 continue
@@ -5694,9 +6354,16 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     ok = create_parallax_clip(scene_images[i], clip_path, duration=6.0, scene=scene)
                 if ok:
                     scene_clips[i] = clip_path
-                    filler_count += 1
+                    # A parallax clip moves its foreground against a zooming
+                    # background, so it is NOT a degraded still-pan. Counting it
+                    # as one blocked the render at 11/25 for clips that all had
+                    # real motion in them.
+                    if ok == "parallax":
+                        parallax_count += 1
+                    else:
+                        filler_count += 1
                     _remember(clip_path)
-                    log(f"  Scene {scene_num}: done (cinematic)", 2)
+                    log(f"  Scene {scene_num}: done ({ok})", 2)
                     continue
         else:
             log(f"  Scene {scene_num}: generating video...", 2)
@@ -5729,6 +6396,30 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                             _hframes = sorted(_hg.glob("g*.png"))
                             if len(_hframes) >= 2:
                                 passed, why = grade_clip(_hframes[0], _hframes[-1])
+                                # Grade against the SOURCE STILL too. Internal
+                                # first-vs-last consistency only proves the
+                                # model stayed consistent with its own mistake:
+                                # ch900 s1 became a doll-face close-up from a
+                                # wide mill and passed every internal check.
+                                _still = scene_images[i]
+                                if _still and Path(_still).exists():
+                                    _drift = still_drift(_hframes[0], _still)
+                                    if _drift is not None:
+                                        _drift_log.setdefault(scene_num, []).append(_drift)
+                                    # QUEUE the vision check, do not run it here.
+                                    # It was timing out because it ran mid-render
+                                    # with ComfyUI holding the VRAM; two 1024-token
+                                    # images on a shared GPU will not finish.
+                                    # Phase 8 runs it with the GPU free.
+                                    _keep = _clip_check_dir / f"c{scene_num:02d}.png"
+                                    try:
+                                        shutil.copy2(_hframes[0], _keep)
+                                        _clip_checks.append(
+                                            {"scene": scene_num, "frame": str(_keep),
+                                             "still": str(_still), "drift": _drift})
+                                    except Exception as e:
+                                        log(f"  Scene {scene_num}: clip-check "
+                                            f"frame copy failed ({e})", 2)
                                 if not passed:
                                     log(f"  Scene {scene_num}: clip failed grade "
                                         f"({'; '.join(why)}), retry {attempt + 1}/2", 2)
@@ -5742,29 +6433,56 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     h3_src = None
                 if h3_src is not None:
                     out_w, out_h = get_output_dims()
-                    # Cross-clip colour/exposure continuity. The first
-                    # generated clip becomes the grade reference; every later
-                    # one is pulled onto it so cuts do not jump. Free — this
-                    # replaces the plain scale+encode that was already here.
+                    tmp_grade = clip_path.with_name(
+                        f"{clip_path.stem}.grade.mp4")
+                    # Cross-clip colour/exposure continuity: pull each clip
+                    # toward the episode's median look with a capped nudge, so
+                    # cuts stop jumping without flattening deliberate lighting.
+                    # Free — this replaces the plain scale+encode that was
+                    # already here.
                     _cur = clip_rgb_stats(h3_src)
-                    if _ref_stats is None and _cur:
-                        # first generated clip sets the reference; encode plain
-                        _ref_stats = _cur
-                        _ok_g, _used, _passes, _resid = _apply_clip_grade(
-                            h3_src, clip_path, "", out_w, out_h,
-                            target_fps=int(CONFIG.get("fps", 24))), "", 0, 0.0
-                    else:
-                        _ok_g, _used, _passes, _resid = grade_clip_to_reference(
-                            h3_src, clip_path, _ref_stats, out_w, out_h,
+                    if _cur:
+                        _ref_stats.append(_cur)
+                    # The reference is the episode's MEDIAN look, computed
+                    # from every clip graded so far. Anchoring on clip #1 was
+                    # wrong on real output: across the 19 H3 clips of ch001
+                    # the luma range was 18..114, and scene 1 happened to be
+                    # a mid-dark corridor, so clip #1 would have dragged the
+                    # fire scene down to corridor level.
+                    _ref = grade_reference_from(_ref_stats)
+                    _ok_g = _apply_clip_grade(
+                        h3_src, clip_path, "", out_w, out_h,
+                        target_fps=int(CONFIG.get("fps", 24)))
+                    _used, _passes, _resid = "", 0, 0.0
+                    # Off by default: see the clip_colour_grade note in the
+                    # defaults table. Measured to invert the episode's
+                    # lighting on real output, so it must be an explicit
+                    # choice, not the default.
+                    if (_ok_g and _grade_on and _ref and _cur
+                            and len(_ref_stats) > 1):
+                        # second pass: now that a median exists, nudge toward it
+                        _ok2, _used, _passes, _resid = grade_clip_to_reference(
+                            clip_path, tmp_grade, _ref, out_w, out_h,
                             target_fps=int(CONFIG.get("fps", 24)))
+                        if _ok2:
+                            shutil.move(str(tmp_grade), str(clip_path))
+                            _ok_g = True
+                        else:
+                            _used, _passes, _resid = "", 0, 0.0
                     if not _ok_g:
-                        log(f"  Scene {scene_num}: grade pass failed, using "
-                            f"ungraded clip", 2)
+                        # ffmpeg leaves a PARTIAL file behind on failure. The
+                        # old code logged "using ungraded clip" and then
+                        # shipped those bytes, which died at validate_media
+                        # after all the GPU work. Drop it and fall through to
+                        # the cinematic fallback.
+                        log(f"  Scene {scene_num}: grade pass failed, "
+                            f"discarding partial clip", 2)
+                        clip_path.unlink(missing_ok=True)
                         grade_rejected += 1
                     elif _used:
                         grade_applied += 1
-                        log(f"  Scene {scene_num}: colour-graded to the episode "
-                            f"reference ({_passes} pass"
+                        log(f"  Scene {scene_num}: colour-graded toward the "
+                            f"episode median ({_passes} pass"
                             f"{'es' if _passes != 1 else ''}, residual "
                             f"{_resid:.1f}/255)", 2)
                     if clip_path.exists():
@@ -5792,21 +6510,32 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 filler_count += 1
                 _remember(clip_path)
 
-    log(f"\n  Summary: {video_count} video clips + {filler_count} cinematic clips")
+    log(f"\n  Summary: {video_count} video clips + {parallax_count} parallax "
+        f"+ {filler_count} still-pan fallbacks")
 
     # ponytail: make a tier downgrade VISIBLE. `_yaml_fallback` silently drops
     # any final-tier OOM to fast, so an episode can ship fast-tier clips with
     # no marker anywhere — in the receipt, the report, or the dashboard.
     _LAST_ASSEMBLY["h3_tiers"] = sorted(_tier_used)
     _LAST_ASSEMBLY["colour_grade"] = {
+        "enabled": _grade_on,
         "applied": grade_applied, "rejected": grade_rejected,
         "deflicker": bool(CONFIG.get("clip_deflicker", True)),
-        "reference_set": _ref_stats is not None}
+        "clips_measured": len(_ref_stats),
+        "reference_median_luma": (grade_reference_from(_ref_stats) or {}).get("luma")}
     # Did the continuity relay actually fire? A silently-off relay looks
     # identical to "relay is on and the identity holds".
     _LAST_ASSEMBLY["relay_used"] = {"enabled": _relay_on,
                                     "clips_with_relay": relay_count,
                                     "clips_total": video_count + filler_count}
+    # Clip-vs-still fidelity. The drift is recorded here; the vision flags are
+    # deferred to Phase 8 (see run_clip_still_checks) because the check needs
+    # the GPU and ComfyUI has it during this phase.
+    _LAST_ASSEMBLY["clip_still_drift"] = {
+        str(k): v for k, v in sorted(_drift_log.items())}
+    if _clip_checks:
+        log(f"  {len(_clip_checks)} clip/still check(s) queued for the vision "
+            f"pass in Phase 8", 2)
     if len(_tier_used) > 1 or (CONFIG.get("quality") == "final" and _tier_used == {"fast"}):
         log(f"  [WARN] H3 quality tier fell back: rendered at "
             f"{sorted(_tier_used)} (requested {CONFIG.get('quality')})", 1)
@@ -5820,6 +6549,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # the owner asked for.
     _LAST_ASSEMBLY["cinematic_fallbacks"] = filler_count
     _LAST_ASSEMBLY["video_clips"] = video_count
+    _LAST_ASSEMBLY["parallax_clips"] = parallax_count
     if filler_count:
         _msg = (f"{filler_count}/{len(scenes)} scenes degraded to a still-pan "
                 f"(ComfyUI video generation failed) — episode is NOT the "
@@ -6083,11 +6813,43 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         log("\nPhase 8: Rating episode...")
         free_comfyui_vram()
         ensure_vlm()
+        # The clip-vs-still vision check, deferred out of the clip phase so it
+        # has the GPU to itself. Populates the same receipt key.
+        try:
+            _clip_vlm_flags = run_clip_still_checks(_clip_checks, scenes, chapter_num)
+            if _clip_vlm_flags:
+                _LAST_ASSEMBLY["clip_still_vlm_flags"] = _clip_vlm_flags
+            else:
+                _LAST_ASSEMBLY.pop("clip_still_vlm_flags", None)
+        except Exception as e:
+            # ponytail: loud, like the rating path below. This feeds
+            # _LAST_ASSEMBLY["clip_still_vlm_flags"] -> the release report,
+            # so a swallowed failure means the report silently claims the
+            # visual check passed.
+            log(f"  [FAIL] clip/still vision check failed — the release "
+                f"report will not reflect it: {type(e).__name__}: {e}", 1)
+        finally:
+            shutil.rmtree(_clip_check_dir, ignore_errors=True)
         quality_log_entry = None
         try:
             quality_log_entry = rate_episode(chapter_num, scenes, scene_clips, dialogue_audios)
         except Exception as e:
-            log(f"  [WARN] Rating failed: {e}")
+            # ponytail: LOUD, because this is not optional observability.
+            # quality_log.json is what evolve_quality() reads; a silent WARN
+            # left the file frozen and the tuner looping on stale history for
+            # days without anyone noticing. That is exactly how the
+            # NameError('_newest') from the quality_evolve split survived a
+            # 300-green test run and several real renders.
+            log(f"  [FAIL] Rating failed — the auto-tuner will not see this "
+                f"episode: {type(e).__name__}: {e}", 1)
+            import traceback
+            log("  " + traceback.format_exc().replace("\n", "\n  ")[:600], 2)
+            try:
+                from supervisor import record as _rec
+                _rec("warn", "rating failed (quality_log stale)",
+                     f"{type(e).__name__}: {str(e)[:120]}", resolved=False)
+            except Exception:
+                pass
         finally:
             stop_vlm()
         try:
@@ -6163,12 +6925,34 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
 # --- VLM Judge (seeing grader, swapped vision profile) ---
 
+def _model_family(stem):
+    """Model name with any quantisation suffix dropped, lowercased.
+
+    Qwen3VL-8B-Instruct-Q4_K_M / -Q8_0 / -F16 are the same profile; a requant
+    renames the file, and dropping the trailing quant lets the swap detection
+    survive that instead of silently losing vision review.
+    """
+    s = str(stem).lower()
+    return re.split(r"[-_.]?(q\d|iq\d|f16|f32|bf16|q\d+_k_[ms])\b", s)[0] or s
+
+
 def _is_vlm_serving():
-    """True when :8080 serves the vision profile (prefix match survives requants)."""
+    """True when :8080 serves the vision profile.
+
+    Compare the MODEL STEM, never the raw id. llama-server reports the id as
+    the full path it was launched with ("C:/.../Qwen3VL-8B-...gguf"), and a
+    path never starts with the model name, so a raw prefix test can never
+    pass — vlm_available() was permanently False and every vision feature
+    (face gate, still grading, final-frame review) silently no-opped.
+    """
     try:
         sid = _serving_id()
-        return bool(sid) and (sid == _vlm_id()
-                              or sid.startswith("Qwen3VL"))
+        if not sid:
+            return False
+        got = _model_family(Path(sid).stem)      # bare stem, path or not
+        want = _model_family(_vlm_id())
+        return bool(got) and (got == want or got.startswith(want)
+                              or want.startswith(got))
     except Exception:
         return False
 
@@ -6361,431 +7145,15 @@ def vlm_grade_image(img_path, context="anime scene still"):
 
 
 # --- Quality Rater + Evolve ----------------------------------------
-def _image_metrics(img_path):
-    """Brightness / contrast / sharpness of a reference image (0..100-ish)."""
-    try:
-        from PIL import Image, ImageFilter, ImageStat
-        im = Image.open(img_path).convert("L").resize((256, 256))
-        st = ImageStat.Stat(im)
-        brightness = st.mean[0] / 2.55
-        contrast = min(100.0, st.stddev[0] / 1.2)
-        edges = im.filter(ImageFilter.FIND_EDGES)
-        sharpness = min(100.0, ImageStat.Stat(edges).stddev[0] / 0.9)
-        return {"brightness": round(brightness, 1),
-                "contrast": round(contrast, 1),
-                "sharpness": round(sharpness, 1)}
-    except Exception:
-        return {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}
+# Moved to pipeline/quality_evolve.py. episode_producer imports this module
+# from its own tail, so quality_evolve resolves CONFIG/ROOT/log back through
+# `episode_producer` at call time and neither import order can deadlock.
+# Only what this file actually calls is re-exported; widening it would
+# create names that read as part of the producer's API but are not.
+from pipeline.quality_evolve import (  # noqa: E402
+    rate_episode, evolve_quality, run_clip_still_checks, _image_metrics,
+)
 
-
-def _audio_metrics(wav_path):
-    """Duration + peak level of a narration wav."""
-    dur = audio_duration(wav_path)
-    peak = -99.0
-    try:
-        out = subprocess.run(
-            [CONFIG["ffmpeg"], "-i", str(wav_path), "-af", "volumedetect",
-             "-f", "null", "NUL" if os.name == "nt" else "/dev/null"],
-            capture_output=True, text=True, timeout=60)
-        m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", out.stderr)
-        if m:
-            peak = float(m.group(1))
-    except Exception:
-        pass
-    return {"duration": round(dur, 2), "peak_db": peak}
-
-
-def text_prompt_alignment(scene):
-    """P3 QA: cheap text-image proxy (no CLIP weights) — word overlap of the
-    spoken line vs image_prompt. Trend, not gate. Real CLIP score when staged."""
-    try:
-        line = f"{scene.get('narration','')} {scene.get('dialogue','')}".lower().split()
-        prompt = str(scene.get("image_prompt", "")).lower()
-        stop = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "is", "it", "he", "she", "they"}
-        # m2: >2 keeps sky/red/fox/box visible (was >3, dropped all 3-letter words).
-        words = [w.strip(".,!?\"'") for w in line if len(w) > 2 and w not in stop]
-        if not words:
-            return 100.0
-        hit = sum(1 for w in words if w in prompt)
-        return round(100.0 * hit / len(words), 1)
-    except Exception:
-        return 50.0
-
-
-def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios):
-    """Score the finished episode 0..100 and persist a quality log."""
-    images_dir = Path(CONFIG["images_dir"])
-    per_scene, img_scores, aud_scores = [], [], []
-    for i, scene in enumerate(scenes):
-        num = scene.get("scene_number", i + 1)
-        # P3 ops: exclude b_ AND c_ companions — _newest() must be the
-        # scene A-still, never a close-up companion.
-        refs = [p for p in images_dir.glob(f"ch{chapter_num:03d}_s{num:02d}_*.png")
-                if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
-        im = _image_metrics(_newest(refs)) if refs else \
-            {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}
-        aud = dialogue_audios[i] if i < len(dialogue_audios) else None
-        au = _audio_metrics(aud) if aud and Path(aud).exists() else \
-            {"duration": 0.0, "peak_db": -99.0}
-        # Image sub-score: penalize dark / flat / blurry (+10% text alignment trend)
-        b_ok = 100 - min(100, abs(im["brightness"] - 50) * 1.5)
-        c_ok = min(100, im["contrast"] * 1.4)
-        s_ok = min(100, im["sharpness"] * 1.2)
-        align = text_prompt_alignment(scene)
-        img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
-        aud_score = 100.0 if (au["duration"] > 0 and au["peak_db"] > -35) else \
-            (50.0 if au["duration"] > 0 else 0.0)
-        img_scores.append(img_score)
-        aud_scores.append(aud_score)
-        per_scene.append({"scene": num, "image": im, "audio": au,
-                          "image_score": img_score, "audio_score": aud_score,
-                          "align": align,
-                          # q1: face-gate observability lands in quality_log.
-                          "face_flag": scene.get("_face_flag", ""),
-                          "reframed": bool(scene.get("_reframed", False)),
-                          "has_clip": scene_clips[i] is not None})
-    clip_rate = (sum(1 for c in scene_clips if c is not None) / max(1, len(scenes))) * 100
-    # VLM spot-check: 3 weakest PIL scenes (bounded cost)
-    vlm_grades = []
-    if vlm_available():
-        order = sorted(range(len(per_scene)),
-                       key=lambda i: per_scene[i]["image_score"])[:3]
-        for i in order:
-            num = per_scene[i]["scene"]
-            # M6: same A-still-only predicate as main refs (was missing c_).
-            refs = [p for p in images_dir.glob(f"ch{chapter_num:03d}_s{num:02d}_*.png")
-                    if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
-            if refs:
-                g = vlm_grade_image(_newest(refs), "anime scene still")
-                if g:
-                    vlm_grades.append({"scene": num, **g})
-                    log(f"  VLM scene {num}: {g.get('grade')} "
-                        f"({'; '.join(g.get('issues', [])[:2])})")
-    vlm_score = None
-    if vlm_grades:
-        # ponytail: issues cap the grade — a non-empty issues[] can never
-        # stay S (scene 15 shipped S + "head out of frame"). Cap S->A when
-        # any issue is reported so the grader stays honest by construction.
-        pts = {"S": 100, "A": 85, "B": 70, "C": 50, "D": 30}
-        _vals = []
-        for g in vlm_grades:
-            _v = pts.get(g.get("grade", "C"), 50)
-            if g.get("issues") and _v >= 100:
-                _v = 85
-            _vals.append(_v)
-        vlm_score = round(sum(_vals) / len(_vals), 1)
-    img_avg = sum(img_scores) / max(1, len(img_scores))
-    if vlm_score is not None:
-        img_avg = round(img_avg * 0.7 + vlm_score * 0.3, 1)
-    overall = round(
-        img_avg * 0.55 +
-        (sum(aud_scores) / max(1, len(aud_scores))) * 0.30 +
-        clip_rate * 0.15, 1)
-    log_entry = {
-        "chapter": chapter_num,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "score": overall,
-        "avg_image": round(sum(img_scores) / max(1, len(img_scores)), 1),
-        "avg_audio": round(sum(aud_scores) / max(1, len(aud_scores)), 1),
-        "clip_rate": round(clip_rate, 1),
-        "vlm_score": vlm_score,
-        "vlm_grades": vlm_grades,
-        "avg_sharpness": round(sum(s["image"]["sharpness"] for s in per_scene) /
-                               max(1, len(per_scene)), 1),
-        "avg_brightness": round(sum(s["image"]["brightness"] for s in per_scene) /
-                                max(1, len(per_scene)), 1),
-        "config_snapshot": {"image_steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 30)), "cfg": float(CONFIG.get("image_cfg", 6.0)),
-                            "platform": CONFIG.get("platform"),
-                            "video_engine": CONFIG.get("video_engine")},
-        "scenes": per_scene,
-    }
-    log_path = ROOT / "quality_log.json"
-    history = []
-    if log_path.exists():
-        try:
-            with open(log_path, encoding="utf-8") as f:
-                history = json.load(f)
-        except Exception:
-            history = []
-    history.append(log_entry)
-    history = history[-200:]  # qa.md: logs cap at 200 rows, never unbounded
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
-    log(f"  Quality score: {overall}/100 "
-        f"(image {log_entry['avg_image']}, audio {log_entry['avg_audio']})")
-    return log_entry
-
-
-def _num(x, default):
-    """Coerce to float or default — quality logs must never crash the loop."""
-    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else default
-
-
-def _evolve_signals(history, window=5):
-    """Aggregate learnable signals over the recent window.
-
-    Backward-compatible: old entries lack align/face_flag/reframed —
-    defaults keep them neutral so history never breaks the loop.
-    Malformed rows (non-dict scenes, None metrics) are skipped, never fatal.
-    """
-    if not history:
-        return {"avg_sharp": 50.0, "avg_bright": 50.0, "avg_align": None,
-                "reframe_rate": 0.0, "reframes_used": 0, "face_rate": 0.0,
-                "clip_rate": 100.0, "score_now": None, "score_prev": None,
-                "face_coverage": 0.0}
-    recent = [e for e in history[-window:] if isinstance(e, dict)]
-    if not recent:
-        return {"avg_sharp": 50.0, "avg_bright": 50.0, "avg_align": None,
-                "reframe_rate": 0.0, "reframes_used": 0, "face_rate": 0.0,
-                "clip_rate": 100.0, "score_now": None, "score_prev": None,
-                "face_coverage": 0.0}
-    n = max(1, len(recent))
-    avg_sharp = sum(_num(e.get("avg_sharpness", 50), 50) for e in recent) / n
-    avg_bright = sum(_num(e.get("avg_brightness", 50), 50) for e in recent) / n
-    alg, refr, flag, clip, tot, covered = [], 0, 0, [], 0, 0
-    for e in recent:
-        if not isinstance(e, dict):
-            continue
-        sc = e.get("scenes", []) or []
-        for s in sc:
-            if not isinstance(s, dict):
-                continue
-            tot += 1
-            if "reframed" in s or "face_flag" in s or "align" in s:
-                covered += 1
-            a = s.get("align", None)
-            if isinstance(a, (int, float)) and not isinstance(a, bool):
-                alg.append(float(a))
-            if s.get("reframed", False) is True:
-                refr += 1
-            if s.get("face_flag", ""):
-                flag += 1
-        clip.append(_num(e.get("clip_rate", 100), 100))
-    return {
-        "avg_sharp": avg_sharp,
-        "avg_bright": avg_bright,
-        "avg_align": sum(alg) / len(alg) if alg else None,
-        "reframe_rate": refr / max(1, tot),
-        "reframes_used": refr,
-        "face_rate": flag / max(1, tot),
-        "clip_rate": sum(clip) / len(clip) if clip else 100.0,
-        "score_now": _num(recent[-1].get("score", None), None) if isinstance(recent[-1], dict) else None,
-        "score_prev": _num(recent[-2].get("score", None), None) if len(recent) > 1 and isinstance(recent[-2], dict) else None,
-        "face_coverage": covered / max(1, tot),
-    }
-
-
-def _ledger_load():
-    p = ROOT / "tuning_ledger.json"
-    try:
-        data = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
-    except Exception:
-        return []
-    if not isinstance(data, list):
-        try:
-            p.rename(p.with_name(f"tuning_ledger.corrupt.{time.strftime('%Y%m%dT%H%M%S')}.json"))
-        except Exception:
-            pass
-        return []
-    rows = [e for e in data if isinstance(e, dict)]
-    if len(rows) != len(data):
-        # Corrupt rows are dropped, not fatal — but back the file up first.
-        try:
-            p.rename(p.with_name(f"tuning_ledger.corrupt.{time.strftime('%Y%m%dT%H%M%S')}.json"))
-        except Exception:
-            pass
-    return rows
-
-
-def _ledger_save(ledger):
-    try:
-        with open(ROOT / "tuning_ledger.json", "w", encoding="utf-8") as f:
-            json.dump(ledger[-200:], f, indent=2)
-    except Exception as e:
-        log(f"  [WARN] ledger persist failed: {e}")
-
-
-def _propose(key, detail):
-    """Human-review proposals: never auto-applied. Deduped by open key."""
-    p = ROOT / "tuning_proposals.json"
-    try:
-        props = json.loads(p.read_text(encoding="utf-8")) if p.exists() else []
-    except Exception:
-        props = []
-    if any(x.get("key") == key and x.get("status") == "pending" for x in props):
-        return
-    props.append({"key": key, "detail": detail,
-                  "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "status": "pending"})
-    try:
-        p.write_text(json.dumps(props[-200:], indent=2), encoding="utf-8")
-    except Exception as e:
-        log(f"  [WARN] proposal persist failed: {e}")
-        return
-    log(f"  Evolve proposal [{key}]: {detail} (pending — human flips status)", 1)
-
-
-def evolve_quality():
-    """Closed-loop self-improvement: analyze recent renders, safe-apply
-    allowlisted params within bounds + cooldown, revert on measured harm,
-    and file human proposals for everything else.
-
-    Allowlist (auto): image_steps 25..50, bright_boost on/off.
-    Face budget is propose-only (never auto-applied).
-    Anything else -> tuning_proposals.json.
-    """
-    log_path = ROOT / "quality_log.json"
-    if not log_path.exists():
-        return
-    try:
-        with open(log_path, encoding="utf-8") as f:
-            history = json.load(f)
-    except Exception:
-        return
-    if not isinstance(history, list) or not history:
-        return
-    ledger = [e for e in _ledger_load() if isinstance(e, dict)]
-    # render_idx must survive a trimmed quality_log (else cooldowns freeze).
-    render_idx = max(len(history),
-                     max((e.get("render_idx", 0) for e in ledger), default=0) + 1)
-    sig = _evolve_signals(history)
-    tune = CONFIG.setdefault("auto_tune", {})
-    ledger = _ledger_load()
-    changed = []
-
-    def cooled(param, gap=2):
-        """True if param untouched for >=gap renders (reverts count too —
-        otherwise change->hurt->revert->change flaps forever)."""
-        for e in reversed(ledger):
-            if e.get("param") == param:
-                return (render_idx - e.get("render_idx", 0)) >= gap
-        return True
-
-    def apply(param, old, new, target, rationale):
-        assert param in ("image_steps", "bright_boost"), param  # allowlist only
-        tune[param] = new
-        ledger.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                       "render_idx": render_idx, "param": param,
-                       "old": old, "new": new, "target": target,
-                       "target_before": sig[target] if target in sig else None,
-                       "outcome": "pending", "rationale": rationale})
-        changed.append(f"{param}->{new} ({rationale})")
-
-    # 0. Impact review: judge every pending change by its target metric
-    # (cheap arithmetic — no reason to lag one render per change).
-    # "proposed" entries (face budget) are human-applied, never judged here.
-    for e in reversed(ledger):
-        if e.get("outcome") == "proposed":
-            continue
-        if e.get("outcome") != "pending" or e.get("target_before") is None:
-            continue
-        if not isinstance(e.get("param"), str) or not isinstance(e.get("target"), str):
-            continue
-        now = sig.get(e["target"])
-        if now is None:
-            continue
-        try:
-            delta = float(now) - float(e["target_before"])
-        except Exception:
-            continue
-        if delta < -5:  # measurably hurt -> revert once, never re-apply blindly
-            if e["param"] in ("image_steps", "bright_boost"):
-                tune[e["param"]] = e["old"]
-                e["outcome"] = "reverted"
-                changed.append(f"{e['param']} reverted to {e['old']} "
-                               f"({e['target']} {e['target_before']:.0f}->{now:.0f})")
-            else:
-                e["outcome"] = "neutral"
-        elif delta > 2:
-            e["outcome"] = "helped"
-        else:
-            e["outcome"] = "neutral"
-
-    # 1. Chronically soft/sharp images -> sampler steps (cap 25..50).
-    try:
-        steps = min(50, max(25, int(tune.get("image_steps", 30))))
-    except Exception:
-        steps = 30
-    if sig["avg_sharp"] < 45 and steps < 50 and cooled("image_steps"):
-        apply("image_steps", steps, min(50, steps + 5),
-              "avg_sharp", f"soft frames {sig['avg_sharp']:.0f}")
-    elif sig["avg_sharp"] > 75 and steps > 25 and cooled("image_steps"):
-        apply("image_steps", steps, max(25, steps - 5),
-              "avg_sharp", "sharp, saving time")
-    # 2. Dark/bright drift -> prompt contrast weight (hysteresis, no flap).
-    if sig["avg_bright"] < 45 and not tune.get("bright_boost") and cooled("bright_boost"):
-        apply("bright_boost", False, True, "avg_bright",
-              f"dark frames {sig['avg_bright']:.0f}")
-    elif sig["avg_bright"] > 60 and tune.get("bright_boost") and cooled("bright_boost"):
-        apply("bright_boost", True, False, "avg_bright", "bright, boost off")
-    # 3. Face-gate budget follows MEASURED reframe pressure (2..6).
-    # Coverage gate: old-schema history has no reframed keys — missing data
-    # must never read as "measured zero" (once proposed a false trim).
-    try:
-        _fb = min(6, max(2, int(CONFIG.get("face_check_max_reframes", 4))))
-    except Exception:
-        _fb = 4
-    _used = sig["reframes_used"]
-    _cov = sig.get("face_coverage", 0)
-    _last_fb = next((e.get("new") for e in reversed(ledger) if e.get("param") == "face_budget"), None)
-    if _cov < 0.5:
-        pass  # no measured data yet — stay silent
-    elif sig["reframe_rate"] > 0.15 and _used >= _fb and _fb < 6 and cooled("face_budget") and _last_fb != _fb + 1:
-        ledger.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                       "render_idx": render_idx, "param": "face_budget",
-                       "old": _fb, "new": _fb + 1, "target": "face_rate",
-                       "target_before": sig["face_rate"], "outcome": "proposed",
-                       "rationale": f"budget exhausted ({_used}/{_fb} used)"})
-        changed.append(f"face_budget->({_fb + 1} proposed in ledger; set face_check_max_reframes to apply)")
-    elif sig["reframe_rate"] == 0 and _fb > 2 and cooled("face_budget") and _last_fb != _fb - 1:
-        ledger.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                       "render_idx": render_idx, "param": "face_budget",
-                       "old": _fb, "new": _fb - 1, "target": "face_rate",
-                       "target_before": sig["face_rate"], "outcome": "proposed",
-                       "rationale": "budget unused, trimming"})
-        changed.append(f"face_budget->({_fb - 1} proposed in ledger; set face_check_max_reframes to apply)")
-    # NOTE: face budget only PROPOSES (needs a config edit to take effect) —
-    # auto-touching GPU-spend knobs without a human in the loop is how
-    # pipelines surprise their owners with 2x render times.
-
-    # 4. Human proposals (never auto-applied; skipped with no measured data).
-    if sig["avg_align"] is not None and sig["avg_align"] < 50:
-        _propose("align", f"avg text-image alignment {sig['avg_align']:.0f} — "
-                 "review image_prompt wording vs spoken lines")
-    if _cov >= 0.5 and sig["face_rate"] > 0.25:
-        _propose("faces", f"{sig['face_rate'] * 100:.0f}% scenes face-flagged — "
-                 "review sheet hair/fringe, pose presets, or headroom weight")
-    if sig["clip_rate"] < 100:
-        _propose("clips", f"clip_rate {sig['clip_rate']:.0f}% — inspect failed scenes before next render")
-    if (sig["score_now"] is not None and sig["score_prev"] is not None
-            and sig["score_now"] < sig["score_prev"] - 10):
-        _propose("regression", f"score {sig['score_prev']:.0f}->{sig['score_now']:.0f} — "
-                 "compare takes before locking params")
-
-    if changed:
-        _hist = tune.setdefault("history", [])
-        _hist.append({"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "changes": changed})
-        del _hist[:-50]  # QoL: ledger capped at 200; history was unbounded
-        _ledger_save(ledger)
-        try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                disk = json.load(f)
-            disk["auto_tune"] = tune
-            tmp = CONFIG_FILE.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(disk, f, indent=2)
-            try:
-                os.replace(tmp, CONFIG_FILE)
-            except FileExistsError:
-                os.unlink(CONFIG_FILE)
-                os.replace(tmp, CONFIG_FILE)
-        except Exception as e:
-            log(f"  [WARN] Could not persist auto-tune: {e}")
-            return
-        for c in changed:
-            log(f"  Evolve: {c}")
-    else:
-        _ledger_save(ledger)
-        log("  Evolve: params optimal, no changes")
 
 def _save_last_good(output_path):
     try:

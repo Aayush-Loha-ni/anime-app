@@ -163,6 +163,40 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
         _add("PASS", "media",
              f"streams verified: {w}x{h} @ {fps}fps, {channels}ch")
 
+    # Continuity / quality facts recorded by the clip phase. These used to
+    # be unreachable in this report: they exist in the assembly receipt but
+    # nothing read them, so a still-pan downgrade or a fast-tier episode was
+    # invisible outside the log.
+    grade = assembly_receipt.get("colour_grade") or {}
+    if grade:
+        if grade.get("applied"):
+            _add("PASS", "colour",
+                 f"{grade['applied']} clip(s) colour-graded to the episode "
+                 f"reference (deflicker "
+                 f"{'on' if grade.get('deflicker') else 'off'})")
+        if grade.get("rejected"):
+            _add("REVIEW", "colour",
+                 f"{grade['rejected']} clip(s) exceeded the grade range or "
+                 "failed to encode — treated as ungraded")
+    lra = assembly_receipt.get("lra")
+    if isinstance(lra, (int, float)):
+        _add("PASS" if lra <= 14.0 else "WARNING", "audio",
+             f"Loudness range {lra:.1f} LU")
+    tiers = assembly_receipt.get("h3_tiers") or []
+    if len(tiers) > 1 or (tiers and tiers != [assembly_receipt.get("quality_requested")]):
+        _add("REVIEW", "quality",
+             f"H3 quality tier fell back during this episode: {tiers}")
+    relay = assembly_receipt.get("relay_used") or {}
+    if relay.get("enabled") and not relay.get("clips_with_relay"):
+        _add("WARNING", "continuity",
+             "Continuity relay enabled but never applied — no adjacent pair of "
+             "generated clips, or the previous clip had no readable last frame")
+    dupes = assembly_receipt.get("duplicate_stills") or []
+    if dupes:
+        _add("REVIEW", "stills",
+             f"{len(dupes)} near-identical still pair(s) survived the "
+             "perceptual duplicate gate")
+
     # Quality scores
     scores = {}
     if quality_log_entry:

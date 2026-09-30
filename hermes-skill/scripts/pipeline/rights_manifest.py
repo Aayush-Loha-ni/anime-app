@@ -82,12 +82,14 @@ def _empty_manifest():
             "license": "original_voice",
             "commercial_use": "unknown",
             "local_path_or_hash": "",
-            "model_version": "xtts_v2",
+            "model_version": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
             "reference_file_hash": "",
             "owner_confirmation": False,
             "reviewer": "",
             "reviewed_at": "",
-            "notes": "Owner's own voice, zero-shot clone via XTTS v2"
+            "notes": "Owner's own voice, zero-shot clone via Qwen3-TTS "
+                     "(Apache-2.0 weights, commercial-safe. Previous engine "
+                     "XTTS v2 is CPML, non-commercial only — do not restore it)"
         },
         "image_models": [],
         "video_models": [],

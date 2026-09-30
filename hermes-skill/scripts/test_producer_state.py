@@ -79,7 +79,7 @@ class ProducerStateTests(unittest.TestCase):
             self.assertTrue(ep.generate_tts("Spoken words", output))
             self.assertEqual(post.call_count, 3)
 
-    def test_tts_health_accepts_xtts_reference_path(self):
+    def test_tts_health_accepts_reference_path(self):
         health = {"status": "ok", "loaded": True,
                   "reference": str(self.root / "voice_user" / "rec.m4a")}
         with patch.object(ep, "http_get", return_value=health):

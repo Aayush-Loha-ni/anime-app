@@ -5,10 +5,48 @@
 - `qwen_image_2.1_Q4_K_M.gguf` via `UnetLoaderGGUF` (safetensors alt via
   `UNETLoader`) + `qwen3vl_8b_int8_convrot` text encoder on CPU
   (`CLIPLoader`, `device: cpu`) + `qwen_image_vae` (`VAELoader`,
-  SaveImage id `7b`). 30 steps, CFG 6.0, `dpmpp_2m` + `karras`.
-  Landscape 1344×768, portrait 768×1344 (platform-native, never squeezed).
-- CFG 5.0–6.0 is the sweet spot (7.0 oversaturates). No ClipSkip node on
-  the DiT path — ClipSkip is an SDXL-only concept, N/A here.
+  SaveImage id `7b`). Landscape 1344×768, portrait 768×1344
+  (platform-native, never squeezed).
+- **Sampler: `euler` + `simple`, 25 steps, CFG 1.0.** This is not a style
+  choice, it is a correctness requirement, and the file used to get it
+  wrong. Qwen-Image-2.1 is a **flow-matching** model, and Karras sigmas are
+  meaningless under flow matching — sigmas are compressed and shifted so
+  differently that the ramp does not resolve (diffusers: "the sigmas /
+  timesteps are vastly compressed under FlowMatch which negates their
+  usability"; karras/exponential on flow models "results in full blur").
+  Comfy-Org's own Qwen-Image-2.1 templates ship `euler` + `simple` at
+  25 steps / CFG 1, and Qwen's repo describes "Flow Matching with Euler
+  discrete scheduling and dynamic shifting".
+- **MEASURED, do not re-learn.** A real ch900 render ran `dpmpp_2m` +
+  `karras` and produced near-black stills that the pipeline shipped. Same
+  seed, same prompt, only the schedule varied:
+
+  | sampler | scheduler | CFG | steps | mean luma |
+  |---|---|---|---|---|
+  | dpmpp_2m | **karras** | 6.0 | 40 | **3.87** (black) |
+  | euler | **karras** | 6.0 | 40 | **4.74** (black) |
+  | dpmpp_2m | simple | 6.0 | 40 | 31.61 |
+  | dpmpp_2m | normal | 6.0 | 40 | 31.70 |
+  | dpmpp_2m | beta | 6.0 | 40 | 55.93 |
+  | dpmpp_2m | simple | 4.0 | 40 | 28.74 |
+  | dpmpp_2m | simple | 6.0 | 25 | 21.44 |
+
+  Karras broke it under BOTH samplers, and nothing else mattered — steps,
+  CFG, LoRA on/off, text-encoder device and the `resolution` hint all left
+  the result dark. **Karras is the variable, always.**
+- CFG 1.0 is the official baseline. Pushing CFG to 5–7 on this model
+  oversaturates and rings edges rather than improving prompt adherence; the
+  official template does not use CFG at all. If you need a negative prompt
+  to bite, raise CFG to ~2, not 6.
+- A black still is caught by the `stills not black` gate (mean luma < 3),
+  which regenerates on a fresh seed and then fails the render. It exists
+  because this happened: 3–4 of 10 stills came back at luma 0.09/0.36/2.70
+  and H3 animated scene 1 out of a pure black frame into a hallucinated
+  face. Do not weaken that gate.
+- Do NOT "fix" soft frames by raising `image_steps`. The auto-tuner did
+  exactly that (30→35→40) while chasing a symptom of the broken scheduler.
+  More steps on a bad schedule buys nothing; it costs 30% more GPU time.
+- No ClipSkip node on the DiT path — ClipSkip is an SDXL-only concept, N/A.
 - Seeds: `image_seed_base + chapter*1000 + scene` — deterministic takes.
   New take = bump `image_seed_base` (1000 → 2000 was take 2).
 - SDXL LoRAs (e.g. Edvyn) are architecture-locked and NEVER attach to the

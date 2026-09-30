@@ -48,11 +48,17 @@
 
 - `evolve_quality()` runs after rating: aggregates sharpness, brightness,
   alignment, reframe/face-flag rates, clip rate over the last 5 renders.
-- AUTO allowlist only: `image_steps` 25..50, `bright_boost` on/off,
-  each with a 2-render cooldown (cooldowns count reverts and proposals
-  too — no change→hurt→revert→change flapping). Last change is judged
-  next render by its target metric — measurably worse (>5pts) REVERTS
+- AUTO allowlist only: `image_steps` 25..50, downward only, with a
+  2-render cooldown (cooldowns count reverts and proposals too — no
+  change→hurt→revert→change flapping). Last change is judged next
+  render by its target metric — measurably worse (>5pts) REVERTS
   automatically.
+- `bright_boost` was REMOVED from the allowlist (2026-09-29). It was a
+  prompt prefix (`"bright vivid lighting, "`) that Qwen-Image ignored:
+  `quality_log` 37→38→39 read brightness 17.9→15.2→17.9, an A-B-A flap
+  where the controller measured its own noise and read it as harm,
+  costing a full episode render per cycle. Do not re-add a knob here
+  until a render proves it moves its target metric.
 - Face budget (`face_check_max_reframes` 2..6) is PROPOSED in
   `tuning_ledger.json`, never auto-applied (GPU-spend knobs need a human).
 - Everything else lands in `tuning_proposals.json` as pending

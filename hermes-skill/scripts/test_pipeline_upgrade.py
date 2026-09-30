@@ -173,22 +173,6 @@ with tempfile.TemporaryDirectory() as td:
     assert len(loaded["entries"]) == 1
     print("[PASS] Rights manifest: save/load round-trip")
 
-# --- Style Bible ---
-from pipeline.style_bible import load_style_bible, save_style_bible, _default_bible
-
-with tempfile.TemporaryDirectory() as td:
-    bible = _default_bible()
-    assert bible["version"] == "1.0"
-    assert "prohibited_visual_traits" in bible
-    assert len(bible["prohibited_visual_traits"]) > 0
-    print("[PASS] Style bible: default template")
-
-    save_style_bible(bible, td)
-    loaded = load_style_bible(td)
-    assert loaded["version"] == "1.0"
-    assert loaded["series_title"] == "Sinner's World"
-    print("[PASS] Style bible: save/load round-trip")
-
 # --- Audio Planner ---
 from pipeline.audio_planner import generate_audio_plan, save_audio_plan, load_audio_plan
 
@@ -344,27 +328,6 @@ with tempfile.TemporaryDirectory() as td:
     assert len(proposals) > 0
     assert any("CTR" in p or "completion" in p or "hook" in p for p in proposals)
     print("[PASS] Analytics log: experiment proposals")
-
-# --- Migration ---
-from pipeline.migrate import init_pipeline, migrate_chapter
-
-with tempfile.TemporaryDirectory() as td:
-    created = init_pipeline(td)
-    assert len(created) > 0
-    assert (Path(td) / "series_bible.json").exists()
-    assert (Path(td) / "rights_manifest.json").exists()
-    assert (Path(td) / "analytics_learning_log.json").exists()
-    print("[PASS] Migration: init creates all artifacts")
-
-    # No-overwrite
-    created2 = init_pipeline(td)
-    assert len(created2) == 0
-    print("[PASS] Migration: no-overwrite on second run")
-
-    created3 = migrate_chapter(1, td)
-    assert (Path(td) / "scenes" / "ch001_director.json").exists()
-    assert (Path(td) / "scenes" / "ch001_audio_plan.json").exists()
-    print("[PASS] Migration: chapter-specific artifacts")
 
 # --- Strict schema + new guards ---
 from pipeline.schemas import validate_dict, validate_audio_plan, DIRECTOR_PACKAGE

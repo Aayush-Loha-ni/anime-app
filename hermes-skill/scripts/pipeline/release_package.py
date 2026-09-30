@@ -58,7 +58,7 @@ def generate_metadata(chapter_num, scenes, director_package=None):
         "This episode was produced using:",
         "- Novel: Original work by the channel owner",
         "- Animation: AI-generated with Qwen-Image-2.1 + MiniMax H3",
-        "- Voice: Owner's own voice clone (XTTS v2)",
+        "- Voice: Owner's own voice clone (Qwen3-TTS)",
         "- Music: Licensed/Fesliyan Studios (see credits below)",
         "",
         "#Anime #OriginalAnimation #SinnerWorld",

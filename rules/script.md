@@ -1,7 +1,39 @@
 # RULE: Script — Novel Chapter → Viral Scenes
 
-Source of truth for `break_into_scenes` (llama-server `Qwen3-14B-abliterated`,
-temperature 0.2, seed `llm_seed + chapter`, OAI chat completions + `/no_think`).
+Source of truth for `break_into_scenes` (llama-server `gemma-4-26B-A4B`
+uncensored/heretic, IQ4_XS, temperature 0.2, seed `llm_seed + chapter`,
+OAI chat completions). Replaced `Qwen3-14B-abliterated` 2026-09-28.
+
+- **No `/no_think` suffix.** That was a Qwen3 control token; Gemma-4 uses
+  `<|think|>` and its own template defaults `enable_thinking` to false.
+  The server still passes `--reasoning off --reasoning-budget 0` as
+  belt-and-braces. Dropping the token measured 3/3 valid JSON arrays.
+- Gemma-4 is 25.2B total / 4B active MoE, 262k trained ctx, run at
+  `llm_ctx` = 32768. Its long-range KV lives on only 5 of 30 layers and
+  llama.cpp puts the WHOLE KV cache in system RAM, not VRAM, so context
+  costs ~1.1 GiB of RAM rather than fighting the 12.96 GB of weights for
+  the 16 GB card. The weights are what fill the card; ComfyUI must still
+  be free during script gen (`free_comfyui_vram()` does that). Do not
+  co-reside ComfyUI with the LLM.
+- **`--parallel 1` is load-bearing.** llama-server splits `--ctx-size`
+  across slots, so the default 4 slots gave each only `ctx/4`. A
+  3640-token prompt then had ~4552 left and the JSON was cut mid-array
+  with `finish_reason: "length"` — indistinguishable from a max_tokens
+  cap in the logs, but not one. One request at a time, so one slot.
+- Budget is `llm_script_max_tokens` 8192 / `llm_script_timeout` 900.
+  Both long-JSON generators need it: `break_into_scenes` AND
+  `director_package._llm_generate` (the latter takes them as parameters,
+  it has no CONFIG import). The small callers (motion-prompt expand,
+  narrative check, supervisor triage) pass their own budgets.
+- Verified after the change, real chapters, `_parse_probe` as the judge:
+  `sinners_world_chapter1` 25/25 scenes, 4377 completion tokens, 522 s;
+  `Chapter_63` 30/30 scenes, 3908 tokens, 485 s. Both were
+  `finish_reason: "length"` and unparseable before.
+- llama.cpp logs `detected an outdated gemma4 chat template` for this
+  community quant and applies compatibility workarounds. Harmless so far,
+  but it is why we do not also use it as the VLM.
+- A/B at 9 scenes / 6.1k prompt, judged by `_parse_probe`:
+  Qwen3-14B 2/3 parse, median 337 s. Gemma-4-26B-A4B 3/3, median 146 s.
 
 ## LLM Directives (injected into every script prompt)
 

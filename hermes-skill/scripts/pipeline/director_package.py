@@ -13,10 +13,18 @@ from pathlib import Path
 from pipeline.schemas import validate_director_package
 
 
-def _llm_generate(prompt, llm_chat_fn, timeout=300, temperature=0.3):
-    """Call the LLM and return parsed JSON or None."""
+def _llm_generate(prompt, llm_chat_fn, timeout=900, temperature=0.3,
+                  max_tokens=8192):
+    """Call the LLM and return parsed JSON or None.
+
+    900/8192 match the script generator's budget: the director package is the
+    other long-JSON producer, and it truncates or times out on the old
+    300/4096 pair exactly as break_into_scenes did. No CONFIG import here —
+    the module is standalone, so the budget is a parameter.
+    """
     raw = llm_chat_fn([{"role": "user", "content": prompt}],
-                      timeout=timeout, temperature=temperature, max_tokens=4096)
+                      timeout=timeout, temperature=temperature,
+                      max_tokens=max_tokens)
     if not raw:
         return None
     cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
@@ -126,10 +134,9 @@ RULES:
 - Scene plan must cover ALL scenes from the breakdown.
 - Shot budget must ban consecutive duplicate compositions.
 - Continuity ledger tracks character state, wardrobe, injuries, props, relationships.
-- Return ONLY the JSON object, no prose.
-/no_think"""
+- Return ONLY the JSON object, no prose."""
 
-    pkg = _llm_generate(prompt, llm_chat_fn, timeout=300, temperature=0.3)
+    pkg = _llm_generate(prompt, llm_chat_fn, timeout=900, temperature=0.3)
     if pkg is None:
         return None, ["LLM returned unparseable director package"]
 

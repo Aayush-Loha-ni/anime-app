@@ -57,7 +57,7 @@ def check_services(config):
     else:
         services["comfyui"] = {"ok": False, "detail": f"HTTP {code}: {body[:200]}"}
 
-    # TTS (XTTS v2)
+    # TTS (Qwen3-TTS)
     tts_url = config.get("tts_url", "http://localhost:5003")
     code, body = _http_get(f"{tts_url}/health", timeout=5)
     if code == 200:
@@ -88,9 +88,13 @@ def check_models(config):
         ("h3_text_encoder", config.get("h3_text_encoder", "")),
         ("h3_vae", config.get("h3_vae", "")),
         ("h3_audio_vae", config.get("h3_audio_vae", "")),
-        ("h3_pdd_lora", config.get("h3_pdd_lora", "")),
-        ("h3_skin_lora", config.get("h3_skin_lora", "")),
-        ("h3_camera_lora", config.get("h3_camera_lora", "")),
+        # ponytail: the 3-deep pdd/skin/camera LoRA chain was replaced by a
+        # single turbo LoRA loaded model-only (config.yaml: it patched the 32B
+        # encoder and shipped clips that ignored the still). Checking the dead
+        # keys reported "not configured" forever, so this module said BLOCKED
+        # on a healthy machine while episode_producer.preflight passed. Mirrors
+        # episode_producer._model_roots.
+        ("h3_turbo_lora", config.get("h3_turbo_lora", "")),
         ("llm_gguf", config.get("llm_gguf", "")),
         ("llm_vlm_gguf", config.get("llm_vlm_gguf", "")),
         ("llm_vlm_mmproj", config.get("llm_vlm_mmproj", "")),

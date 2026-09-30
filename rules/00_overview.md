@@ -12,7 +12,7 @@ eye-test. No speculation, no cargo-cult.
 | `script.md` | Novel chapter → viral scenes (LLM directives + guards) |
 | `images.md` | Stills: Qwen-Image-2.1, DNA, sheet anchor, seeds (SDXL LoRAs do NOT attach to the DiT) |
 | `motion.md` | Motion: H3 Ref2VA int8 only (fast/final tiers), gate, grading |
-| `voice.md` | TTS: Kokoro-only direction, presets, sidecar cache |
+| `voice.md` | TTS: Qwen3-TTS direction, reference transcript, sidecar cache |
 | `lipsync.md` | Talking heads: EchoMimic, grader, fail-markers |
 | `assembly.md` | Assembly v2, music bed, loudness, captions, EDL |
 | `qa.md` | Quality gates: thresholds, what blocks shipment |

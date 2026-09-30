@@ -4,11 +4,11 @@ Novel chapters → anime videos, controlled by `scripts/config.json`.
 
 ## Local stack
 
-- llama-server :8080: configured script model (currently Qwen3-14B-abliterated Q4_K_M).
-- ComfyUI :8188: Qwen-Image-2.1 stills (GGUF DiT, text encoder on CPU), MiniMax H3 Ref2VA pruned-int8 motion (PDD Acc-8Step + skin 0.85 + camera 0.80 LoRAs, 960x544 fast / 1280x720 final) and EchoMimic lip-sync.
-- CosyVoice :5003: single TTS engine, user-voice zero-shot clone (`cosy-server/ref.json`).
-- FFmpeg assembly v2: audio-master-first stereo assembly, music ducking, loudness normalization and QA-gated promotion.
-- Dashboard: `scripts/pipeline_server.py` on :8000; root `watchdog.bat` handles guarded recovery and appends startup output to `%TEMP%\opencode\*_watchdog.log`.
+  llama server :8080: configured script model (currently `gemma-4-26B-A4B` uncensored/heretic IQ4_XS).
+  ComfyUI :8188: Qwen Image 2.1 stills (GGUF DiT, text encoder on CPU), MiniMax H3 Ref2VA pruned int8 motion (4-step turbo LoRA, 20 steps, 960x544 fast / 1280x720 final) and EchoMimic lip sync.
+  Qwen3-TTS :5003: single TTS engine, user-voice zero-shot clone (`cosy-server/ref.json`).
+  FFmpeg assembly v2: audio master first stereo assembly, music ducking, loudness normalization and QA gated promotion.
+  Dashboard: `scripts/pipeline_server.py` on :8000; root `watchdog.bat` handles guarded recovery and appends startup output to `%TEMP%\opencode\*_watchdog.log`.
 
 ## Quick start
 

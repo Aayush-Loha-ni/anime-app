@@ -1,6 +1,9 @@
 # Pipeline config — YAML + env overrides.
-# Resolved via pipeline/config_loader.py (cascading: config.yaml → local.yaml → dev.yaml).
-# Mirrors vedGen pattern: two-tier fast/final per engine with OOM fallback.
+# ponytail (2026-09-29): `scripts/config.json` is the SINGLE SOURCE OF TRUTH.
+# This file only fills gaps config.json does not set, and loses to it on any
+# disagreement (a warning is printed, never a silent override). Image/T2I
+# params are NOT here — they are in config.json. Resolved via
+# pipeline/config_loader.py (config.yaml → local.yaml → dev.yaml).
 
 project_root: .  # auto-resolved to repo root
 
@@ -32,28 +35,39 @@ models:
   # MiniMax H3 Ref2VA pruned-int8 — two tiers (Tomw852 recipe: PDD 8-step +
   # skin 0.85 + camera 0.80; 540p draft / 720p production, upscaler deferred)
   h3:
-    fast:  # 540p draft, 8 steps, ~5s (124f on the 17k+5 grid)
+    # Comfy-Org's video_minimax_h3_r2v recipe, verified live: run unmodified it
+    # preserved the reference still, while this project's previous settings
+    # (8 steps, fp16 video VAE, encoder on CPU, a 3-deep LoraLoader chain of
+    # an 8-step accel + a photoreal-skin + a camera LoRA) produced clips that
+    # ignored the still completely. The only remaining variable is the LoRA:
+    # Comfy-Org ships a 4-step turbo LoRA built for reference-to-video and
+    # loads it MODEL-ONLY so the 32B Qwen3-VL encoder is never patched.
+    fast:  # 20 steps, 124f on the 17k+5 grid
       checkpoint: "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
       text_encoder: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-      vae: "minimax_h3_video_vae_fp16.safetensors"
+      vae: "minimax_h3_video_vae_int8_convrot.safetensors"
       audio_vae: "minimax_h3_audio_vae_fp32.safetensors"
-      pdd_lora: "MiniMax-H3-Ref2VA-Acc-8Step.safetensors"
-      skin_lora: "h3-realism-people-t2v-i2v-r2v.safetensors"
-      camera_lora: "camera_motion_h3_lora_v1_3000_pruned.safetensors"
-      steps: 8
+      turbo_lora: "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+      turbo_strength: 1.0
+      encoder_device: "default"
+      sampler: "res_multistep"
+      scheduler: "simple"
+      steps: 20
       frames: 124
       fps: 24
       width: 960
       height: 544
-    final:  # 720p production, 8 steps, ~10s (243f)
+    final:  # 720p production, 243f
       checkpoint: "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
       text_encoder: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
-      vae: "minimax_h3_video_vae_fp16.safetensors"
+      vae: "minimax_h3_video_vae_int8_convrot.safetensors"
       audio_vae: "minimax_h3_audio_vae_fp32.safetensors"
-      pdd_lora: "MiniMax-H3-Ref2VA-Acc-8Step.safetensors"
-      skin_lora: "h3-realism-people-t2v-i2v-r2v.safetensors"
-      camera_lora: "camera_motion_h3_lora_v1_3000_pruned.safetensors"
-      steps: 8
+      turbo_lora: "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"
+      turbo_strength: 1.0
+      encoder_device: "default"
+      sampler: "res_multistep"
+      scheduler: "simple"
+      steps: 20
       frames: 243
       fps: 24
       width: 1280
@@ -67,17 +81,6 @@ generation:
   video_engine: "h3"
   # Quality tier per render: "fast" | "final"
   quality: "fast"
-  # Default t2i params for keyframes
-  t2i:
-    width: 1024
-    height: 1024
-    steps: 28
-    cfg: 7.0
-    sampler_name: "euler_ancestral"
-    scheduler: "normal"
-    denoise: 1.0
-    negative: "lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer digits, cropped, worst quality, low quality, jpeg artifacts, watermark, blurry"
-
   # Image seed base
   image_seed_base: 2000
 
@@ -89,6 +92,14 @@ generation:
   # Lip-sync
   lipsync_engine: "echo"
   echo_enabled: true
+
+# ponytail (2026-09-29): the `t2i:` block that used to live here was NEVER
+# merged into CONFIG and contradicted config.json (cfg 7.0 vs image_cfg 1.0,
+# steps 28 vs auto_tune.image_steps 25, euler_ancestral vs image_sampler
+# euler). It read like live config and set nothing. T2I params now live ONLY
+# in scripts/config.json: image_cfg, auto_tune.image_steps, image_sampler,
+# image_scheduler, checkpoint/qwen_text_encoder/qwen_vae (models.* above is
+# documentation of the same filenames). Do not re-add a second t2i block here.
 
 # Token bucket (existing pipeline/tokens.py)
 token:

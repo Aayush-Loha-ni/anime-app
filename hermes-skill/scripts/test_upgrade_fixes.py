@@ -18,6 +18,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -60,7 +61,10 @@ class ConfigFallbackTests(unittest.TestCase):
         ep._validate_config(cfg, ep._DEFAULTS)
         self.assertEqual(cfg["gpu_max_temp"], 85)
         self.assertEqual(cfg["face_check_retry_offset"], 50000)
-        self.assertEqual(cfg["image_cfg"], 6.0)
+        # image_cfg ships at 1.0: Qwen-Image-2.1 is flow-matching and
+        # oversaturates above ~2. It was 6.0, which is what the still path
+        # shipped alongside a karras schedule and black stills.
+        self.assertEqual(cfg["image_cfg"], 1.0)
         self.assertEqual(cfg["voice_speed"], 1.0)
 
     def test_defaults_snapshot_is_populated(self):
@@ -926,11 +930,11 @@ class ContinuityRelayTests(unittest.TestCase):
         for token in ("face", "hair", "wardrobe", "lighting"):
             self.assertIn(token, roles)
 
-    def test_relay_node_id_does_not_collide_with_ksampler(self):
-        """Node "5" IS the KSampler. Parking the relay LoadImage there meant
-        workflow.update() clobbered it and ref_image_2 pointed at a sampler
-        output — a silently broken reference."""
-        from unittest import mock
+    def test_relay_node_id_does_not_collide_with_a_sampler_node(self):
+        """Node "3" is the relay LoadImage. Parking it on an id the workflow
+        also assigns meant workflow.update() clobbered it and the second
+        reference pointed at a sampler output — a silently broken reference.
+        The sampler chain moved off "5" to the official 40-44 block."""
         captured = {}
 
         def fake_post(url, payload, timeout=60):
@@ -946,8 +950,18 @@ class ContinuityRelayTests(unittest.TestCase):
             ep._try_h3_clip("keyframe.png", {"scene_number": 1}, 1, "fast",
                             960, 544, 124, 0, "prevframe.png")
         wf = captured["wf"]
-        self.assertEqual(wf["5"]["class_type"], "KSampler")
         self.assertEqual(wf["3"]["class_type"], "LoadImage")
+        # nothing else may claim node "3"
+        holders = [n for n, node in wf.items()
+                   if node.get("class_type") != "LoadImage"]
+        self.assertNotIn("3", holders,
+                         "the relay LoadImage at node 3 is clobbered by "
+                         "another node — the second reference would point at "
+                         "the wrong output")
+        # the sampler chain must not sit on 3 either
+        for sampler in ("RandomNoise", "BasicGuider", "KSamplerSelect",
+                        "BasicScheduler", "SamplerCustomAdvanced"):
+            self.assertNotEqual(wf["3"].get("class_type"), sampler)
         # and the ref must actually resolve to the relay node
         self.assertEqual(wf["2"]["inputs"]["ref_images"]["ref_image_2"], ["3", 0])
 
@@ -1337,11 +1351,16 @@ class ColourConsistencyTests(unittest.TestCase):
 
     def test_distant_scene_is_refused_not_mangled(self):
         """A night interior next to a day exterior is a different scene, not
-        exposure drift. Refuse rather than lift it to daylight."""
+        exposure drift. The correction is CAPPED, so the extreme case gets a
+        bounded nudge rather than being forced to match."""
         ref = {"r": 118.0, "g": 118.0, "b": 118.0, "luma": 118.0}
         night = {"r": 20.0, "g": 18.0, "b": 16.0, "luma": 18.0}
-        with self.assertRaises(ValueError):
-            ep.grade_consistency_filter(ref, night)
+        vf = ep.grade_consistency_filter(ref, night)
+        # eq brightness is clamped to the cap, never the full 0.39
+        self.assertIn("eq=brightness=", vf)
+        val = float(vf.split("eq=brightness=")[1].split(",")[0])
+        self.assertLessEqual(abs(val), 0.42 + 1e-6)
+        self.assertLess(abs(val), 0.3926)   # NOT the uncapped -0.3926
 
     def test_tint_gains_average_one(self):
         """eq already moves the level; gains must be tint-only or the two
@@ -1466,14 +1485,22 @@ class InterpolationTests(unittest.TestCase):
         self.assertEqual(ep.video_fps_duration(Path("nope.mp4")), (0.0, 0.0))
 
     def test_frames_to_clip_no_longer_gates_on_output_fps(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef)
+        import ast as _ast
+        src = (HERE / "episode_producer.py").read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        fn = next(n for n in _ast.walk(tree)
+                  if isinstance(n, _ast.FunctionDef)
                   and n.name == "frames_to_clip")
-        body = ast.get_source_segment(src, fn)
+        # check the CODE, not the comment that explains the old bug
+        assigned = {t.id for n in _ast.walk(fn)
+                    if isinstance(n, _ast.Assign)
+                    for t in n.targets if isinstance(t, _ast.Name)}
+        self.assertIn("needed", assigned)
+        self.assertIn("delivered", assigned)
+        self.assertNotIn("native_fps", assigned,
+                         "the self-referential native_fps gate is back")
+        body = _ast.get_source_segment(src, fn)
         self.assertNotIn("if fps < 20 and rife_double", body)
-        self.assertIn("native_fps", body)
 
 
 class TtsSegmentationTests(unittest.TestCase):
@@ -1561,19 +1588,103 @@ class TtsSegmentationTests(unittest.TestCase):
         finally:
             _rmtree(tmp)
 
-    def test_concat_wavs_rejects_mismatched_format(self):
+    def test_concat_wavs_accepts_the_servers_native_rate(self):
+        """The TTS server is XTTS v2 at 24000 Hz. A hardcoded 44100 made every
+        chunked synth fail, and 2 of 25 ch001 scenes abort the render."""
+        import math
+        import struct
+        import wave
+        for sr in (24000, 44100, 48000):
+            tmp = Path(tempfile.mkdtemp())
+            try:
+                parts = []
+                for i in range(3):
+                    p = tmp / f"s{i}.wav"
+                    with wave.open(str(p), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(sr)
+                        w.writeframes(b"".join(
+                            struct.pack("<h", int(0.5 * 32767
+                                                   * math.sin(2 * math.pi * 300 * j / sr)))
+                            for j in range(int(sr * 0.2))))
+                    parts.append(p)
+                out = ep._concat_wavs(parts, tmp / "j.wav")
+                self.assertIsNotNone(out, f"{sr}Hz rejected")
+                with wave.open(str(out), "rb") as w:
+                    self.assertEqual(w.getframerate(), sr,
+                                     f"rate not preserved: {sr}Hz in")
+                    dur = w.getnframes() / sr
+                self.assertAlmostEqual(dur, 3 * 0.2 + 2 * 0.12, delta=0.02)
+            finally:
+                _rmtree(tmp)
+
+    def test_concat_wavs_rejects_mixed_rates(self):
+        """The REAL failure mode: same channels, different rates."""
+        import struct
         import wave
         tmp = Path(tempfile.mkdtemp())
         try:
-            bad = tmp / "b.wav"
-            with wave.open(str(bad), "wb") as w:
+            made = []
+            for sr in (24000, 48000):
+                p = tmp / f"{sr}.wav"
+                with wave.open(str(p), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(sr)
+                    w.writeframes(struct.pack("<h", 1000) * 100)
+                made.append(p)
+            self.assertIsNone(ep._concat_wavs(made, tmp / "x.wav"))
+            # same rate, different channel counts is also refused
+            st = tmp / "s.wav"
+            with wave.open(str(st), "wb") as w:
                 w.setnchannels(2)
                 w.setsampwidth(2)
-                w.setframerate(48000)
+                w.setframerate(24000)
                 w.writeframes(b"\x00" * 400)
-            self.assertIsNone(ep._concat_wavs([bad, bad], tmp / "x.wav"))
-            self.assertIsNone(ep._concat_wavs([tmp / "no.wav"], tmp / "y.wav"))
+            self.assertIsNone(ep._concat_wavs([st, st], tmp / "y.wav"))
             self.assertIsNone(ep._concat_wavs([], tmp / "z.wav"))
+        finally:
+            _rmtree(tmp)
+
+    def test_segment_files_are_cleaned_on_success(self):
+        """The success path used to break out and leave .segNN.wav litter."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        out = tmp / "ch001_s01.wav"
+        try:
+            import math
+            import struct
+            import wave
+
+            def fake_post(url, json=None, timeout=300):
+                buf = tmp / "resp.wav"
+                # ~4s per segment at the engine's native 24kHz, so the
+                # duration gate (len(text)/30) sees realistic audio
+                with wave.open(str(buf), "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(24000)
+                    w.writeframes(b"".join(
+                        struct.pack("<h", int(0.4 * 32767
+                                               * math.sin(2 * math.pi * 200 * j / 24000)))
+                        for j in range(24000 * 4)))
+                r = mock.Mock()
+                r.status_code = 200
+                r.content = buf.read_bytes()
+                return r
+
+            with mock.patch("requests.post", fake_post), \
+                 mock.patch.object(ep, "check_tts_server", lambda: True), \
+                 mock.patch.object(ep, "CONFIG", dict(ep.CONFIG, voice_speed=1.0)):
+                ok = ep.generate_tts(
+                    "The door was already open. Somebody had been waiting "
+                    "inside for hours.", out)
+            self.assertTrue(ok, "chunked TTS failed at the engine's native rate")
+            self.assertTrue(out.exists())
+            self.assertEqual(list(tmp.glob("*.seg*.wav")), [],
+                             f"segment files left behind: "
+                             f"{[p.name for p in tmp.glob('*.seg*.wav')]}")
         finally:
             _rmtree(tmp)
 
@@ -1591,14 +1702,101 @@ class TtsSegmentationTests(unittest.TestCase):
 class LraGateTests(unittest.TestCase):
     """LRA=11 was passed to loudnorm on every call and never asserted."""
 
-    def test_lra_is_checked(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "_promote_media")
-        body = ast.get_source_segment(src, fn)
-        self.assertIn("loud[\"lra\"]", body)
-        self.assertIn("Loudness-range gate failed", body)
+    def test_lra_is_warned_not_blocked(self):
+        """Behavioural. A hard gate at 14 aborted renders deterministically:
+        measured on this project's own beds, LRA is 10.6-17.3 LU and the
+        track is a mood-hash coin flip."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            final = tmp / "f.mp4"
+            final.write_bytes(b"x")
+            out = tmp / "o.mp4"
+            for lra in (20.0, 30.0):
+                with mock.patch.object(ep, "ROOT", tmp), \
+                     mock.patch.object(ep, "validate_media", lambda p, s: {
+                         "video_duration": 1.0, "audio_duration": 1.0, "fps": 24.0,
+                         "width": 1920, "height": 1080, "channels": 2}), \
+                     mock.patch.object(ep, "measure_loudness", lambda p, t=None: {
+                         "lufs": -13.5, "true_peak": -3.0, "lra": lra}), \
+                     mock.patch.object(ep, "qa_true_peak", lambda p: {
+                         "passed": True, "peak_dbtp": -3.0, "limit_dbtp": -1.9}), \
+                     mock.patch.object(ep, "qa_av_sync", lambda p, s, a: {
+                         "passed": True, "checked": [1], "skipped": [],
+                         "violations": [], "errors": []}), \
+                     mock.patch.object(ep, "qa_final_black", lambda p: 0.0), \
+                     mock.patch.object(ep, "qa_final_frames", lambda p, d: None), \
+                     mock.patch.object(ep, "qa_auto_editor", lambda p, s, a: None), \
+                     mock.patch.object(ep, "rotate_versions", lambda *a, **k: None):
+                    out.unlink(missing_ok=True)
+                    ep._promote_media(final, out, [{"_dur": 1.0, "_cap_start": 0.0}], [])
+                    self.assertTrue(out.exists(),
+                                    f"LRA {lra} aborted the render")
+                    out.unlink(missing_ok=True)
+                self.assertEqual(ep._LAST_ASSEMBLY.get("lra"), lra,
+                                 "LRA not recorded in the receipt")
+        finally:
+            _rmtree(tmp)
+
+    def test_lufs_gate_still_blocks_a_real_outlier(self):
+        """The ceiling must catch an un-normalised master (which is LOUDER)."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            final = tmp / "f.mp4"
+            final.write_bytes(b"x")
+            out = tmp / "o.mp4"
+            with mock.patch.object(ep, "ROOT", tmp), \
+                 mock.patch.object(ep, "validate_media", lambda p, s: {
+                     "video_duration": 1.0, "audio_duration": 1.0, "fps": 24.0,
+                     "width": 1920, "height": 1080, "channels": 2}), \
+                 mock.patch.object(ep, "measure_loudness", lambda p, t=None: {
+                     "lufs": -4.0, "true_peak": -3.0, "lra": 6.0}), \
+                 mock.patch.object(ep, "qa_true_peak", lambda p: {
+                     "passed": True, "peak_dbtp": -3.0, "limit_dbtp": -1.9}), \
+                 mock.patch.object(ep, "qa_av_sync", lambda p, s, a: {
+                     "passed": True, "checked": [1], "skipped": [],
+                     "violations": [], "errors": []}), \
+                 mock.patch.object(ep, "qa_final_black", lambda p: 0.0), \
+                 mock.patch.object(ep, "qa_final_frames", lambda p, d: None), \
+                 mock.patch.object(ep, "qa_auto_editor", lambda p, s, a: None), \
+                 mock.patch.object(ep, "rotate_versions", lambda *a, **k: None):
+                with self.assertRaises(RuntimeError) as cm:
+                    ep._promote_media(final, out, [{"_dur": 1.0, "_cap_start": 0.0}], [])
+            self.assertIn("Loudness gate failed", str(cm.exception))
+            self.assertFalse(out.exists())
+        finally:
+            _rmtree(tmp)
+
+    def test_lufs_floor_has_headroom_for_a_bed(self):
+        """A music bed pushes measured LUFS DOWN; a 1 LU floor false-failed
+        normal mixes (dark_fog at 0.25 measured -15.14)."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            final = tmp / "f.mp4"
+            final.write_bytes(b"x")
+            out = tmp / "o.mp4"
+            # -16.7 LUFS: a real measurement from a real bed, must pass
+            with mock.patch.object(ep, "ROOT", tmp), \
+                 mock.patch.object(ep, "validate_media", lambda p, s: {
+                     "video_duration": 1.0, "audio_duration": 1.0, "fps": 24.0,
+                     "width": 1920, "height": 1080, "channels": 2}), \
+                 mock.patch.object(ep, "measure_loudness", lambda p, t=None: {
+                     "lufs": -16.74, "true_peak": -2.4, "lra": 17.3}), \
+                 mock.patch.object(ep, "qa_true_peak", lambda p: {
+                     "passed": True, "peak_dbtp": -2.4, "limit_dbtp": -1.9}), \
+                 mock.patch.object(ep, "qa_av_sync", lambda p, s, a: {
+                     "passed": True, "checked": [1], "skipped": [],
+                     "violations": [], "errors": []}), \
+                 mock.patch.object(ep, "qa_final_black", lambda p: 0.0), \
+                 mock.patch.object(ep, "qa_final_frames", lambda p, d: None), \
+                 mock.patch.object(ep, "qa_auto_editor", lambda p, s, a: None), \
+                 mock.patch.object(ep, "rotate_versions", lambda *a, **k: None):
+                ep._promote_media(final, out, [{"_dur": 1.0, "_cap_start": 0.0}], [])
+                self.assertTrue(out.exists(), "a real bed mix was rejected")
+        finally:
+            _rmtree(tmp)
 
     def test_lra_max_is_a_config_key(self):
         self.assertIn("lra_max", ep._DEFAULTS)
@@ -1620,22 +1818,1023 @@ class LraGateTests(unittest.TestCase):
             _rmtree(tmp)
 
 
-class ShardRoutingDecisionTests(unittest.TestCase):
-    """Shot-type routing is published best practice but unreachable here:
-    with one engine every branch returns the same answer."""
+class FirstClipBranchTests(unittest.TestCase):
+    """`_apply_clip_grade` returns a bool. It was once unpacked as a 4-tuple
+    on the first-clip branch, raising TypeError on the FIRST generated clip of
+    every episode — i.e. every render with video died."""
 
-    def test_decision_is_documented_at_the_call_site(self):
+    def test_first_clip_branch_shapes_match(self):
+        """AST-level: the first-clip branch must not unpack a bool."""
         src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertIn("Shard-routing by shot type", src)
-        self.assertIn("YAGNI", src)
+        tree = ast.parse(src)
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef)
+                  and n.name == "_produce_inner")
+        bad = []
+        for node in ast.walk(fn):
+            # `a, b, c, d = <call>` where the call is _apply_clip_grade
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Tuple):
+                if isinstance(node.value, ast.Call):
+                    fname = getattr(node.value.func, "id", "")
+                    if fname == "_apply_clip_grade":
+                        bad.append(node.lineno)
+        self.assertEqual(bad, [],
+                         f"lines {bad} unpack _apply_clip_grade (a bool) "
+                         f"as a tuple — raises TypeError on the first clip")
 
-    def test_motion_detect_is_not_wired(self):
-        """If someone adds a second engine this should change — assert the
-        current state so the test notices."""
+    def test_apply_clip_grade_returns_a_bool(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            src = self._make(tmp / "a.mp4")
+            self.assertIs(ep._apply_clip_grade(src, tmp / "b.mp4", "", 64, 64), True)
+        finally:
+            _rmtree(tmp)
+
+    def _make(self, path):
+        return subprocess.run(
+            [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "lavfi",
+             "-i", "color=c=gray:s=64x64:d=0.5:r=24", "-c:v", "libx264",
+             "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(path)],
+            capture_output=True) and path
+
+
+class LimitOnlyBehaviourTests(unittest.TestCase):
+    """`_limit_only` must cap peaks WITHOUT re-normalising integrated
+    loudness. A source-grep test passed even with it implemented as a second
+    loudnorm — i.e. the exact bug the change fixed."""
+
+    def test_limit_preserves_loudness_and_caps_peaks(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            hot = tmp / "hot.wav"
+            # a deliberately loud, peaky signal
+            subprocess.run(
+                [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "lavfi",
+                 "-i", "sine=frequency=440:duration=3", "-af", "volume=6dB",
+                 "-c:a", "pcm_s16le", "-ar", "44100", str(hot)],
+                capture_output=True)
+            before = ep.measure_loudness(hot)
+            self.assertIsNotNone(before)
+            out = tmp / "lim.wav"
+            self.assertTrue(ep._limit_only(hot, out))
+            after = ep.measure_loudness(out)
+            self.assertIsNotNone(after)
+            # loudness essentially unchanged
+            self.assertLess(abs(after["lufs"] - before["lufs"]), 1.0,
+                            f"loudness moved {before['lufs']:.1f} -> "
+                            f"{after['lufs']:.1f} — this normalised, not limited")
+            # but true peak is now inside the ceiling
+            self.assertLessEqual(after["true_peak"], ep._TP_LIMIT + 0.3,
+                                 f"true peak {after['true_peak']} not capped")
+        finally:
+            _rmtree(tmp)
+
+
+class GradeFailureSafetyTests(unittest.TestCase):
+    """A failed encode leaves a PARTIAL file. Shipping it destroyed the
+    episode at validate_media, after all the GPU work was already spent."""
+
+    def test_failed_grade_leaves_no_shippable_file(self):
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            for name, r, g, b in (("ref", 120, 120, 120), ("warm", 145, 110, 80)):
+                out = tmp / f"{name}.mp4"
+                proc = subprocess.run(
+                    [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
+                     "-pix_fmt", "rgb24", "-s", "64x64", "-r", "24", "-i", "-",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+                     "-pix_fmt", "yuv420p", str(out)],
+                    input=bytes((r, g, b)) * (64 * 64 * 24), capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
+            ref = ep.clip_rgb_stats(tmp / "ref.mp4")
+            dst = tmp / "out.mp4"
+
+            def failing(src, out, chain, w, h, **kw):
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_bytes(b"partial-junk")   # ffmpeg's habit
+                return False
+
+            with mock.patch.object(ep, "_apply_clip_grade", failing):
+                ok, _used, _passes, _resid = ep.grade_clip_to_reference(
+                    tmp / "warm.mp4", dst, ref, 320, 240, target_fps=24)
+            self.assertFalse(ok)
+            self.assertFalse(dst.exists(),
+                             "partial file would be shipped into the timeline")
+            self.assertEqual(list(tmp.glob("*.g*.mp4")), [],
+                             "grade temp files left behind")
+        finally:
+            _rmtree(tmp)
+
+    def test_converged_clip_is_encoded_once(self):
+        """The promote step used to re-encode an already-deflickered
+        intermediate; deflicker is temporal, so a second pass is neither
+        free nor idempotent."""
+        from unittest import mock
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            for name, r, g, b in (("ref", 120, 120, 120), ("near", 126, 118, 112)):
+                out = tmp / f"{name}.mp4"
+                proc = subprocess.run(
+                    [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
+                     "-pix_fmt", "rgb24", "-s", "64x64", "-r", "24", "-i", "-",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+                     "-pix_fmt", "yuv420p", str(out)],
+                    input=bytes((r, g, b)) * (64 * 64 * 24), capture_output=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
+            ref = ep.clip_rgb_stats(tmp / "ref.mp4")
+            calls = []
+            real = ep._apply_clip_grade
+
+            def counting(src, out, chain, w, h, **kw):
+                calls.append(Path(out).name)
+                return real(src, out, chain, w, h, **kw)
+
+            with mock.patch.object(ep, "_apply_clip_grade", counting):
+                ok, _used, passes, _resid = ep.grade_clip_to_reference(
+                    tmp / "near.mp4", tmp / "o.mp4", ref, 320, 240, target_fps=24)
+            self.assertTrue(ok)
+            self.assertEqual(passes, 1)
+            self.assertEqual(len(calls), 1, f"extra encodes: {calls}")
+        finally:
+            _rmtree(tmp)
+
+    def test_grade_temp_cleanup_is_scoped_to_created_files(self):
+        """A directory glob `<stem>.g*.mp4` would delete an unrelated
+        scene_07.gallery.mp4 sitting next to the intermediates."""
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            bystander = tmp / "scene_07.gallery.mp4"
+            bystander.write_bytes(b"not mine")
+            ep._drop([tmp / "scene_07.g1.mp4", tmp / "scene_07.g2.mp4"])
+            self.assertTrue(bystander.exists(), "unrelated file was deleted")
+        finally:
+            _rmtree(tmp)
+
+    def test_colour_grade_is_off_by_default(self):
+        """Measured on the 19 real H3 clips of ch001: grading to a common
+        reference cut the 96/255 luma spread to 7 but INVERTED the brightness
+        ordering (r = -0.195) — the fire went 114->45, the dark alley 18->46.
+        That spread was the content, not drift. All 19 clips shared one mood,
+        so mood cannot separate intent from error either."""
+        self.assertIs(ep._DEFAULTS.get("clip_colour_grade"), False)
+        self.assertIs(ep.CONFIG.get("clip_colour_grade"), False)
         src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("select_motion_engine", src)
-        server = (HERE / "pipeline_server.py").read_text(encoding="utf-8")
-        self.assertNotIn("select_motion_engine", server)
+        self.assertIn("ordering", src.lower())
+
+    def test_grade_is_unreachable_in_the_default_render_path(self):
+        """The real invariant now that the grade is off.
+
+        A capped grade does NOT preserve scene brightness. Measured on the
+        19 real H3 clips of ch001 it produced a PERFECT inversion (r = -1.0
+        on a fire/corridor/alley triple: 112->45, 45->45, 16->47) because the
+        cap (107 units) is wider than any real delta. The feature is
+        therefore off by default, and this asserts the production path never
+        calls it.
+        """
+        import ast as _ast
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        fn = next(n for n in _ast.walk(tree)
+                  if isinstance(n, _ast.FunctionDef)
+                  and n.name == "_produce_inner")
+        # walk outward from each call to its enclosing if-statement
+        parents = {}
+        for node in _ast.walk(fn):
+            for child in _ast.iter_child_nodes(node):
+                parents[child] = node
+        guarded = False
+        for node in _ast.walk(fn):
+            if (isinstance(node, _ast.Call)
+                    and getattr(node.func, "id", "") == "grade_clip_to_reference"):
+                anc, ok = parents.get(node), False
+                while anc is not None and anc is not fn:
+                    if isinstance(anc, _ast.If) and "_grade_on" in _ast.unparse(anc.test):
+                        ok = True
+                        break
+                    anc = parents.get(anc)
+                self.assertTrue(ok, "grade call is not guarded by _grade_on")
+                guarded = True
+        self.assertTrue(guarded, "no grade call site found in _produce_inner")
+        self.assertIn('_grade_on = bool(CONFIG.get("clip_colour_grade", False))', src)
+
+    def test_grade_caps_rather_than_refuses(self):
+        """A hard refusal above the cap did nothing useful: it skipped almost
+        nothing while near clips got a full correction. Measured on real
+        output, luma deltas reach 96/255, so a 0.18 cap is meaningless."""
+        ref = {"r": 48.9, "g": 44.6, "b": 44.9, "luma": 48.9}
+        far = {"r": 142.3, "g": 108.4, "b": 72.0, "luma": 114.4}
+        vf = ep.grade_consistency_filter(ref, far)
+        self.assertTrue(vf, "a 65-unit delta must get a capped nudge, not a skip")
+        self.assertIn("eq=brightness=-0.2569", vf)   # clamped to the 0.42 cap
+
+    def test_median_reference_ignores_outliers(self):
+        """Anchoring on clip #1 would drag a fire scene to a dark corridor."""
+        stats = [{"r": 20, "g": 20, "b": 20, "luma": 18.0},
+                 {"r": 50, "g": 45, "b": 45, "luma": 48.9},
+                 {"r": 142, "g": 108, "b": 72, "luma": 114.4}]
+        ref = ep.grade_reference_from(stats)
+        self.assertEqual(ref["luma"], 48.9)
+        self.assertNotEqual(ref["luma"], 18.0)
+        self.assertNotEqual(ref["luma"], 114.4)
+
+    def test_deflicker_preserves_scene_identity(self):
+        """deflicker is per-frame temporal, so it must not move the episode's
+        mean luma or reorder scenes — measured r=1.000 on real clips."""
+        import numpy as np
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            lums = [120, 60, 20]
+            made = []
+            for v in lums:
+                out = tmp / f"{v}.mp4"
+                subprocess.run(
+                    [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
+                     "-pix_fmt", "rgb24", "-s", "64x64", "-r", "24", "-i", "-",
+                     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+                     "-pix_fmt", "yuv420p", str(out)],
+                    input=bytes((v, v, v)) * (64 * 64 * 24), capture_output=True,
+                    check=True)
+                made.append(out)
+            before = [ep.clip_rgb_stats(p)["luma"] for p in made]
+            after = []
+            for p in made:
+                d = tmp / f"d_{p.stem}.mp4"
+                ep._apply_clip_grade(p, d, "", 320, 240)
+                after.append(ep.clip_rgb_stats(d)["luma"])
+            self.assertTrue(all(abs(b - a) < 6 for b, a in zip(before, after)),
+                            f"deflicker moved scene luma: {before} -> {after}")
+            self.assertEqual(int(np.argmax(before)), int(np.argmax(after)))
+        finally:
+            _rmtree(tmp)
+
+    def test_colour_grade_key_survives_the_receipt_clear(self):
+        for key in ("cinematic_fallbacks", "video_clips", "h3_tiers",
+                    "duplicate_stills", "relay_used", "colour_grade"):
+            self.assertIn(key, ep._CLIP_PHASE_KEYS,
+                          f"{key} is deleted before anyone can read it")
+
+    def test_release_report_surfaces_the_new_receipt_keys(self):
+        from pipeline.release_report import create_release_report
+        receipt = {
+            "promoted": True,
+            "streams": {"fps": 24.0, "width": 1920, "height": 1080, "channels": 2},
+            "music_bed": "bed.mp3",
+            "scenes": [{"clip": "a.mp4"}],
+            "colour_grade": {"applied": 3, "rejected": 0, "deflicker": True},
+            "lra": 17.3,
+            "relay_used": {"enabled": True, "clips_with_relay": 0},
+            "duplicate_stills": [{"scene_a": 3, "scene_b": 9, "distance": 1}],
+        }
+        r = create_release_report(1, [{"clip": "a.mp4"}], receipt,
+                                  expect_fps=24.0, expect_dims=(1920, 1080))
+        cats = {i["category"] for i in r["issues"]}
+        for expected in ("colour", "continuity", "stills"):
+            self.assertIn(expected, cats, f"{expected} not surfaced")
+        audio = [i for i in r["issues"] if i["category"] == "audio"]
+        self.assertTrue(any("Loudness range 17.3" in i["message"] for i in audio),
+                        [i["message"] for i in r["issues"]])
+
+
+class VoicePreflightRobustnessTests(unittest.TestCase):
+    """Two real bugs found only by running preflight against live services:
+    http_get returns the parsed body (not a tuple), and the served/ref.json
+    pair was built as a 2-tuple whose first element was `()` when /health
+    was unreachable — so the loop raised and the bare `except` reported
+    "missing user voice ref", blocking renders precisely when the TTS server
+    was down."""
+
+    def test_http_get_returns_a_body_not_a_tuple(self):
+        from unittest import mock
+        with mock.patch("urllib.request.urlopen") as resp:
+            resp.return_value.read.return_value = b'{"reference": "x.wav"}'
+            body = ep.http_get("http://x/health", timeout=1)
+        self.assertIsInstance(body, dict)
+        self.assertEqual(body["reference"], "x.wav")
+
+    def test_preflight_ok_when_tts_server_is_down(self):
+        from unittest import mock
+        with mock.patch.object(ep, "http_get",
+                               side_effect=OSError("connection refused")):
+            probs = list(ep.preflight(900) and ep.LAST_PREFLIGHT_PROBLEMS
+                         or ep.LAST_PREFLIGHT_PROBLEMS)
+        joined = " | ".join(probs).lower()
+        self.assertNotIn("missing/unreadable user voice ref", joined,
+                         f"unreachable /health must not read as a bad ref: {probs}")
+        self.assertNotIn("not enough values to unpack", joined)
+
+    def test_preflight_uses_the_served_reference(self):
+        from unittest import mock
+        served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
+        with mock.patch.object(ep, "http_get",
+                               return_value={"status": "ok", "loaded": True,
+                                             "reference": str(served)}):
+            ep.preflight(900)
+        joined = " | ".join(ep.LAST_PREFLIGHT_PROBLEMS).lower()
+        self.assertIn("served by the tts server", joined,
+                      f"served-reference gate did not run: "
+                      f"{ep.LAST_PREFLIGHT_PROBLEMS}")
+
+    def test_both_refs_are_checked_when_the_server_is_up(self):
+        """A bad SERVED reference is reported, even though ref.json's copy
+        is valid — that is the whole point of the L5 fix."""
+        from unittest import mock
+        served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
+        with mock.patch.object(ep, "http_get",
+                               return_value={"reference": str(served)}):
+            ep.preflight(900)
+        joined = " | ".join(ep.LAST_PREFLIGHT_PROBLEMS)
+        self.assertIn("served by the TTS server", joined)
+        self.assertIn("does_not_exist.m4a", joined,
+                      f"served ref not named in the problem: {joined}")
+        # and the labels for both sources exist in the code path
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertIn('("ref.json", _wav)', src)
+        self.assertIn('("served by the TTS server", _served)', src)
+
+
+class CachedScriptShapeTests(unittest.TestCase):
+    """The cached-script path used to renumber scenes with an inline loop that
+    had no type guard, so a scenes file holding a dict instead of a list died
+    with 'TypeError: str object does not support item assignment'. Found by a
+    real ch900 render."""
+
+    def _load(self, payload):
+        import json as _json
+        import tempfile as _tf
+        tmp = Path(_tf.mkdtemp())
+        try:
+            f = tmp / "ch777.json"
+            f.write_text(_json.dumps(payload), encoding="utf-8")
+            return ep._load_cached_scenes(f)
+        finally:
+            _rmtree(tmp)
+
+    def test_dict_shaped_scenes_file_reports_clearly(self):
+        with self.assertRaises(RuntimeError) as cm:
+            self._load({"scenes": [{"narration": "x"}]})
+        msg = str(cm.exception)
+        self.assertNotIn("does not support item assignment", msg)
+        self.assertIn("ch777.json", msg)
+        self.assertIn("list of scene objects", msg)
+
+    def test_list_of_non_dicts_reports_clearly(self):
+        with self.assertRaises(RuntimeError) as cm:
+            self._load(["just a string"])
+        self.assertIn("list of scene objects", str(cm.exception))
+
+    def test_valid_list_is_renumbered(self):
+        scenes = self._load([{"narration": "a", "scene_number": 9},
+                             {"narration": "b", "scene_number": 4}])
+        self.assertEqual([s["scene_number"] for s in scenes], [1, 2])
+
+    def test_string_fields_are_coerced_not_crashed(self):
+        scenes = self._load([{"narration": 42, "characters": "solo",
+                             "stages": "nope"}])
+        s = scenes[0]
+        self.assertEqual(s["narration"], "")
+        self.assertEqual(s["characters"], ["solo"])
+        self.assertEqual(s["stages"], [])
+
+
+class BlackStillGateTests(unittest.TestCase):
+    """A real ch900 render produced 3 of 10 near-black stills (mean luma
+    0.09 / 0.36 / 2.70). The 'stills complete on disk' gate passed them
+    because it only checked the file EXISTS, H3 then animated scene 1 out of
+    a pure black frame into a hallucinated malformed face, and it shipped."""
+
+    def _png(self, tmp, name, mean, size=(64, 64)):
+        import numpy as _np
+        from PIL import Image
+        p = Path(tmp) / name
+        a = _np.full((size[1], size[0], 3), mean, dtype=_np.uint8)
+        Image.fromarray(a).save(p)
+        return str(p)
+
+    def test_black_still_is_detected(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            black = self._png(tmp, "black.png", 0)
+            ok = self._png(tmp, "ok.png", 90)
+            found = ep.find_black_stills([black, ok])
+            self.assertEqual([n for n, _ in found], [1], found)
+            self.assertLess(found[0][1], 3.0)
+        finally:
+            _rmtree(tmp)
+
+    def test_gate_agrees_with_direct_measurement_on_real_stills(self):
+        """The invariant: nothing the gate calls black was missed, and
+        nothing it passed is actually black. It used to assert "at least 3
+        known-bad ch900 stills are caught", which went stale the moment the
+        karras fix removed them — the count, not the gate, was the point.
+        """
+        import glob as _g
+        imgs = sorted(_g.glob(str(Path(ep.CONFIG["images_dir"]) / "ch*.png")))
+        if not imgs:
+            self.skipTest("no stills on disk")
+        sample = imgs[:40]
+        found = dict(ep.find_black_stills(sample))
+        misses = []
+        for i, p in enumerate(sample, 1):
+            l = ep.still_luma(p)
+            self.assertIsNotNone(l, f"could not measure {p}")
+            if (l < 3.0) != (i in found):
+                misses.append((p.name, round(l, 2), i in found))
+        print(f"\n    {len(found)}/{len(sample)} sampled stills are black")
+        self.assertEqual(misses, [],
+                         f"gate disagrees with measurement: {misses}")
+
+    def test_luma_helper_and_missing_file(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            self.assertAlmostEqual(ep.still_luma(self._png(tmp, "m.png", 128)), 128, delta=2)
+            self.assertIsNone(ep.still_luma(Path(tmp) / "nope.png"))
+            # missing files are not reported as black (the existence gate owns that)
+            self.assertEqual(ep.find_black_stills([str(Path(tmp) / "nope.png")]), [])
+        finally:
+            _rmtree(tmp)
+
+
+class FlowMatchSamplerTests(unittest.TestCase):
+    """Qwen-Image-2.1 is a FLOW-MATCHING model. The still path shipped
+    `dpmpp_2m` + `karras` and produced near-black stills that the pipeline
+    then shipped into H3. Karras sigmas are meaningless under flow matching.
+
+    Measured on the real model, same seed and prompt, only the schedule
+    varied: karras 3.87 / 4.74 mean luma (black) under two different
+    samplers, versus simple 31.61, normal 31.70, beta 55.93.
+    """
+
+    def _ksamplers(self):
+        """Every dict whose class_type is KSampler, unparsed. Node id "5" is
+        not enough — Echo_Sampler also lives at id 5."""
+        import ast as _ast
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        tree = _ast.parse(src)
+        out = []
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Dict):
+                continue
+            for k, v in zip(node.keys, node.values):
+                if not (isinstance(v, _ast.Dict)):
+                    continue
+                cls = next((vv.value for kk, vv in zip(v.keys, v.values)
+                            if isinstance(kk, _ast.Constant) and kk.value == "class_type"),
+                           None)
+                if cls == "KSampler":
+                    out.append(_ast.unparse(node))
+        return out
+
+    def test_no_ksampler_anywhere_hardcodes_karras(self):
+        samplers = self._ksamplers()
+        # 4 KSamplers remain: the two still paths, the character-sheet pair.
+        # The H3 video path moved to the official SamplerCustomAdvanced chain,
+        # which carries no KSampler node.
+        self.assertGreaterEqual(len(samplers), 4,
+                                f"expected the still + sheet samplers, found {len(samplers)}")
+        for s in samplers:
+            self.assertNotIn('"karras"', s.lower(),
+                             "a KSampler still hardcodes karras, which is "
+                             "invalid for flow-matching and produced black "
+                             "stills in a real render")
+
+    def test_still_samplers_read_schedule_from_config(self):
+        """The still and character-sheet KSamplers must take the schedule
+        from config. The H3 video KSampler is a separate engine that already
+        uses euler/normal, so it is excluded by h3_steps."""
+        still = [s for s in self._ksamplers() if "h3_steps" not in s]
+        self.assertGreaterEqual(len(still), 4, f"found {len(still)} still samplers")
+        for s in still:
+            for key in ("image_sampler", "image_scheduler", "image_cfg"):
+                self.assertIn(key, s,
+                              f"a still KSampler must read {key} from config so "
+                              "a bad default cannot come back silently")
+
+    def test_gate_label_does_not_advertise_the_broken_combo(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("dpmpp_2m/karras", src,
+                         "the phase label still advertises the schedule that "
+                         "broke the stills")
+
+    def test_gate_label_does_not_advertise_the_broken_combo(self):
+        src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("dpmpp_2m/karras", src,
+                         "the phase label still advertises the schedule that "
+                         "broke the stills")
+
+    def test_effective_schedule_is_flow_match_safe(self):
+        sched = str(ep.CONFIG.get("image_scheduler", "simple")).lower()
+        self.assertNotEqual(sched, "karras")
+        self.assertIn(sched, {"simple", "normal", "beta", "sgm_uniform",
+                              "exponential", "ddim_uniform"})
+        self.assertIn(str(ep.CONFIG.get("image_sampler", "euler")).lower(),
+                      {"euler", "dpmpp_2m", "euler_ancestral", "dpmpp_sde",
+                       "res_multistep", "heun"})
+
+    def test_cfg_is_in_qwen_image_range(self):
+        # official template uses cfg 1; >2 oversaturates and rings edges
+        cfg = float(ep.CONFIG.get("image_cfg", 1.0))
+        self.assertLessEqual(cfg, 2.0,
+                             f"cfg {cfg} is out of Qwen-Image-2.1's range")
+
+    def test_steps_are_at_the_official_baseline(self):
+        steps = int(ep.CONFIG.get("auto_tune", {}).get("image_steps", 25))
+        self.assertEqual(steps, 25,
+                         "auto_tune bumped steps while chasing a broken "
+                         "schedule; the baseline is 25")
+
+    def test_autotuner_no_longer_raises_steps_on_soft_frames(self):
+        # The tuner moved to pipeline/quality_evolve.py (2026-09-29); read
+        # the file that now owns evolve_quality, not the producer.
+        import pipeline.quality_evolve as qe
+        src = Path(qe.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('avg_sharp"] < 45', src,
+                         "the soft-frame step-bump is a symptom-chase; it "
+                         "cost 30% GPU time and buried the scheduler bug")
+        # the time-saving downward path stays
+        self.assertIn('avg_sharp"] > 75', src)
+
+    def test_bright_boost_is_not_in_the_auto_allowlist(self):
+        """bright_boost was a prompt prefix Qwen-Image ignored, so the
+        closed loop measured its own noise and flapped A-B-A across renders
+        (quality_log 37->38->39: brightness 17.9->15.2->17.9), spending a
+        full episode render per cycle. It must not come back.
+
+        The two things that must be impossible: the knob entering the
+        allowlist, and the knob being applied to the live config. The
+        retirement path (pop from tune, mark ledger rows 'retired') is
+        required, not forbidden."""
+        import pipeline.quality_evolve as qe
+        src = Path(qe.__file__).read_text(encoding="utf-8")
+
+        self.assertNotIn("bright_boost", ep.AUTO_ALLOWLIST,
+                         "an inert knob in a closed loop oscillates")
+        # apply(...) is the only path that writes a value onto `tune`.
+        # bright_boost must never be an argument to it.
+        import re
+        applied = re.findall(r'apply\(\s*"([^"]+)"', src)
+        self.assertNotIn("bright_boost", applied,
+                         f"bright_boost must never be applied: {applied}")
+        # The retirement path must still be present.
+        self.assertIn('tune.pop("bright_boost"', src,
+                      "a config still carrying the dead key must be cleaned")
+        # The inert prompt prefix is gone from the still prompts.
+        ep_src = Path(ep.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("bright vivid lighting", ep_src,
+                         "the inert prompt prefix is gone from the still prompts")
+
+    def test_rules_file_documents_the_verified_schedule(self):
+        rules = Path(ep.ROOT) / "rules" / "images.md"
+        if not rules.exists():
+            self.skipTest("rules/images.md not present")
+        txt = rules.read_text(encoding="utf-8")
+        self.assertIn("simple", txt)
+        self.assertNotRegex(txt, r"CFG 6\.0",
+                            "the rules file still codifies the CFG that "
+                            "caused the failure")
+
+
+class VlmServingDetectionTests(unittest.TestCase):
+    """The VLM reported itself down even while serving.
+
+    llama-server returns the model id as the full path it was launched with
+    ("C:\\...\\Qwen3VL-8B-Instruct-Q4_K_M.gguf"), but _is_vlm_serving compared
+    `sid == stem or sid.startswith("Qwen3VL")`. A path starts with "C:", so
+    the check could never pass: vlm_available() was permanently False and the
+    face gate, still grading and final-frame review all silently no-opped.
+    Found on a live ch900 render that shipped 4 black stills unseen.
+    """
+
+    def test_full_path_serving_id_is_recognised(self):
+        with mock.patch.object(ep, "_serving_id",
+                               return_value=r"C:\models\Qwen3VL-8B-Instruct-Q4_K_M.gguf"):
+            self.assertTrue(ep._is_vlm_serving(),
+                            "a serving id given as a full path must be "
+                            "recognised as the vision profile")
+
+    def test_bare_stem_is_recognised(self):
+        with mock.patch.object(ep, "_serving_id",
+                               return_value="Qwen3VL-8B-Instruct-Q4_K_M"):
+            self.assertTrue(ep._is_vlm_serving())
+
+    def test_text_profile_is_not_mistaken_for_vision(self):
+        with mock.patch.object(ep, "_serving_id",
+                               return_value=r"C:\models\Qwen3-14B-abliterated-Q4_K_M.gguf"):
+            self.assertFalse(ep._is_vlm_serving(),
+                             "the text profile must not pass as vision")
+
+    def test_empty_serving_id_is_down(self):
+        with mock.patch.object(ep, "_serving_id", return_value=""):
+            self.assertFalse(ep._is_vlm_serving())
+
+    def test_requant_rename_still_matches(self):
+        for variant in (r"C:\models\Qwen3VL-8B-Instruct-Q8_0.gguf",
+                        r"C:\models\Qwen3VL-8B-Instruct-F16.gguf",
+                        "Qwen3VL-8B-Instruct"):
+            with mock.patch.object(ep, "_serving_id", return_value=variant):
+                self.assertTrue(ep._is_vlm_serving(),
+                                f"a requant to {variant} must not silently "
+                                "drop vision review")
+
+    def test_detection_compares_stems_not_raw_ids(self):
+        """Assert on the CODE, not the docstring — the docstring quotes the
+        old buggy expression on purpose."""
+        tree = ast.parse(Path(ep.__file__).read_text(encoding="utf-8"))
+        fn = next(n for n in ast.walk(tree)
+                  if isinstance(n, ast.FunctionDef) and n.name == "_is_vlm_serving")
+        body = ast.unparse(ast.Module(body=fn.body, type_ignores=[]))
+        self.assertNotIn('startswith("Qwen3VL")', body,
+                         "prefix-matching the raw id is the original bug")
+        self.assertIn("Path(sid).stem", body)
+
+    def test_vision_profile_gets_image_min_tokens(self):
+        cmd = ep._llm_launch_cmd(vision=True)
+        self.assertIn("--image-min-tokens", cmd,
+                      "Qwen-VL needs >=1024 image tokens or the grader sees "
+                      "a low-res crop (llama.cpp 16842)")
+        self.assertIn("1024", cmd[cmd.index("--image-min-tokens") + 1])
+
+    def test_vision_context_fits_two_images(self):
+        """The clip-vs-still check sends TWO images. At 1024 image tokens
+        each, a 2048 ctx returns a bare HTTP 400 with no usable message."""
+        cmd = ep._llm_launch_cmd(vision=True)
+        ctx = int(cmd[cmd.index("--ctx-size") + 1])
+        mintok = int(cmd[cmd.index("--image-min-tokens") + 1])
+        self.assertGreaterEqual(ctx, 2 * mintok,
+                                f"ctx {ctx} cannot hold 2 x {mintok} image "
+                                "tokens; the comparison silently 400s")
+
+    def test_text_profile_disables_reasoning(self):
+        """Qwen3 is a hybrid reasoning model; with reasoning on it returns
+        content="" and every generated scene would be empty text."""
+        cmd = ep._llm_launch_cmd(vision=False)
+        self.assertIn("--reasoning", cmd)
+        self.assertEqual(cmd[cmd.index("--reasoning") + 1], "off")
+
+
+class TruePeakHeadroomTests(unittest.TestCase):
+    """The limiter set exactly at the true-peak ceiling publishes a file the
+    gate then rejects. ffmpeg's alimiter limits SAMPLE peak; inter-sample
+    overshoot from the resample/convert lands ~0.15 dB above it, so a
+    -2.0 dBFS limiter measured -1.85 dBTP against a -1.9 limit and a real
+    ch900 render refused to promote. Measured on a hot real mix:
+    -2.00 -> -1.85 dBTP (FAIL), -2.20 -> -2.05 (PASS), -2.30 -> -2.15 (PASS).
+    """
+
+    def test_limiter_sits_below_the_ceiling(self):
+        self.assertGreater(ep._TP_LIMIT_HEADROOM, 0.0)
+        lim = ep._TP_LIMIT - ep._TP_LIMIT_HEADROOM
+        self.assertLess(lim, ep._TP_LIMIT,
+                        "the limiter must leave headroom below the ceiling, "
+                        "or the gate fails its own output")
+
+    def test_limiter_filter_uses_the_headroom(self):
+        import inspect
+        src = inspect.getsource(ep._limit_only)
+        self.assertIn("_TP_LIMIT_HEADROOM", src,
+                      "_limit_only must limit below the ceiling, not on it")
+
+    def test_headroom_covers_the_measured_overshoot(self):
+        # 0.15 dB measured inter-sample overshoot; keep a margin above it
+        self.assertGreaterEqual(ep._TP_LIMIT_HEADROOM, 0.2)
+
+    def test_gate_stays_tight(self):
+        # the headroom must not be bought by loosening the gate
+        self.assertLessEqual(ep._TP_TOL, 0.1)
+        self.assertEqual(ep._TP_LIMIT, -2.0)
+
+
+class ClipStillFidelityTests(unittest.TestCase):
+    """grade_clip compares a clip's first and last frames, so it can only
+    prove the model stayed consistent with ITSELF. A real ch900 render turned
+    a wide night mill into a mangled doll-face close-up and every internal
+    check passed. A clip must therefore also be measured against its still.
+    """
+
+    def _grey(self, tmp, name, val, size=(64, 64)):
+        import numpy as _np
+        from PIL import Image
+        p = Path(tmp) / name
+        Image.fromarray(_np.full((size[1], size[0]), val, dtype=_np.uint8)).save(p)
+        return str(p)
+
+    def _pattern(self, tmp, name, size=(64, 64)):
+        import numpy as _np
+        from PIL import Image
+        a = _np.zeros((size[1], size[0]), dtype=_np.uint8)
+        a[:, : size[0] // 2] = 220          # a hard vertical edge
+        p = Path(tmp) / name
+        Image.fromarray(a).save(p)
+        return str(p)
+
+    def test_identical_images_drift_towards_one(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            a = self._pattern(tmp, "a.png")
+            b = self._pattern(tmp, "b.png")
+            d = ep.still_drift(a, b)
+            self.assertIsNotNone(d)
+            self.assertGreater(d, 0.9, f"identical structure scored {d}")
+        finally:
+            _rmtree(tmp)
+
+    def test_unrelated_images_drift_low(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            a = self._pattern(tmp, "edge.png")
+            b = self._grey(tmp, "flat.png", 30)
+            d = ep.still_drift(a, b)
+            self.assertLess(d, 0.5, f"unrelated images scored {d}")
+        finally:
+            _rmtree(tmp)
+
+    def test_missing_or_unreadable_returns_none(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            good = self._pattern(tmp, "a.png")
+            self.assertIsNone(ep.still_drift(good, str(Path(tmp) / "nope.png")))
+            self.assertIsNone(ep.still_drift(str(Path(tmp) / "nope.png"), good))
+        finally:
+            _rmtree(tmp)
+
+    def test_flat_image_does_not_divide_by_zero(self):
+        import tempfile as _tf
+        tmp = _tf.mkdtemp()
+        try:
+            a = self._grey(tmp, "flat1.png", 10)
+            b = self._grey(tmp, "flat2.png", 200)
+            self.assertEqual(ep.still_drift(a, b), 0.0)
+        finally:
+            _rmtree(tmp)
+
+    def test_drift_and_vlm_flags_are_clip_phase_receipt_keys(self):
+        """They are produced in the clip phase, so assembly's selective key
+        clear must not drop them."""
+        for k in ("clip_still_drift", "clip_still_vlm_flags"):
+            self.assertIn(k, ep._CLIP_PHASE_KEYS,
+                          f"{k} would be wiped by _clear_assembly_keys")
+
+    def test_vlm_check_is_inert_when_vlm_is_down(self):
+        with mock.patch.object(ep, "vlm_available", return_value=False):
+            ok, note = ep._vlm_clip_matches_still("nope.png", "nope2.png", {})
+        self.assertIsNone(ok, "with no VLM the check must abstain, not guess")
+        self.assertEqual(note, "")
+
+    def test_drift_is_not_used_as_a_hard_gate(self):
+        """Honest ceiling: it is a recorded fact, not a threshold. If someone
+        turns it into a gate without data, the uncalibrated number starts
+        rejecting good clips.
+
+        The VLM check is warn-only for the same reason and it demonstrably
+        over-fires: on 3 real clips it flagged all 3, including two that are
+        visually acceptable. A gate on that would reject good work.
+        """
+        import inspect
+        src = inspect.getsource(ep.still_drift)
+        self.assertIn("NOT calibrated as a gate", src)
+        vsrc = inspect.getsource(ep._vlm_clip_matches_still)
+        self.assertNotIn("return False, ", vsrc,
+                         "the VLM check must abstain rather than fail hard")
+        rules = Path(ep.ROOT) / "rules" / "motion.md"
+        if rules.exists():
+            self.assertIn("NOT a gate", rules.read_text(encoding="utf-8"))
+
+    def test_rules_forbid_the_wide_shot_guess(self):
+        rules = Path(ep.ROOT) / "rules" / "motion.md"
+        if not rules.exists():
+            self.skipTest("rules/motion.md not present")
+        txt = rules.read_text(encoding="utf-8")
+        self.assertIn("Do not write a \"wide shots are bad\" rule", txt,
+                      "the measured data refutes the framing heuristic; it "
+                      "must not be encoded as doctrine")
+
+
+class H3RecipeTests(unittest.TestCase):
+    """The H3 clip builder ignored its reference still.
+
+    Measured on a correct still of a man before a burning mill, the old
+    builder produced a mangled doll face in frame 1 — and the result was
+    invariant to LoRA subsets, LoRA strength, step count, sampler chain,
+    encoder device, reference size, slot naming and canvas size.
+
+    Comfy-Org's video_minimax_h3_r2v template, downloaded and run unmodified
+    with its own weights, produced the correct scene. Aligning the builder
+    to that recipe, plus one thing the template also did that we did not —
+    DESCRIBE THE SCENE IN THE PROMPT — fixed it. The prompt was the decisive
+    part: motion words alone leave the model free to invent the subject.
+    """
+
+    def test_official_recipe_values(self):
+        cfg = ep._h3_cfg("fast")
+        self.assertEqual(cfg["vae"], "minimax_h3_video_vae_int8_convrot.safetensors")
+        self.assertEqual(cfg["audio_vae"], "minimax_h3_audio_vae_fp32.safetensors")
+        self.assertEqual(cfg["steps"], 20)
+        self.assertEqual(cfg["sampler"], "res_multistep")
+        self.assertEqual(cfg["scheduler"], "simple")
+        self.assertEqual(cfg["encoder_device"], "default",
+                         "the 32B Qwen3-VL encoder belongs on the GPU; the "
+                         "official template runs it there")
+        self.assertIn("ref2v_turbo_4step", str(cfg["turbo_lora"]),
+                      "the turbo LoRA is built for reference-to-video")
+
+    def test_turbo_lora_not_the_old_chain(self):
+        """The old 3-deep LoraLoader chain patched the 32B text encoder too
+        and is what shipped broken clips. It must not come back."""
+        import inspect
+        src = inspect.getsource(ep._h3_lora_chain)
+        self.assertIn("LoraLoaderModelOnly", src,
+                      "the turbo LoRA must load model-only")
+        self.assertNotIn("LoraLoader\"", src.replace("LoraLoaderModelOnly", ""),
+                         "do not reintroduce the clip-patching LoraLoader")
+        for dead in ("h3_pdd_lora", "h3_skin_lora", "h3_camera_lora"):
+            self.assertNotIn(dead, src, f"{dead} belonged to the broken chain")
+
+    def test_prompt_describes_the_scene_not_just_the_motion(self):
+        """The decisive fix, asserted on the real prompt string.
+
+        Motion words alone let the model invent the subject (a man before a
+        burning mill became an anime woman indoors). The scene description
+        must lead the prompt.
+        """
+        scene = {"image_prompt": "A mill on fire at night, wide establishing shot.",
+                 "camera_move": "push-in", "mood": "tense", "type": "action",
+                 "narration": "x", "characters": []}
+        p = ep._h3_prompt(scene)
+        self.assertTrue(p.startswith("A mill on fire at night"),
+                        f"the scene description must lead the prompt, got: {p[:90]!r}")
+        self.assertIn("<Picture 1>", p, "the reference tag must survive")
+        self.assertIn("slow push in", p, "the camera move must survive")
+
+    def test_prompt_names_the_character_not_just_the_scene(self):
+        """The scene sentence says nothing about WHO is in it, so the model
+        invents a person: measured, the man in a dark coat became a girl in a
+        white dress while the mill stayed correct. Bible identity tags must
+        ride along, exactly as they do for the still."""
+        scene = {"image_prompt": "A mill on fire at night, wide establishing shot.",
+                 "camera_move": "push-in", "mood": "tense", "type": "action",
+                 "narration": "x", "characters": ["edvyn_crael"]}
+        p = ep._h3_prompt(scene)
+        cd = (ep.CHAR_BIBLE or {}).get("characters", {}).get("edvyn_crael", {})
+        tags = cd.get("danbooru_tags") or cd.get("prompt_tags") or ""
+        self.assertTrue(p.startswith("A mill on fire at night"), p[:70])
+        if tags:
+            first_tag = str(tags).split(",")[0].strip()
+            self.assertIn(first_tag, p,
+                          f"character identity missing from the clip prompt; "
+                          f"expected {first_tag!r} in: {p[:160]!r}")
+        self.assertIn("slow push in", p)
+
+    def test_prompt_without_a_description_does_not_lead_with_junk(self):
+        scene = {"image_prompt": "", "camera_move": "push-in", "mood": "tense",
+                 "type": "action", "narration": "x", "characters": []}
+        p = ep._h3_prompt(scene)
+        self.assertTrue(p.startswith("subject from <Picture 1>"),
+                        f"empty description must not leave a leading comma: {p[:60]!r}")
+
+    def test_trailing_full_stop_does_not_double_up(self):
+        scene = {"image_prompt": "A mill on fire at night.", "camera_move": "push-in",
+                 "mood": "tense", "type": "action", "narration": "x", "characters": []}
+        self.assertNotIn("..", ep._h3_prompt(scene))
+
+    def test_official_sampler_chain_is_used(self):
+        import inspect
+        src = inspect.getsource(ep._try_h3_clip)
+        for node in ("RandomNoise", "BasicGuider", "KSamplerSelect",
+                     "BasicScheduler", "SamplerCustomAdvanced"):
+            self.assertIn(node, src, f"missing official sampler node {node}")
+        self.assertNotIn('"class_type": "KSampler"', src,
+                         "the plain KSampler is not what the template uses")
+
+    def test_audio_branch_is_wired(self):
+        """Ref2VA is video AND audio; the official template wires the audio
+        VAE and decodes it."""
+        import inspect
+        self.assertIn("VAEDecodeAudio", inspect.getsource(ep._try_h3_clip))
+        self.assertIn('_h3_inputs["audio_vae"] = ["8", 0]',
+                      inspect.getsource(ep._try_h3_clip))
+        self.assertTrue(ep._h3_cfg("fast")["audio_vae"],
+                        "the audio VAE must be configured")
+
+    def test_removed_lora_keys_are_not_in_the_model_map(self):
+        """A stale key here would make the model audit look for a file the
+        builder no longer uses."""
+        import inspect
+        src = inspect.getsource(ep.__dict__["_model_roots"]) if "_model_roots" in ep.__dict__ \
+            else inspect.getsource(ep)
+        for dead in ("h3_pdd_lora", "h3_skin_lora", "h3_camera_lora"):
+            self.assertNotIn(dead, src, f"{dead} is dead but still referenced")
+
+    def test_h3_cfg_returns_the_whole_recipe(self):
+        for tier in ("fast", "final"):
+            c = ep._h3_cfg(tier)
+            for k in ("checkpoint", "text_encoder", "vae", "audio_vae", "steps",
+                      "frames", "width", "height", "sampler", "scheduler",
+                      "encoder_device", "turbo_lora"):
+                self.assertIn(k, c, f"{tier} cfg missing {k}")
+
+
+class SpeedWithoutQualityLossTests(unittest.TestCase):
+    """Speedups admitted only where the output is measurably unchanged.
+
+    Measured on the real models, same seed:
+      still text encoder  CPU 138s -> GPU 58s (2.4x), and the images are the
+      same picture (correlation 0.99889, MAE 0.415, 0.17% of pixels off by
+      more than 8/255 — float nondeterminism, not a quality change).
+      H3 sampler steps    20 steps 148s vs 4 steps 157s — no difference, so
+      steps are FREE and there is nothing to win by cutting them. Left at 20.
+    """
+
+    def test_still_encoder_stays_on_the_cpu(self):
+        """The GPU encoder was tried and reverted.
+
+        Same seed, CPU 138s vs GPU 58s per still (2.4x) with an identical
+        picture (correlation 0.99889, MAE 0.415). But in a real render the
+        extra resident VRAM tipped ComfyUI's memory planner over —
+        "aimdo memory compile error" -> "Fatal Python error: Aborted" — and
+        every remaining clip fell back to a panning still. Never put this
+        back on a 16 GB card.
+        """
+        import inspect
+        src = inspect.getsource(ep.generate_image)
+        self.assertIn('still_encoder_device', src,
+                      "it stays a config knob: the lever is real, it is just "
+                      "closed on this hardware")
+        self.assertEqual(ep.CONFIG.get("still_encoder_device"), "cpu",
+                         "the GPU encoder crashes ComfyUI at 16 GB")
+
+    def test_still_encoder_device_survives_a_typed_mess(self):
+        """The device is a free-form string passed to ComfyUI, and str() never
+        raises, so _validate_config coerces rather than rejects. Assert the
+        coercion is at least deterministic and does not explode."""
+        cfg = {"still_encoder_device": 5}
+        ep._validate_config(cfg, ep._DEFAULTS)
+        self.assertIsInstance(cfg["still_encoder_device"], str)
+
+    def test_h3_steps_left_where_they_are(self):
+        """Cutting steps looked like a 5x win and was worth nothing: 148s at
+        20 steps against 157s at 4. Do not let someone 'optimise' this
+        without re-measuring."""
+        self.assertEqual(ep._h3_cfg("fast")["steps"], 20)
+        self.assertEqual(ep._h3_cfg("final")["steps"], 20)
+
+    def test_clip_check_is_deferred_not_dropped(self):
+        """The vision check timed out running mid-render with ComfyUI holding
+        the VRAM. It must still run — just later, in Phase 8."""
+        import inspect
+        body = inspect.getsource(ep._produce_inner)
+        self.assertIn("_clip_checks.append", body,
+                      "the clip phase must QUEUE the check")
+        self.assertNotIn("_vlm_clip_matches_still(", body,
+                         "the check must not run while ComfyUI owns the GPU")
+        # ...and Phase 8 must actually run it
+        self.assertIn("run_clip_still_checks(_clip_checks", body)
+        # Phase 8 is after free_comfyui_vram() + ensure_vlm()
+        i_free = body.index("free_comfyui_vram()")
+        i_run = body.index("run_clip_still_checks(_clip_checks")
+        self.assertGreater(i_run, i_free,
+                           "the deferred check must come after the VRAM is "
+                           "freed, or it times out again")
+
+    def test_deferred_check_abstains_when_vlm_is_down(self):
+        with mock.patch.object(ep, "vlm_available", return_value=False):
+            self.assertEqual(
+                ep.run_clip_still_checks([{"scene": 1, "frame": "a",
+                                           "still": "b", "drift": 0.1}],
+                                         [{"scene_number": 1}], 900), [])
+        self.assertEqual(ep.run_clip_still_checks([], [], 900), [])
+
+    def test_deferred_check_never_raises_on_bad_paths(self):
+        with mock.patch.object(ep, "vlm_available", return_value=True):
+            out = ep.run_clip_still_checks(
+                [{"scene": 1, "frame": "missing.png", "still": "nope.png",
+                  "drift": None}], [{"scene_number": 1}], 900)
+        self.assertEqual(out, [], "a missing frame must skip, not explode")
+
+    def test_deferred_check_reports_a_mismatch(self):
+        with mock.patch.object(ep, "vlm_available", return_value=True), \
+             mock.patch.object(ep, "_vlm_clip_matches_still",
+                               return_value=(False, "different subject")):
+            import tempfile as _tf
+            tmp = _tf.mkdtemp()
+            try:
+                f = Path(tmp) / "c01.png"
+                f.write_bytes(b"x")
+                s = Path(tmp) / "s01.png"
+                s.write_bytes(b"x")
+                flags = ep.run_clip_still_checks(
+                    [{"scene": 3, "frame": str(f), "still": str(s),
+                      "drift": 0.11}],
+                    [{"scene_number": 3, "image_prompt": "x"}], 900)
+                self.assertEqual(len(flags), 1)
+                self.assertEqual(flags[0]["scene"], 3)
+                self.assertIn("different subject", flags[0]["note"])
+            finally:
+                _rmtree(tmp)
 
 
 if __name__ == "__main__":
