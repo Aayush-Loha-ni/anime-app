@@ -422,11 +422,28 @@ def _visual_fingerprint(scene, still_path=None):
 
 
 def _still_cache_valid(still_path, scene):
+    """True when the still on disk can be reused for this scene.
+
+    ponytail: the PNG is the artefact and the sidecar is only a note recording
+    which prompt/settings produced it. Treating a MISSING sidecar as "invalid"
+    meant one stray cleanup could silently throw away every good still and
+    force a full re-render (~90 min for nothing). So an absent sidecar now
+    means "unverified, adopt it", and the note is rewritten from what is
+    actually on disk so the next run has a real record. Change-detection is
+    unaffected whenever the note exists -- which is every normal run.
+    """
+    p = Path(still_path)
+    sidecar = p.with_suffix(".cache.json")
+    if not sidecar.is_file():
+        try:
+            sidecar.write_text(
+                json.dumps(_visual_fingerprint(scene, still_path=p)),
+                encoding="utf-8")
+        except OSError:
+            pass
+        return True
     try:
-        sidecar = Path(still_path).with_suffix(".cache.json")
-        if not sidecar.is_file():
-            return False
-        return json.loads(sidecar.read_text(encoding="utf-8")) == _visual_fingerprint(scene, still_path=still_path)
+        return json.loads(sidecar.read_text(encoding="utf-8")) == _visual_fingerprint(scene, still_path=p)
     except (OSError, ValueError):
         return False
 
@@ -5715,22 +5732,26 @@ def clean_chapter(chapter_num, pins=None, scene_num=None, keep_valid=False, scen
             continue
         if scene_num is not None and number != scene_num:
             continue
-        # ponytail: keep a still whose cache sidecar still validates. It
-        # is content-addressed, so reusing it is exactly what the cache is
-        # for; deleting it and regenerating is ~4 GPU-minutes per scene for a
-        # byte-identical result.
-        #
-        # This must come BEFORE the unlink, and a still with no parseable
-        # sidecar is NOT valid (_still_cache_valid returns False), so fake or
-        # stale artefacts are still purged.
-        if keep_valid and path.suffix.lower() == ".png":
-            sc = None
-            for s in scenes_cache:
-                if s.get("scene_number") == number:
-                    sc = s
-                    break
-            if sc is not None and _still_cache_valid(path, sc):
+        # ponytail: keep work that is still valid.
+        #   .png -> content-addressed sidecar must validate. A still with no
+        #            parseable sidecar is still purged.
+        #   .mp4 -> H3 raw clip cache. There is no sidecar for these, and the
+        #            clip phase re-probes fps itself (regenerating sub-20fps
+        #            pre-enhance clips), so mere existence is enough to justify
+        #            keeping ~3h of GPU work that a late-phase failure would
+        #            otherwise throw away.
+        if keep_valid:
+            ext = path.suffix.lower()
+            if ext == ".mp4":
                 continue
+            if ext == ".png":
+                sc = None
+                for s in scenes_cache:
+                    if s.get("scene_number") == number:
+                        sc = s
+                        break
+                if sc is not None and _still_cache_valid(path, sc):
+                    continue
         if path.is_file():
             path.unlink()
             n += 1
@@ -6716,9 +6737,16 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
     # Phase 5: TTS (voice engine owns VRAM now, ComfyUI evicted)
     note_phase("5")
-    require_phase("voice", [("voice servers up", check_voice_servers())])
-    log("\nPhase 5: Generating voice narration...")
+    # ponytail: START the server before gating on it. Phase 3 evicts TTS to
+    # give H3 room, and this gate ran ahead of ensure_tts(), so a correct clip
+    # phase still died here ~3h in with "voice servers up" -- after 13 working
+    # H3 clips had been rendered and cached. Start, then gate.
     free_comfyui_vram()
+    require_phase("voice", [
+        ("TTS server up", ensure_tts()),
+        ("voice servers up", check_voice_servers()),
+    ])
+    log("\nPhase 5: Generating voice narration...")
     if not ensure_tts():
         # P3 ops: was "continuing SILENT" then aborted 10 lines later at the
         # voice-fail assert — wasted the TTS phase and lied in logs. Fail fast.

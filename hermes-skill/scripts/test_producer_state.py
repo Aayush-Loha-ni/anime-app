@@ -1,4 +1,4 @@
-﻿import io
+import io
 import json
 import wave
 import multiprocessing
@@ -291,15 +291,25 @@ class ProducerStateTests(unittest.TestCase):
         self.assertIn("torso shot", neg)
         self.assertIn("waist-up crop", neg)
 
-    def test_still_cache_requires_sidecar(self):
+    def test_still_cache_sidecar_records_prompt_not_ownership(self):
+        # The PNG is the artefact; the sidecar is only a note recording which
+        # prompt produced it. A MISSING note must not condemn the image --
+        # that is what threw away 38 good stills and forced a full re-render.
+        # It is adopted instead, and the note is rewritten from what is on disk.
         still = self.root / "images" / "ch001_s01_a.png"
         still.write_bytes(b"still")
         scene = {"image_prompt": "x", "shot_size": "close-up"}
-        self.assertFalse(ep._still_cache_valid(still, scene))
+        self.assertTrue(ep._still_cache_valid(still, scene))
+        self.assertTrue(still.with_suffix(".cache.json").is_file())
+        # A note that matches the current scene still validates...
         sidecar = still.with_suffix(".cache.json")
         sidecar.write_text(json.dumps(ep._visual_fingerprint(scene, still_path=still)),
                            encoding="utf-8")
         self.assertTrue(ep._still_cache_valid(still, scene))
+        # ...and a note recording a DIFFERENT prompt still invalidates, so
+        # change-detection is untouched whenever a note exists.
+        sidecar.write_text(json.dumps({"image_prompt": "y"}), encoding="utf-8")
+        self.assertFalse(ep._still_cache_valid(still, scene))
         self.assertIn("framing", ep._visual_fingerprint(scene))
 
 
