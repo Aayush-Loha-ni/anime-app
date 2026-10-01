@@ -2060,6 +2060,129 @@ def ensure_comfyui():
         return False
 
 
+def _comfy_port():
+    try:
+        from urllib.parse import urlparse
+        return int(urlparse(CONFIG.get("comfyui_url", "")).port or 8188)
+    except Exception:
+        return 8188
+
+
+def _comfy_owner_cmd():
+    """(pid, argv) for the ComfyUI server, or (None, None).
+
+    ponytail: only ever a python running main.py on OUR port. Same guard as
+    _kill_llm_slot -- never a bare "kill python".
+    """
+    port = _comfy_port()
+    ps = (
+        "$p = %d; "
+        "$hit = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue "
+        "| Where-Object { $_.LocalPort -eq $p }); "
+        "if (!$hit) { Write-Output 'NONE'; exit 0 }; "
+        "$proc = Get-CimInstance Win32_Process -Filter "
+        "\"ProcessId=$($hit[0].OwningProcess)\" -ErrorAction SilentlyContinue; "
+        "if (!$proc) { Write-Output 'NONE'; exit 0 }; "
+        "if ($proc.Name -ne 'python.exe' -or "
+        "$proc.CommandLine -notmatch 'main\\.py') { Write-Output 'GUARD'; exit 0 }; "
+        "Write-Output ($proc.ProcessId.ToString() + '|' + $proc.CommandLine)"
+        % port)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                            "-Command", ps],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        log(f"  [WARN] ComfyUI lookup failed: {e}")
+        return None, None
+    out = (r.stdout or "").strip()
+    if not out or "|" not in out:
+        if out == "GUARD":
+            log("  [WARN] port owner is not a ComfyUI python -- refusing")
+        return None, None
+    pid, _, cmd = out.partition("|")
+    try:
+        return int(pid.strip()), cmd.strip()
+    except ValueError:
+        return None, None
+
+
+def _comfy_argv(cmd):
+    """Rebuild argv + cwd from a ComfyUI command line ('main.py' is relative)."""
+    import shlex
+    try:
+        argv = shlex.split(cmd, posix=False)
+    except ValueError:
+        return None, None
+    argv = [a.strip('"') for a in argv if a.strip('"')]
+    if not argv:
+        return None, None
+    exe = argv[0]
+    if "main.py" in argv:  # relative -> cwd is the ComfyUI checkout
+        rest = argv[argv.index("main.py"):]
+        base = os.path.dirname(os.path.dirname(exe))
+        for cand in (os.path.join(base, "ComfyUI"),
+                     os.path.dirname(base), base):
+            if os.path.isfile(os.path.join(cand, "main.py")):
+                return [exe] + rest, cand
+        return None, None
+    return argv, None
+
+
+def restart_comfyui(why="", wait_s=240):
+    """Hard-restart ComfyUI so the next job starts from a clean allocator.
+
+    ponytail: /free is NOT a guarantee. It only sets flags on the prompt
+    queue, so ComfyUI applies them when the next job starts, and anything a
+    custom node still holds survives -- measured here as 4761 MiB still
+    resident after 3 attempts. H3 peaks at ~13.1GB of 16.3GB, so that
+    residue is the difference between rendering and comfy-aimdo aborting the
+    process outright (cudaErrorMemoryAllocation, which surfaces as
+    connection-refused). A process restart is the one release every report
+    agrees on.
+
+    This also repairs a recovery path that could never fire: the H3 handler
+    logged "restarting it" and then called ensure_comfyui(), which only
+    PROBES. When ComfyUI was genuinely dead it logged "would not come back"
+    and degraded the scene anyway -- so one aimdo abort still killed the
+    rest of the chapter.
+    """
+    if _sibling_render_live():
+        log("  [WARN] sibling render owns the machine - not restarting ComfyUI")
+        return False
+    pid, cmd = _comfy_owner_cmd()
+    if pid is None:
+        log("  [WARN] no ComfyUI process found to restart")
+        return False
+    argv, cwd = _comfy_argv(cmd)
+    if not argv:
+        log("  [WARN] could not reconstruct ComfyUI command line")
+        return False
+    log(f"  ComfyUI restart{(' (' + why + ')') if why else ''}: pid {pid}")
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        log(f"  [WARN] ComfyUI kill failed: {e}")
+        return False
+    deadline = time.time() + 60
+    while time.time() < deadline and ensure_comfyui():
+        time.sleep(2)
+    proc = _launch_detached(argv, cwd=cwd)
+    if proc is None:
+        return False
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        time.sleep(5)
+        if ensure_comfyui():
+            log("  ComfyUI back up")
+            return True
+        if proc.poll() is not None:
+            log(f"  [WARN] ComfyUI exited during startup (rc={proc.returncode})")
+            return False
+    log(f"  [WARN] ComfyUI not healthy after {wait_s}s")
+    return False
+
+
 def ensure_tts():
     try:
         tts_url = CONFIG.get("tts_url", "http://localhost:5003")
@@ -2115,6 +2238,19 @@ def _gpu_used_mib():
         return int(out) if out.isdigit() else None
     except Exception:
         return None
+
+
+# H3 peaks at ~13098 MiB of 16302. Anything resident above this at the clip
+# boundary leaves less headroom than H3 needs, so comfy-aimdo aborts on the
+# allocation. 2048 keeps ~1.2GB of slack over the observed peak.
+_H3_HEADROOM_MIN_MIB = 2048
+
+# ponytail: 90s was sized for an idle GPU. face_visibility_check() runs during
+# the STILL phase, where ComfyUI holds ~10-12GB, and the first grade after each
+# vision swap also pays the model load. Both timeouts returned None, which
+# SILENTLY downgraded the framing gate to "prompt head-lock only" and recorded
+# no failure. Budget for the contended case.
+_VLM_GRADE_TIMEOUT_S = 300
 
 
 def gpu_heat_guard():
@@ -4122,10 +4258,16 @@ def _tts_fingerprint(text, speed):
     # every scene. A cache key that omits a generation parameter is worse
     # than no cache: it looks correct and serves stale output.
     return {"text": text, "speed": speed, "reference": _file_fingerprint(ref_path),
-            "wav": _file_fingerprint(wav),
-            "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
-            "x_vector_only": True,  # cosy-server pins this; see its _get()
-            "url": CONFIG.get("tts_url", "http://localhost:5003")}
+              "wav": _file_fingerprint(wav),
+              "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+              "x_vector_only": True,  # cosy-server pins this; see its _get()
+              # ponytail: the trim used to be part of the GENERATED audio, not
+              # the key. Head-only trimming then produced different bytes from
+              # identical inputs and every cached wav stayed "valid" -- the old
+              # destructive tail trim had already shipped "Ope" for "He opened
+              # it." Bump when the filter chain changes.
+              "trim": "head-only-silenceremove-v1",
+              "url": CONFIG.get("tts_url", "http://localhost:5003")}
 
 
 def _cache_matches(path, fingerprint):
@@ -6323,11 +6465,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # remaining scene fell back to a still-pan. Cost is ~10s to reload a still
     # model; the alternative is losing the whole clip phase.
     free_comfyui_vram()
-    # The TTS clone server holds ~3GB of VRAM for the whole render but is
-    # not needed until Phase 5. Measured: H3 peaks at 13.1GB of 16.3GB, and
-    # with Qwen3-TTS resident alongside it comfy-aimdo aborts on the failed
-    # allocation. Evict it for the clip phase; the watchdog brings it back for
-    # Phase 5, and ensure_tts() is called there anyway.
+    # ponytail: /free left 4761 MiB resident across 3 attempts, because it
+    # only flags the prompt queue and a custom node still holds models. Order
+    # matters: evict TTS FIRST (that is 3GB we control), then measure, then
+    # escalate to a real restart only if the residue would actually starve H3.
+    # A restart costs ~40s and is the only release that is guaranteed.
     try:
         _tts_before_clips = check_tts_server()
         if _tts_before_clips:
@@ -6335,6 +6477,16 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             _stop_tts_server()
     except Exception as _e:
         log(f"  [MEM] TTS evict skipped: {str(_e)[:60]}", 2)
+    # H3 peaks at ~13.1GB of 16.3GB. If what is still resident would leave
+    # less headroom than that, /free is not good enough and the clip phase
+    # dies in comfy-aimdo. Restart instead: ~40s against losing the phase.
+    _resident = _gpu_used_mib()
+    if _resident is not None and _resident > _H3_HEADROOM_MIN_MIB:
+        log(f"  [MEM] {_resident} MiB still resident - restarting ComfyUI "
+            f"for a clean allocator", 1)
+        if not restart_comfyui(why="clip phase VRAM"):
+            log(f"  [WARN] ComfyUI restart failed; clips may degrade "
+                f"({_resident} MiB resident)", 1)
     log("\nPhase 3: Generating clips...")
     temp = ROOT / "_temp"
     temp.mkdir(exist_ok=True)
@@ -6572,11 +6724,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     if _dead and not _sibling_render_live():
                         log(f"  Scene {scene_num}: ComfyUI is down "
                             f"({str(e)[:80]}) - restarting it", 1)
-                        try:
-                            free_comfyui_vram()
-                        except Exception:
-                            pass
-                        if ensure_comfyui():
+                        # ponytail: was ensure_comfyui() here, which only
+                        # PROBES. Nothing ever launched ComfyUI, so this
+                        # branch logged "restarting it" then "would not come
+                        # back" and degraded the shot anyway -- one aimdo
+                        # abort still killed the rest of the chapter.
+                        if restart_comfyui(why=f"scene {scene_num}"):
                             log(f"  Scene {scene_num}: ComfyUI back, "
                                 f"retrying clip", 1)
                             try:
@@ -7308,7 +7461,7 @@ def vlm_grade_image(img_path, context="anime scene still"):
                     "(use those exact words; hair partly covering the face is "
                     "normal styling, NOT an issue)."},
                 oai_image_part(b64)]}],
-            timeout=90, max_tokens=200)
+            timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200)
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
         return json.loads(m.group(0)) if m else None
     except Exception as e:

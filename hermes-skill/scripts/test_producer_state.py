@@ -195,6 +195,45 @@ class ProducerStateTests(unittest.TestCase):
         self.assertTrue(final.exists())
         self.assertTrue(versioned.exists())
 
+    def test_comfy_argv_rebuilds_relative_main_py(self):
+        # restart_comfyui() relaunches ComfyUI from the live process's own
+        # command line. Comfy-Desktop launches it as a RELATIVE "main.py", so
+        # the cwd has to be recovered or the relaunch dies on a missing file.
+        # base = dirname(dirname(exe)), and the real install is <base>/ComfyUI.
+        install = self.root / "installs" / "Sinner's World"
+        comfy = install / "ComfyUI"
+        comfy.mkdir(parents=True)
+        (comfy / "main.py").write_text("#", encoding="utf-8")
+        exe = install / "standalone-env" / "python.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("", encoding="utf-8")
+        cmd = f'"{exe}" main.py --port 8188 --input-directory C:\\out'
+        argv, cwd = ep._comfy_argv(cmd)
+        self.assertIsNotNone(argv, "relative main.py must resolve a cwd")
+        self.assertEqual(argv[0], str(exe))
+        self.assertIn("--port", argv)
+        self.assertEqual(argv[-1], "C:\\out")
+        self.assertEqual(Path(cwd), comfy)
+        # Absolute main.py needs no cwd recovery.
+        argv2, cwd2 = ep._comfy_argv(f'"{exe}" {comfy / "main.py"} --port 8188')
+        self.assertIsNotNone(argv2)
+        self.assertIsNone(cwd2)
+
+    def test_comfy_argv_refuses_unresolvable_path(self):
+        # Never relaunch into a directory that does not exist.
+        argv, cwd = ep._comfy_argv(
+            '"C:\\nope\\env\\python.exe" main.py --port 8188')
+        self.assertIsNone(argv)
+        self.assertIsNone(cwd)
+
+    def test_tts_fingerprint_keys_the_trim_chain(self):
+        # The trim used to live outside the cache key, so changing it produced
+        # different bytes from identical inputs while every cached wav still
+        # read as valid -- the stale-audio bug the x_vector key already taught.
+        fp = ep._tts_fingerprint("hello", 1.0)
+        self.assertIn("trim", fp)
+        self.assertTrue(fp["x_vector_only"])
+
     def test_fresh_run_invalidates_tts_cache_on_config_change(self):
         output = self.root / "voice" / "ch001_s01.wav"
         response = Mock(status_code=200, content=self.mock_wav)
