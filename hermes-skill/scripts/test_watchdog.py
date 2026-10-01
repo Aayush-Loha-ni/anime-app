@@ -43,29 +43,69 @@ class WatchdogTests(unittest.TestCase):
     def test_is_singleton_guarded(self):
         """N bare runs must not mean N loops — they would race the :8080
         relaunch and kill/relaunch the LLM in a loop."""
-        self.assertRegex(self.src, r"(?m)^call :wd_claim\s*$",
-                         "the loop must claim a lock before running")
+        self.assertRegex(self.src, r"(?m)^\s*call :wd_claim\s*$",
+                         "the claim must be made before anything is spawned")
         self.assertIn("watchdog.lock", self.src)
-        self.assertRegex(self.src, r'(?m)^mkdir\s+"%WD_LOCK%"',
-                         "the lock claim must be the atomic mkdir")
+        self.assertIn("New-Item -ItemType Directory", self.src,
+                      "the lock claim must be the atomic New-Item")
 
-    def test_child_claims_not_parent(self):
-        """If the parent claimed the lock, the spawned child would see a live
-        lock, decline, and no loop would ever run. This exact inversion
-        happened during development and produced zero cycles."""
-        spawn = self.src.index('start "anime-watchdog"')
-        claim = self.src.index("call :wd_claim")
-        self.assertLess(spawn, claim,
-                        ":wd_claim must come AFTER the spawn block, not before")
+    def test_parent_claims_because_child_cannot(self):
+        """`start` gives the CHILD the "anime-watchdog" window title, so a
+        claim made by the child matches itself and declines — 4 bare
+        invocations produced 4 competing loops. The parent carries no such
+        title, so it must be the one that claims, and the child must only
+        beat. This is the invariant that makes the singleton work at all."""
+        guard = self.src.index('if /i not "%~1"=="--loop"')
+        block = self.src[guard:guard + 700]
+        self.assertIn("call :wd_claim", block,
+                      "the PARENT (bare invocation) must claim the lock")
+        claim_at = block.index("call :wd_claim")
+        spawn_at = block.index("start ")
+        self.assertLess(claim_at, spawn_at,
+                        "claim must precede the spawn, or two parents race")
+        # the --loop half must NOT claim
+        after = self.src[self.src.index("goto watch"):]
+        self.assertNotIn("call :wd_claim", after.split(":ensure")[0],
+                         "the child must not claim: it would match its own "
+                         "window title and decline every time")
 
-    def test_stale_lock_is_reclaimed(self):
-        """A loop killed by taskkill leaves watchdog.lock behind; without
-        liveness checking the watchdog could never be restarted."""
-        body = self.src[self.src.index("\n:wd_claim"):][:900]
-        self.assertIn("tasklist", body,
-                      "the lock claim must verify the owning PID is alive")
-        self.assertIn("rmdir", body,
-                      "a lock from a dead PID must be removed, not left to block")
+    def test_liveness_is_a_heartbeat_not_an_identity_check(self):
+        """Identity-based liveness was tried three times and failed each way:
+        CIM COMMANDLINE matched nothing, tasklist /V WINDOWTITLE matched the
+        child itself (or nothing at all, for a /min detached window), and a
+        `set` inside a parenthesised block never reached the `if defined`.
+        A heartbeat the loop refreshes on a file it already owns depends on
+        none of that."""
+        claim = self.src[self.src.index("\n:wd_claim"):][:2600]
+        # Comments deliberately name the approaches that failed, so the
+        # assertions below look at executable lines only.
+        code = "\n".join(l for l in claim.splitlines()
+                         if not l.strip().upper().startswith("REM"))
+        self.assertIn("LastWriteTime", code,
+                      "liveness must be judged by the lock's timestamp")
+        self.assertNotIn("tasklist", code,
+                         "do not reintroduce an identity-based liveness test")
+        self.assertNotIn("Get-CimInstance", code)
+        self.assertRegex(self.src, r"(?m)^\s*call :wd_beat\s*$",
+                         "the loop must refresh the heartbeat each cycle")
+        self.assertIn("WD_STALE_S", self.src,
+                      "staleness threshold must be configurable and generous")
+
+    def test_claim_agrees_with_itself(self):
+        """The bug this guards: :wd_claim WROTE the lock directory's
+        LastWriteTime but READ a nonexistent 'hb' file inside it, so $age was
+        always 999999 and every invocation reclaimed instead of declining."""
+        claim = "\n".join(l for l in self.src[self.src.index("\n:wd_claim"):][:2600].splitlines()
+                          if not l.strip().upper().startswith("REM"))
+        self.assertIn("(Get-Item -LiteralPath $d).LastWriteTime", claim)
+        self.assertNotIn("'hb'", claim,
+                         "no 'hb' file is written; reading one made the lock "
+                         "look permanently stale")
+        # and the threshold must be interpolated, not read from the
+        # environment: $env:WD_STALE_S was empty inside the spawned child,
+        # so [double]$null = 0 and nothing was ever considered fresh.
+        self.assertIn("[double]'%WD_STALE_S%'", claim,
+                      "the threshold must be passed by expansion, not $env:")
 
     def test_loop_is_stoppable(self):
         """SKILL.md documents a stop command; it has to match reality. The

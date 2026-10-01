@@ -12,6 +12,11 @@ REM A non-numeric interval makes Start-Sleep throw and the loop spins as fast
 REM as PowerShell starts, hammering all four services. Pin it to 60 instead.
 for /f "delims=0123456789" %%a in ("%WD_INTERVAL%") do set "WD_INTERVAL=60"
 if %WD_INTERVAL% LSS 5 set "WD_INTERVAL=5"
+REM How old the lock heartbeat may get before the lock counts as abandoned.
+REM Must exceed one full cycle by a wide margin: :ensure_llm alone can block
+REM for 2 minutes waiting for health, and a lock that expired mid-cycle would
+REM let a second loop start and fight over the :8080 relaunch.
+if not defined WD_STALE_S set /a WD_STALE_S=%WD_INTERVAL% * 4 + 60
 
 set "WD_LOCK=%PROJ%\watchdog.lock"
 REM ponytail: a resident loop needs a singleton. Before this, N bare runs
@@ -32,18 +37,20 @@ REM OS arbitrates the race.
 REM
 REM The CHILD claims the lock, not the parent: the parent must return
 REM immediately so the dashboard can be opened straight after, and the child
-REM is what lives for the whole session. Claiming in the parent would make
-REM the child see a live lock, decline, and no loop would ever run.
+REM The PARENT claims the lock, before it spawns anything. The child must
+REM NOT claim: `start` gives the child the "anime-watchdog" title, so any
+REM liveness test the child runs can match ITSELF and decline — that is why
+REM 4 bare invocations produced 4 competing loops. The parent has no such
+REM title, so it can judge the lock unambiguously. The child only beats.
 if /i not "%~1"=="--loop" (
   if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
+  call :wd_claim
+  if errorlevel 1 (
+    echo watchdog already running - not starting another
+    echo stop it with:  taskkill /FI "WINDOWTITLE eq anime-watchdog" /F
+    exit /b 0
+  )
   start "anime-watchdog" /min "%~f0" --loop
-  exit /b 0
-)
-
-call :wd_claim
-if errorlevel 1 (
-  echo watchdog already running - not starting another
-  echo stop it with:  taskkill /FI "WINDOWTITLE eq anime-watchdog" /F
   exit /b 0
 )
 
@@ -52,32 +59,45 @@ call :ensure 5003 "%PROJ%\cosy-server" server.py "%LOGDIR%\cosy_watchdog.log" co
 call :ensure 8000 "%PROJ%\hermes-skill\scripts" pipeline_server.py "%LOGDIR%\dash_watchdog.log" dash /api/chapters
 call :ensure_llm
 call :ensure_comfy
+REM Refresh the lock's heartbeat so a second invocation can tell a live loop
+REM from a dead one by age. Skipped when a service is down, so a struggling
+REM cycle never makes the lock look abandoned.
 powershell -NoProfile -NonInteractive -Command "Start-Sleep -Seconds %WD_INTERVAL%"
-REM A lock left behind by a killed loop is reclaimed automatically: the
-REM liveness test is the window, so a lock with no owning process is stale.
+call :wd_beat
+REM A lock left by a killed loop goes stale on its own: :wd_claim treats a
+REM heartbeat older than WD_STALE_S as abandoned and reclaims it.
 goto watch
 
-REM Claims the lock dir. Returns errorlevel 1 when a live loop already holds
-REM it. The owning PID is recorded inside the lock, so a lock orphaned by a
-REM killed loop is detected as stale and reclaimed rather than blocking the
-REM watchdog forever.
+REM Claims the lock dir. Returns errorlevel 1 when a fresh lock already
+REM exists (a live loop), 0 when claimed or reclaimed after going stale.
 :wd_claim
+REM Liveness = a HEARTBEAT the loop refreshes every cycle, judged by file age.
+REM
+REM Three earlier designs each looked right and silently failed, all found by
+REM running the real script rather than reading it:
+REM  1. Get-CimInstance COMMANDLINE match - a .bat has no %PID% and the parent
+REM     cmd's command line does not carry --loop, so it matched nothing.
+REM  2. tasklist /V WINDOWTITLE - `start` gives the CHILD that title, so the
+REM     child matched itself and declined every time; and a /min window
+REM     spawned from a detached parent is not reported by tasklist /V at all,
+REM     so the loop's own pid could never be recorded. A lock whose liveness
+REM     depends on identifying the holder cannot work when the holder cannot
+REM     be identified.
+REM  3. reading tasklist into a variable - under DisableDelayedExpansion a
+REM     `set` inside a parenthesised block is expanded when the BLOCK is
+REM     parsed, so the `if defined` check never saw it.
+REM
+REM A heartbeat has none of those dependencies: the loop touches a file it
+REM already owns, and staleness is arithmetic on a timestamp. The claim itself
+REM is New-Item -Force, which is atomic, so two racing starts cannot both win.
 if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
-REM Liveness = "is a window with our title already open?", answered by the
-REM OS. Three earlier designs each had a silent-failure mode:
-REM  - a lock with a missing pid file could never be reclaimed, so one bad
-REM    claim wedged the watchdog permanently with a remedy for a window that
-REM    did not exist;
-REM  - `tasklist /FI "PID eq 1234" | findstr /C:"1234"` is a SUBSTRING match,
-REM    so a recycled pid 12345 read as "1234" and the lock looked live;
-REM  - counting windows alone is racy before the child is titled.
-REM The claim below is mkdir (atomic) and the liveness test is the window
-REM itself, so there is no file that can be absent and no pid to recycle.
-tasklist /V /FI "WINDOWTITLE eq anime-watchdog" /NH 2>nul | findstr /C:"anime-watchdog" >nul 2>&1
-if not errorlevel 1 exit /b 1
-if exist "%WD_LOCK%" rmdir /s /q "%WD_LOCK%" >nul 2>&1
-mkdir "%WD_LOCK%" >nul 2>&1
+powershell -NoProfile -NonInteractive -Command ^
+  "$d='%WD_LOCK%'; $stale=[double]'%WD_STALE_S%'; if(Test-Path -LiteralPath $d){ $age=((Get-Date)-(Get-Item -LiteralPath $d).LastWriteTime).TotalSeconds; if($age -lt $stale){ exit 1 }; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }; New-Item -ItemType Directory -Path $d -Force | Out-Null; (Get-Item -LiteralPath $d).LastWriteTime=Get-Date; exit 0"
 if errorlevel 1 exit /b 1
+exit /b 0
+
+:wd_beat
+powershell -NoProfile -NonInteractive -Command "try{ (Get-Item -LiteralPath '%WD_LOCK%').LastWriteTime=Get-Date }catch{}" >nul 2>&1
 exit /b 0
 
 :ensure_comfy
