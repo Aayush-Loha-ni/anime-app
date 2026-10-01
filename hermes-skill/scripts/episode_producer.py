@@ -421,24 +421,39 @@ def _visual_fingerprint(scene, still_path=None):
     return fp
 
 
-def _still_cache_valid(still_path, scene):
+def _still_cache_valid(still_path, scene, adopt=False):
     """True when the still on disk can be reused for this scene.
 
     ponytail: the PNG is the artefact and the sidecar is only a note recording
-    which prompt/settings produced it. Treating a MISSING sidecar as "invalid"
-    meant one stray cleanup could silently throw away every good still and
-    force a full re-render (~90 min for nothing). So an absent sidecar now
-    means "unverified, adopt it", and the note is rewritten from what is
-    actually on disk so the next run has a real record. Change-detection is
-    unaffected whenever the note exists -- which is every normal run.
+    which prompt/settings produced it. Treating a MISSING note as "invalid"
+    meant one stray cleanup silently threw away every good still and forced a
+    ~90 min re-render of byte-identical images, so an absent note now means
+    "unverified".
+
+    "Unverified" must NOT be laundered into "verified". The note records
+    provenance, so synthesising one from the CURRENT scene asserts "this PNG
+    came from this prompt" precisely when that is unknowable -- and it sticks:
+    a still from an older prompt would then match forever, shipping one stale
+    frame invisibly. So the note is only ever written by a caller that has
+    DECIDED to use the file (adopt=True), never by the purge path, and the
+    adoption is logged rather than silent.
     """
     p = Path(still_path)
     sidecar = p.with_suffix(".cache.json")
     if not sidecar.is_file():
+        # A 0-byte or missing PNG is a half-written artefact, never a keeper.
+        try:
+            if p.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+        if not adopt:
+            return True
         try:
             sidecar.write_text(
                 json.dumps(_visual_fingerprint(scene, still_path=p)),
                 encoding="utf-8")
+            log(f"  adopted still with no provenance record: {p.name}", 1)
         except OSError:
             pass
         return True
@@ -1285,6 +1300,17 @@ def _llm_launch_cmd(vision=False):
 
 _svc_cache_ep = {"ts": 0.0, "data": None}
 
+# P3 ops: launch paths overridable via config/env (hardcoded = this machine
+# only). Module level, not local to ensure_services(): start_tts_server()
+# needs the same pair, and a launcher that cannot see its own paths is how
+# ensure_tts() ended up being mistaken for one.
+COMFY_EXE = Path(CONFIG.get(
+    "comfy_exe",
+    _home("AppData", "Local", "Programs", "Comfy Desktop", "Comfy Desktop.exe")))
+TTS_SERVER = ROOT / "cosy-server" / "server.py"
+TTS_PYTHON = Path(sys.executable)
+
+
 def ensure_services(auto_start=True, wait_s=180):
     """Check services, auto-start missing ones, re-check. Returns (ok, status)."""
     # ponytail: 2s cache avoids hammering 3x 5s-blocking HTTP calls on
@@ -1325,11 +1351,6 @@ def ensure_services(auto_start=True, wait_s=180):
         if auto_start is False:
             _svc_cache_ep.update(ts=time.time(), data=result)
         return result
-
-    # P3 ops: launch paths overridable via config/env (hardcoded = this machine only).
-    COMFY_EXE = Path(CONFIG.get("comfy_exe", _home("AppData", "Local", "Programs", "Comfy Desktop", "Comfy Desktop.exe")))
-    TTS_SERVER = ROOT / "cosy-server" / "server.py"
-    TTS_PYTHON = Path(sys.executable)
 
     if not status["llm"]:
         log("[FAIL] llm_down, auto-starting...")
@@ -2159,14 +2180,34 @@ def restart_comfyui(why="", wait_s=240):
         return False
     log(f"  ComfyUI restart{(' (' + why + ')') if why else ''}: pid {pid}")
     try:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
-                       capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                           capture_output=True, text=True, timeout=60)
     except Exception as e:
         log(f"  [WARN] ComfyUI kill failed: {e}")
         return False
+    if r.returncode != 0:
+        # ponytail: taskkill fails routinely (access denied / already gone) and
+        # the old code discarded the result. A denied kill left the old server
+        # up, so the wait loop below spun to its deadline and then started a
+        # SECOND ComfyUI on the same port, while the health probe was satisfied
+        # by the old one -- reporting a successful restart after a failed kill.
+        log(f"  [WARN] ComfyUI kill failed rc={r.returncode}: "
+            f"{(r.stdout + r.stderr).strip()[:110]}")
+        return False
+    # Wait on the PROCESS, not an HTTP probe: ensure_comfyui() only says
+    # "not answering yet", which is not the same as gone, and letting the new
+    # instance race the dying one for VRAM is the exact failure this exists to
+    # prevent.
     deadline = time.time() + 60
-    while time.time() < deadline and ensure_comfyui():
-        time.sleep(2)
+    while time.time() < deadline:
+        if subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
+                          capture_output=True, text=True,
+                          timeout=30).stdout.find(str(pid)) < 0:
+            break
+        time.sleep(1)
+    else:
+        log("  [WARN] ComfyUI pid survived taskkill; not relaunching")
+        return False
     proc = _launch_detached(argv, cwd=cwd)
     if proc is None:
         return False
@@ -2193,6 +2234,41 @@ def ensure_tts():
         return False
 
 
+def start_tts_server(wait_s=420):
+    """Actually START the TTS server if it is down. Returns True when serving.
+
+    ponytail: ensure_tts() only PROBES. It is named like the LLM helpers and
+    that invited the mistake of calling it where a launcher was needed: Phase
+    5 gated on it after the clip phase had deliberately killed TTS to free
+    ~3GB, nothing ever restarted it, and the render died at the voice gate
+    ~3h in -- twice, each time believing the gate had been fixed.
+
+    Reuses the same launch pair as the preflight service check (TTS_PYTHON /
+    TTS_SERVER) instead of inventing a second launcher.
+    """
+    if ensure_tts():
+        return True
+    if not (TTS_SERVER.exists() and Path(TTS_PYTHON).exists()):
+        log("  [WARN] TTS server script or interpreter missing; start it manually")
+        return False
+    log("  TTS server down - launching it for the voice phase")
+    proc = _launch_detached([str(TTS_PYTHON), str(TTS_SERVER)],
+                            cwd=str(TTS_SERVER.parent))
+    if proc is None:
+        return False
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        time.sleep(5)
+        if ensure_tts():
+            return True
+        if proc.poll() is not None:
+            log(f"  [WARN] TTS process exited during startup "
+                f"(rc={proc.returncode})")
+            return False
+    log(f"  [WARN] TTS not serving after {wait_s}s")
+    return False
+
+
 def free_comfyui_vram():
     """Evict loaded ComfyUI models so the LLM server gets full VRAM (and vice versa).
 
@@ -2201,8 +2277,11 @@ def free_comfyui_vram():
     H3 then had no headroom: comfy-aimdo aborts the process on a failed CUDA
     allocation, which surfaced as connection-refused and downgraded every
     remaining scene to a still-pan. Measured here: 10654 MiB -> 318 MiB.
-    Retries a few times and reports what it actually achieved, so a phase that
-    needs the room fails loudly rather than dying 40 minutes later.
+
+    Note the reading is BOARD total, not ComfyUI's share. Per-process VRAM is
+    "[N/A]" on Windows WDDM drivers, so attribution is impossible here; a
+    reading taken while TTS is up therefore counts TTS's ~3GB too, and this
+    reports that honestly instead of blaming ComfyUI for it.
     """
     body = json.dumps({"unload_models": True, "free_memory": True}).encode()
     best = None
@@ -2220,24 +2299,55 @@ def free_comfyui_vram():
             time.sleep(2)
             continue
         best = used if best is None else min(best, used)
-        # Under ~2GB means ComfyUI holds nothing; H3 needs ~13GB of 16.3GB.
+        # Under ~2GB on the board means nothing substantial is resident.
         if used <= 2048:
-            log(f"  VRAM freed on ComfyUI ({used} MiB resident)")
+            log(f"  VRAM freed ({used} MiB in use across the board)")
             return True
-    log(f"  [WARN] ComfyUI still holds {best} MiB after 3 free attempts")
+    log(f"  [WARN] {best} MiB still in use after 3 free attempts "
+        f"(ComfyUI + any other resident process)")
     return False
 
 
 def _gpu_used_mib():
-    """VRAM in use, or None when nvidia-smi is unavailable."""
+    """Total VRAM in use across all GPUs, or None when nvidia-smi is absent.
+
+    ponytail: this is BOARD usage, not ComfyUI's. TTS (~3GB) and the desktop
+    compositor are included, so a reading taken before the TTS evict made
+    ComfyUI look like it was still holding 2359 MiB when it had released
+    everything. Use it only as a whole-machine signal; for "will H3 fit",
+    _comfy_vram_mib() is the honest number.
+    """
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=memory.used",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=20).stdout.strip()
-        return int(out) if out.isdigit() else None
+            capture_output=True, text=True, timeout=20).stdout
+        # One line PER GPU: "2048\n4096". isdigit() on the joined string is
+        # always False, which silently disabled the whole verify-and-restart
+        # path on any multi-GPU box.
+        vals = [int(v.strip()) for v in out.split() if v.strip().isdigit()]
+        return max(vals) if vals else None
     except Exception:
         return None
+
+
+def _comfy_vram_mib():
+    """VRAM held by the ComfyUI process specifically, or None if unknown."""
+    pid, _cmd = _comfy_owner_cmd()
+    if pid is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=20).stdout
+        for line in out.splitlines():
+            p, _, mib = line.partition(",")
+            if p.strip() == str(pid) and mib.strip().isdigit():
+                return int(mib.strip())
+    except Exception:
+        pass
+    return None
 
 
 # H3 peaks at ~13098 MiB of 16302. Anything resident above this at the clip
@@ -5885,7 +5995,16 @@ def clean_chapter(chapter_num, pins=None, scene_num=None, keep_valid=False, scen
         if keep_valid:
             ext = path.suffix.lower()
             if ext == ".mp4":
-                continue
+                # A clip killed mid-write is a few KB of moov-less mp4. It
+                # must not survive a purge, because the fps guard cannot catch
+                # it either: ffprobe fails (rc != 0), which the guard reads as
+                # "not stale", so it would be copied straight into the 24fps
+                # timeline.
+                try:
+                    if path.stat().st_size > 1024:
+                        continue
+                except OSError:
+                    pass
             if ext == ".png":
                 sc = None
                 for s in scenes_cache:
@@ -6206,6 +6325,10 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # its own failure path returns this same file. Real selection still
             # runs whenever regeneration left 2+ candidates to choose between.
             if len(existing) == 1:
+                # Now that we have DECIDED to use this file, record what we
+                # know about it. The check above stays a pure read, so a
+                # candidate we end up discarding never gains provenance.
+                _still_cache_valid(existing[0], scene, adopt=True)
                 scene_images[si] = existing[0]
                 log(f"  Scene {scene_num}: reference picked (1/1, single cached "
                     f"still, no re-grade)", 2)
@@ -6480,13 +6603,20 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # H3 peaks at ~13.1GB of 16.3GB. If what is still resident would leave
     # less headroom than that, /free is not good enough and the clip phase
     # dies in comfy-aimdo. Restart instead: ~40s against losing the phase.
-    _resident = _gpu_used_mib()
+    _resident = _comfy_vram_mib()
+    if _resident is None:
+        _resident = _gpu_used_mib()
     if _resident is not None and _resident > _H3_HEADROOM_MIN_MIB:
-        log(f"  [MEM] {_resident} MiB still resident - restarting ComfyUI "
-            f"for a clean allocator", 1)
+        log(f"  [MEM] {_resident} MiB still held by ComfyUI - restarting for a "
+            f"clean allocator", 1)
+        # Fail loudly. The measurement says H3 will not fit, and proceeding
+        # walks straight into comfy-aimdo, which aborts the process and
+        # downgrades every remaining scene. That is the 14/25 still-pan run.
         if not restart_comfyui(why="clip phase VRAM"):
-            log(f"  [WARN] ComfyUI restart failed; clips may degrade "
-                f"({_resident} MiB resident)", 1)
+            raise RuntimeError(
+                f"clip phase cannot fit H3: {_resident} MiB held by ComfyUI "
+                f"after TTS evict and a failed ComfyUI restart "
+                f"(need <= {_H3_HEADROOM_MIN_MIB} MiB)")
     log("\nPhase 3: Generating clips...")
     temp = ROOT / "_temp"
     temp.mkdir(exist_ok=True)
@@ -6733,14 +6863,22 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                             log(f"  Scene {scene_num}: ComfyUI back, "
                                 f"retrying clip", 1)
                             try:
-                                h3_src = _try_h3_clip(
-                                    staged, scene, chapter_num,
-                                    quality="fast", width=None, height=None,
-                                    length=None, seed_offset=attempt * 977,
-                                    relay_frame=relay)
+                                  # ponytail: call the WRAPPER, not the inner
+                                  # worker. _try_h3_clip submits width/height
+                                  # verbatim, so passing None here built a
+                                  # prompt ComfyUI rejects with 400 -- the
+                                  # recovery path failed in silence and fell
+                                  # back to the very still-pan it was added to
+                                  # prevent. generate_h3_clip resolves the
+                                  # quality tier, the dims and the OOM
+                                  # fallback, exactly like the first attempt.
+                                  h3_src = generate_h3_clip(
+                                  staged, scene, chapter_num,
+                                  seed_offset=attempt * 977,
+                                  relay_frame=relay)
                             except Exception as e2:
                                 log(f"  Scene {scene_num}: retry failed "
-                                    f"({str(e2)[:90]})", 2)
+                                f"({str(e2)[:90]})", 2)
                                 h3_src = None
                         else:
                             log(f"  Scene {scene_num}: ComfyUI would not "
@@ -6890,23 +7028,17 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
     # Phase 5: TTS (voice engine owns VRAM now, ComfyUI evicted)
     note_phase("5")
-    # ponytail: START the server before gating on it. Phase 3 evicts TTS to
-    # give H3 room, and this gate ran ahead of ensure_tts(), so a correct clip
-    # phase still died here ~3h in with "voice servers up" -- after 13 working
-    # H3 clips had been rendered and cached. Start, then gate.
+    # ponytail: START it, then gate. Phase 3 kills TTS to free ~3GB for H3, so
+    # by here it is genuinely down and no watchdog/supervisor revives it during
+    # a render. Calling the PROBE (ensure_tts) instead of a launcher is what
+    # killed two renders at this gate; start_tts_server() relaunches it.
     free_comfyui_vram()
-    require_phase("voice", [
-        ("TTS server up", ensure_tts()),
-        ("voice servers up", check_voice_servers()),
-    ])
+    require_phase("voice", [("TTS server up", start_tts_server())])
     log("\nPhase 5: Generating voice narration...")
-    if not ensure_tts():
-        # P3 ops: was "continuing SILENT" then aborted 10 lines later at the
-        # voice-fail assert — wasted the TTS phase and lied in logs. Fail fast.
-        log("[FAIL] TTS down — aborting (never ship silence). Start :5003 first.")
-        _clear_pid()
-        return None
-    else:
+    # The gate above already raised unless TTS is serving, so this is belt and
+    # braces -- never ship silence (P3 ops: the old path warned "continuing
+    # SILENT" and then aborted at the voice-fail check a few lines later).
+    if ensure_tts():
         voice_dir = ROOT / "voice"
         voice_dir.mkdir(exist_ok=True)
         narration_only = bool(CONFIG.get("narration_only", True))

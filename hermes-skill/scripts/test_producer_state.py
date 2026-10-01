@@ -332,24 +332,41 @@ class ProducerStateTests(unittest.TestCase):
 
     def test_still_cache_sidecar_records_prompt_not_ownership(self):
         # The PNG is the artefact; the sidecar is only a note recording which
-        # prompt produced it. A MISSING note must not condemn the image --
-        # that is what threw away 38 good stills and forced a full re-render.
-        # It is adopted instead, and the note is rewritten from what is on disk.
+        # prompt produced it. A MISSING note must not condemn the image -- that
+        # is what threw away 38 good stills and forced a full re-render.
+        # But "unverified" must never be laundered into "verified": only a
+        # caller that has DECIDED to use the file may write provenance.
         still = self.root / "images" / "ch001_s01_a.png"
         still.write_bytes(b"still")
         scene = {"image_prompt": "x", "shot_size": "close-up"}
-        self.assertTrue(ep._still_cache_valid(still, scene))
-        self.assertTrue(still.with_suffix(".cache.json").is_file())
-        # A note that matches the current scene still validates...
         sidecar = still.with_suffix(".cache.json")
+
+        # purge path: reusable, but no note is invented
+        self.assertTrue(ep._still_cache_valid(still, scene))
+        self.assertFalse(sidecar.exists(), "purge path must not write provenance")
+
+        # use path: records what we decided to adopt
+        self.assertTrue(ep._still_cache_valid(still, scene, adopt=True))
+        self.assertTrue(sidecar.is_file())
+
+        # a matching note validates...
         sidecar.write_text(json.dumps(ep._visual_fingerprint(scene, still_path=still)),
                            encoding="utf-8")
         self.assertTrue(ep._still_cache_valid(still, scene))
-        # ...and a note recording a DIFFERENT prompt still invalidates, so
-        # change-detection is untouched whenever a note exists.
+        # ...and a note recording a DIFFERENT prompt still invalidates
         sidecar.write_text(json.dumps({"image_prompt": "y"}), encoding="utf-8")
         self.assertFalse(ep._still_cache_valid(still, scene))
         self.assertIn("framing", ep._visual_fingerprint(scene))
+
+    def test_still_cache_rejects_half_written_png(self):
+        # An interrupted write leaves a 0-byte file. Adopting it would pin a
+        # broken image forever behind a sidecar claiming provenance.
+        still = self.root / "images" / "ch001_s01_a.png"
+        still.parent.mkdir(parents=True, exist_ok=True)
+        still.write_bytes(b"")
+        scene = {"image_prompt": "x"}
+        self.assertFalse(ep._still_cache_valid(still, scene, adopt=True))
+        self.assertFalse(still.with_suffix(".cache.json").exists())
 
 
 if __name__ == "__main__":
