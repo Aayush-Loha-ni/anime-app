@@ -84,7 +84,7 @@ class ProducerStateTests(unittest.TestCase):
                   "reference": str(self.root / "voice_user" / "rec.m4a")}
         with patch.object(ep, "http_get", return_value=health):
             self.assertTrue(ep.check_tts_server())
-            self.assertTrue(ep.check_voice_servers())
+            self.assertTrue(ep.check_tts_server())
         with patch.object(ep, "http_get",
                           return_value={"status": "ok", "loaded": False}):
             self.assertFalse(ep.check_tts_server())

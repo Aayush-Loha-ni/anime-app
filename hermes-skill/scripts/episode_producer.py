@@ -28,6 +28,8 @@ import sys
 import time
 import uuid
 import urllib.request
+from urllib.parse import urlparse
+import shlex
 import urllib.error
 import wave
 from pathlib import Path
@@ -2083,7 +2085,6 @@ def ensure_comfyui():
 
 def _comfy_port():
     try:
-        from urllib.parse import urlparse
         return int(urlparse(CONFIG.get("comfyui_url", "")).port or 8188)
     except Exception:
         return 8188
@@ -2129,7 +2130,6 @@ def _comfy_owner_cmd():
 
 def _comfy_argv(cmd):
     """Rebuild argv + cwd from a ComfyUI command line ('main.py' is relative)."""
-    import shlex
     try:
         argv = shlex.split(cmd, posix=False)
     except ValueError:
@@ -2224,20 +2224,10 @@ def restart_comfyui(why="", wait_s=240):
     return False
 
 
-def ensure_tts():
-    try:
-        tts_url = CONFIG.get("tts_url", "http://localhost:5003")
-        r = http_get(f"{tts_url}/health", timeout=5)
-        return bool(r and r.get("status") == "ok" and r.get("loaded", False))
-    except Exception:
-        log("[FAIL] Qwen3-TTS server not running")
-        return False
-
-
 def start_tts_server(wait_s=420):
     """Actually START the TTS server if it is down. Returns True when serving.
 
-    ponytail: ensure_tts() only PROBES. It is named like the LLM helpers and
+    ponytail: the old ensure_tts() only PROBES. It is named like the LLM helpers and
     that invited the mistake of calling it where a launcher was needed: Phase
     5 gated on it after the clip phase had deliberately killed TTS to free
     ~3GB, nothing ever restarted it, and the render died at the voice gate
@@ -2246,7 +2236,7 @@ def start_tts_server(wait_s=420):
     Reuses the same launch pair as the preflight service check (TTS_PYTHON /
     TTS_SERVER) instead of inventing a second launcher.
     """
-    if ensure_tts():
+    if check_tts_server():
         return True
     if not (TTS_SERVER.exists() and Path(TTS_PYTHON).exists()):
         log("  [WARN] TTS server script or interpreter missing; start it manually")
@@ -2259,7 +2249,7 @@ def start_tts_server(wait_s=420):
     deadline = time.time() + wait_s
     while time.time() < deadline:
         time.sleep(5)
-        if ensure_tts():
+        if check_tts_server():
             return True
         if proc.poll() is not None:
             log(f"  [WARN] TTS process exited during startup "
@@ -4377,11 +4367,6 @@ def check_tts_server():
         return False
 
 
-def check_voice_servers():
-    """True when the voice engine is up (single-engine pipeline)."""
-    return bool(check_tts_server())
-
-
 def _stop_tts_server():
     """Stop the TTS clone server to release its VRAM. Returns True if it is
     down afterwards.
@@ -4392,19 +4377,17 @@ def _stop_tts_server():
     clip phase degrades to still-pans. Only the process that owns the
     configured TTS port is touched — never a bare "kill python".
     """
-    import subprocess as _sp
     url = str(CONFIG.get("tts_url", "http://localhost:5003")).strip()
     port = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else "5003"
     if not port.isdigit():
         return True
     try:
-        p = _sp.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                      f"$c=Get-NetTCPConnection -State Listen -LocalPort "
                      f"{int(port)} -ErrorAction SilentlyContinue; if($c){{"
                      f" Stop-Process -Id $c.OwningProcess -Force -ErrorAction "
                      f"SilentlyContinue }}"],
                     capture_output=True, timeout=60)
-        _ = p.returncode
     except Exception as e:
         log(f"  [MEM] TTS stop failed: {str(e)[:60]}", 2)
         return False
@@ -6921,8 +6904,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     # EVERY remaining scene — that is how a 25-scene chapter
                     # lost its whole clip phase. Restart and retry instead.
                     _dead = ("unreachable" in str(e).lower()
-                             or "10061" in str(e)
-                             or "cannot access" in str(e).lower())
+                             or "10061" in str(e))
                     if _dead and not _sibling_render_live():
                         log(f"  Scene {scene_num}: ComfyUI is down "
                             f"({str(e)[:80]}) - restarting it", 1)
@@ -7118,7 +7100,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # The gate above already raised unless TTS is serving, so this is belt and
     # braces -- never ship silence (P3 ops: the old path warned "continuing
     # SILENT" and then aborted at the voice-fail check a few lines later).
-    if ensure_tts():
+    if check_tts_server():
         voice_dir = ROOT / "voice"
         voice_dir.mkdir(exist_ok=True)
         narration_only = bool(CONFIG.get("narration_only", True))
