@@ -369,5 +369,38 @@ class ProducerStateTests(unittest.TestCase):
         self.assertFalse(still.with_suffix(".cache.json").exists())
 
 
+    def test_grade_clip_survives_one_odd_final_frame(self):
+        # ch001 scene 9 burned two full H3 generations (~11 min) and was
+        # discarded for a still-pan anyway, because the grader compared only
+        # the first and last frame and the last frame happened to be dark.
+        # One odd frame out of five must no longer convict a clip.
+        import numpy as np
+        from PIL import Image
+
+        d = self.root / "frames"
+        d.mkdir(parents=True, exist_ok=True)
+        rng = np.random.default_rng(7)
+
+        def frame(i, dark=False, drift=0):
+            base = np.full((240, 320, 3), 200, dtype=np.uint8)
+            base[60:180, 100:220] = 120# a stable "subject"
+            base = np.clip(base.astype(np.int16) + rng.integers(-4, 4, base.shape)
+                           + drift, 0, 255).astype(np.uint8)
+            if dark:
+                base = (base * 0.25).astype(np.uint8)   # simulates a settled tail
+            Image.fromarray(base).save(d / f"g{i:02d}.png")
+            return d / f"g{i:02d}.png"
+
+        good = [frame(0), frame(1), frame(2), frame(3), frame(4, dark=True)]
+        passed, why = ep.grade_clip(good)
+        self.assertTrue(passed, f"good clip with one dark tail rejected: {why}")
+
+        # A take that genuinely drifts must still fail.
+        bad = [frame(10), frame(11, drift=30), frame(12, drift=90),
+               frame(13, drift=150), frame(14, drift=200)]
+        passed2, why2 = ep.grade_clip(bad)
+        self.assertFalse(passed2, f"drifting clip passed: {why2}")
+
+
 if __name__ == "__main__":
     unittest.main()

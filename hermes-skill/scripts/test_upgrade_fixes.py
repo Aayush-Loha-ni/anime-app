@@ -739,7 +739,10 @@ class SecondPassFixTests(unittest.TestCase):
         fn = next(n for n in ast.walk(tree)
                   if isinstance(n, ast.FunctionDef) and n.name == "_produce_inner")
         body = ast.get_source_segment(src, fn)
-        self.assertIn("filler_count > max(1, len(scenes) // 4)", body)
+        # The budget is now a named local so the WARN and the BLOCKER report
+        # the same number instead of restating the threshold twice.
+        self.assertIn("_budget = max(1, len(scenes) // 4)", body)
+        self.assertIn("filler_count > _budget", body)
 
     def test_check_ok_not_order_dependent(self):
         from pipeline import preflight as pf

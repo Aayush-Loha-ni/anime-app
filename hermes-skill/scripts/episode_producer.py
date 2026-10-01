@@ -2362,6 +2362,16 @@ _H3_HEADROOM_MIN_MIB = 2048
 # no failure. Budget for the contended case.
 _VLM_GRADE_TIMEOUT_S = 300
 
+# A timeout is not a pass. The framing gate returns True/"ungraded" when the
+# VLM cannot be reached, which is indistinguishable from a clean grade unless
+# it is counted -- so count it, and stop paying for it. At 300s a timeout is
+# 5 minutes PER STILL; with ~50 stills a chapter that lost the VLM mid-phase
+# would burn two hours waiting for answers nobody is reading. Two
+# consecutive failures means the vision server is not coming back this run.
+_FRAME_GATE = {"checked": 0, "ungraded": 0, "failed": 0}
+_vlm_consecutive_failures = 0
+_VLM_TRIP_AFTER = 2
+
 
 def gpu_heat_guard():
     """Pause before GPU work if the card is too hot. No-op without NVIDIA."""
@@ -3921,6 +3931,38 @@ def _stage_echo_audio(audio, scene):
         padded.unlink(missing_ok=True)
 
 
+_ECHO_NODES = ("Echo_LoadModel", "Echo_Predata", "Echo_Sampler")
+_echo_node_cache = {}
+
+
+def _echo_nodes_available():
+    """True when the EchoMimic pack is actually installed. Probed once.
+
+    ponytail: the pack was never installed, so every talking-head scene built
+    a full workflow and POSTed it only for ComfyUI to answer HTTP 400
+    missing_node_type -- 12 wasted round-trips and 12 identical warnings per
+    chapter, all of them noise that buried the real warnings. Asking
+    /object_info once turns that into a single line at the point it matters,
+    and makes the fallback a stated decision instead of a mystery.
+    """
+    if "ok" in _echo_node_cache:
+        return _echo_node_cache["ok"]
+    try:
+        info = http_get(f"{CONFIG['comfyui_url']}/object_info", timeout=60)
+        missing = [n for n in _ECHO_NODES if n not in info]
+        ok = not missing
+        if not ok:
+            log("  [WARN] lip-sync disabled: EchoMimic pack not installed in "
+                f"ComfyUI (missing {', '.join(missing)}). Talking-head scenes "
+                "will keep the still clip. Install "
+                "smthemex/ComfyUI_EchoMimic into custom_nodes to enable it.", 1)
+    except Exception as e:
+        ok = False
+        log(f"  [WARN] lip-sync disabled: ComfyUI node probe failed ({e})", 1)
+    _echo_node_cache["ok"] = ok
+    return ok
+
+
 def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
     """Talking-head clip: EchoMimic V1 animates a close-up still with dialogue audio.
 
@@ -3976,6 +4018,9 @@ def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
                                 {"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=30)
         prompt_id = result["prompt_id"]
     except ComfyUIError as e:
+        # The pack being absent is now caught up front by
+        # _echo_nodes_available(); reaching here means it IS installed and
+        # something else is wrong, so say which.
         log(f"  [WARN] EchoMimic rejected ({str(e)[:120]})")
         return None
     try:
@@ -3998,6 +4043,8 @@ def generate_lipsync_clip(still_name, wav_name, scene, chapter_num):
       into one audio-driven pass when it lands.
     """
     engine = str(CONFIG.get("lipsync_engine", "echo")).lower()
+    if engine == "echo" and not _echo_nodes_available():
+        return None
     if engine == "latentsync":
         log("  [PILOT] latentsync selected but nodes not wired — falling back to echo V1", 2)
     elif engine == "s2v":
@@ -4247,43 +4294,68 @@ def _vlm_clip_matches_still(clip_frame, still, scene):
         return None, str(e)[:60]
 
 
-def grade_clip(first_frame, last_frame):
-    """Grade a clip: fail on hallucinated faces or subject jumps.
+def grade_clip(frames):
+    """Grade a clip for hallucinated faces, subject jumps and blur collapse.
 
     Returns (passed: bool, reasons: list).
+
+    ponytail: this compared ONLY the first and last frame. The last frame is
+    the worst possible sample in a generated clip -- motion blur, a face
+    turning away, the shot settling -- so a good take failed on
+    "faces 1->0 (subject lost)", burned both retries, and was discarded for a
+    still-pan anyway. That is ch001 scene 9: two full H3 generations, ~11
+    minutes, zero output. Frames are already sampled at 1fps (~5 per clip),
+    so grade against the MEDIAN of all of them: one odd frame out of five no
+    longer convicts a clip, while a genuinely drifting take still fails.
     """
     reasons = []
     try:
         import cv2
-        a = cv2.imread(str(first_frame))
-        b = cv2.imread(str(last_frame))
-        if a is None or b is None:
+        from statistics import median
+        if isinstance(frames, (str, Path)):
+            frames = [frames]
+        frames = [Path(f) for f in frames][:8]
+        imgs = [(f, cv2.imread(str(f))) for f in frames]
+        imgs = [(f, im) for f, im in imgs if im is not None]
+        if len(imgs) < 2:
             return False, ["unreadable frames"]
+        first = imgs[0][1]
+        rest = imgs[1:]
+
         # 1. Face-count drift (hallucinated / vanished faces)
-        fa, fb = _count_faces(first_frame), _count_faces(last_frame)
-        if fa >= 0 and fb >= 0:
-            if fb > fa:
-                reasons.append(f"faces {fa}->{fb} (hallucinated)")
-            elif fa > 0 and fb == 0:
+        fa = _count_faces(imgs[0][0])
+        counts = [_count_faces(f) for f, _ in rest]
+        counts = [c for c in counts if c >= 0]
+        if fa >= 0 and counts:
+            fm = median(counts)
+            if fm > fa:
+                reasons.append(f"faces {fa}->{fm:.0f} (hallucinated)")
+            elif fa > 0 and fm == 0:
                 reasons.append(f"faces {fa}->0 (subject lost)")
+
         # 2. Histogram correlation (subject/scene continuity)
-        ha = cv2.calcHist([cv2.cvtColor(a, cv2.COLOR_BGR2HSV)], [0, 1], None,
-                          [32, 32], [0, 180, 0, 256])
-        hb = cv2.calcHist([cv2.cvtColor(b, cv2.COLOR_BGR2HSV)], [0, 1], None,
-                          [32, 32], [0, 180, 0, 256])
-        corr = cv2.compareHist(ha, hb, cv2.HISTCMP_CORREL)
+        def _h(im):
+            return cv2.calcHist([cv2.cvtColor(im, cv2.COLOR_BGR2HSV)], [0, 1],
+                                None, [32, 32], [0, 180, 0, 256])
+        ha = _h(first)
+        corrs = [cv2.compareHist(ha, _h(im), cv2.HISTCMP_CORREL)
+                 for _, im in rest]
+        corr = median(corrs)
         if corr < 0.45:
             reasons.append(f"hist corr {corr:.2f} (subject jump)")
+
         # 3. Sharpness collapse
-        sh = lambda im: cv2.Laplacian(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY),
-                                      cv2.CV_64F).var()
-        sa, sb = sh(a), sh(b)
-        if sa > 0 and sb / sa < 0.35:
-            reasons.append(f"sharpness {sa:.0f}->{sb:.0f} (blur collapse)")
+        def _sh(im):
+            return cv2.Laplacian(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY),
+                                     cv2.CV_64F).var()
+        sa = _sh(first)
+        if sa > 0:
+            ratios = [_sh(im) / sa for _, im in rest]
+            if median(ratios) < 0.35:
+                reasons.append(f"sharpness x{median(ratios):.2f} (blur collapse)")
     except Exception as e:
         return False, [f"grader error: {e}"]
     return (len(reasons) == 0), reasons
-
 
 def clip_frames(src_file):
     """List all frames of a SaveImage sequence."""
@@ -6806,7 +6878,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                                 capture_output=True, timeout=120)
                             _hframes = sorted(_hg.glob("g*.png"))
                             if len(_hframes) >= 2:
-                                passed, why = grade_clip(_hframes[0], _hframes[-1])
+                                passed, why = grade_clip(_hframes)
                                 # Grade against the SOURCE STILL too. Internal
                                 # first-vs-last consistency only proves the
                                 # model stayed consistent with its own mistake:
@@ -7007,13 +7079,21 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     _LAST_ASSEMBLY["video_clips"] = video_count
     _LAST_ASSEMBLY["parallax_clips"] = parallax_count
     if filler_count:
-        _msg = (f"{filler_count}/{len(scenes)} scenes degraded to a still-pan "
-                f"(ComfyUI video generation failed) — episode is NOT the "
-                f"requested render")
-        if filler_count > max(1, len(scenes) // 4):
-            log(f"  [BLOCKER] {_msg}", 1)
+        # ponytail: say what actually happened. The old text declared
+        # "episode is NOT the requested render" for EVERY degraded scene and
+        # then let it through, so one run logged that sentence and the
+        # release gate reported PASS -- two verdicts, one of them
+        # meaningless. A tolerated budget is stated as a budget; exceeding it
+        # still aborts.
+        _budget = max(1, len(scenes) // 4)
+        _msg = (f"{filler_count}/{len(scenes)} scenes degraded to a "
+                f"still-pan (ComfyUI video generation failed); budget is "
+                f"{_budget}")
+        if filler_count > _budget:
+            log(f"  [BLOCKER] {_msg} - over budget, episode is NOT the "
+                f"requested render", 1)
             raise RuntimeError(_msg)
-        log(f"  [WARN] {_msg}", 1)
+        log(f"  [WARN] {_msg} - within budget, continuing", 1)
 
     if not any(scene_clips):
         log("No clips created")
@@ -7572,7 +7652,10 @@ def face_visibility_check(still_path, scene_num):
 
 def vlm_grade_image(img_path, context="anime scene still"):
     """Ask the vision model to grade an image. Returns dict or None."""
+    global _vlm_consecutive_failures
     if not vlm_available():
+        return None
+    if _vlm_consecutive_failures >= _VLM_TRIP_AFTER:
         return None
     try:
         from json_util import oai_chat, oai_image_part
@@ -7595,9 +7678,20 @@ def vlm_grade_image(img_path, context="anime scene still"):
                 oai_image_part(b64)]}],
             timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200)
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
-        return json.loads(m.group(0)) if m else None
+        if not m:
+            log("  [WARN] VLM grade returned unparseable output")
+            _vlm_consecutive_failures += 1
+            return None
+        _vlm_consecutive_failures = 0
+        return json.loads(m.group(0))
     except Exception as e:
         log(f"  [WARN] VLM grade failed: {e}")
+        _vlm_consecutive_failures += 1
+        if _vlm_consecutive_failures == _VLM_TRIP_AFTER:
+            log(f"  [WARN] vision grading disabled for this run after "
+                f"{_vlm_consecutive_failures} consecutive failures - the "
+                f"framing gate falls back to the prompt head-lock instead of "
+                f"waiting {_VLM_GRADE_TIMEOUT_S}s per still", 1)
         return None
 
 
