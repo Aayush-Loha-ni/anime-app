@@ -2054,17 +2054,50 @@ def ensure_tts():
 
 
 def free_comfyui_vram():
-    """Evict loaded ComfyUI models so the LLM server gets full VRAM (and vice versa)."""
+    """Evict loaded ComfyUI models so the LLM server gets full VRAM (and vice versa).
+
+    ponytail: VERIFY the free actually happened instead of assuming it. A
+    bare /free + sleep(5) was silently ineffective at the clips boundary, and
+    H3 then had no headroom: comfy-aimdo aborts the process on a failed CUDA
+    allocation, which surfaced as connection-refused and downgraded every
+    remaining scene to a still-pan. Measured here: 10654 MiB -> 318 MiB.
+    Retries a few times and reports what it actually achieved, so a phase that
+    needs the room fails loudly rather than dying 40 minutes later.
+    """
+    body = json.dumps({"unload_models": True, "free_memory": True}).encode()
+    best = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                f"{CONFIG['comfyui_url']}/free", data=body,
+                headers={"Content-Type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=30).read()
+        except Exception as e:
+            log(f"  [WARN] VRAM free failed: {e}")
+        time.sleep(3)
+        used = _gpu_used_mib()
+        if used is None:
+            time.sleep(2)
+            continue
+        best = used if best is None else min(best, used)
+        # Under ~2GB means ComfyUI holds nothing; H3 needs ~13GB of 16.3GB.
+        if used <= 2048:
+            log(f"  VRAM freed on ComfyUI ({used} MiB resident)")
+            return True
+    log(f"  [WARN] ComfyUI still holds {best} MiB after 3 free attempts")
+    return False
+
+
+def _gpu_used_mib():
+    """VRAM in use, or None when nvidia-smi is unavailable."""
     try:
-        body = json.dumps({"unload_models": True, "free_memory": True}).encode()
-        req = urllib.request.Request(
-            f"{CONFIG['comfyui_url']}/free", data=body,
-            headers={"Content-Type": "application/json"}, method="POST")
-        urllib.request.urlopen(req, timeout=30)
-        log("  VRAM freed on ComfyUI")
-        time.sleep(5)
-    except Exception as e:
-        log(f"  [WARN] VRAM free failed: {e}")
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=20).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except Exception:
+        return None
 
 
 def gpu_heat_guard():
@@ -4014,6 +4047,39 @@ def check_voice_servers():
     return bool(check_tts_server())
 
 
+def _stop_tts_server():
+    """Stop the TTS clone server to release its VRAM. Returns True if it is
+    down afterwards.
+
+    ponytail: H3 peaks at ~13.1GB of 16.3GB, and the Qwen3-TTS clone server
+    holds ~3GB for the whole render while being needed only in Phase 5. With
+    both resident, comfy-aimdo aborts on the failed allocation and the whole
+    clip phase degrades to still-pans. Only the process that owns the
+    configured TTS port is touched — never a bare "kill python".
+    """
+    import subprocess as _sp
+    url = str(CONFIG.get("tts_url", "http://localhost:5003")).strip()
+    port = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else "5003"
+    if not port.isdigit():
+        return True
+    try:
+        p = _sp.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                     f"$c=Get-NetTCPConnection -State Listen -LocalPort "
+                     f"{int(port)} -ErrorAction SilentlyContinue; if($c){{"
+                     f" Stop-Process -Id $c.OwningProcess -Force -ErrorAction "
+                     f"SilentlyContinue }}"],
+                    capture_output=True, timeout=60)
+        _ = p.returncode
+    except Exception as e:
+        log(f"  [MEM] TTS stop failed: {str(e)[:60]}", 2)
+        return False
+    for _ in range(20):
+        if not check_tts_server():
+            return True
+        time.sleep(1)
+    return not check_tts_server()
+
+
 def _file_fingerprint(path):
     path = Path(path)
     digest = hashlib.sha256()
@@ -5626,7 +5692,7 @@ def _artifact_scene(path, chapter_num):
     return None
 
 
-def clean_chapter(chapter_num, pins=None, scene_num=None):
+def clean_chapter(chapter_num, pins=None, scene_num=None, keep_valid=False, scenes_cache=None):
     pins = _chapter_pins(chapter_num) if pins is None else pins
     # A pin whose still is already gone protects nothing, so it must not
     # abort the purge — a stale pinned.json entry used to kill the render
@@ -5637,6 +5703,7 @@ def clean_chapter(chapter_num, pins=None, scene_num=None):
             protected.add(_pinned_still(chapter_num, n, pin).resolve())
         except (ValueError, OSError) as e:
             log(f"  [WARN] pin for ch{chapter_num:03d} scene {n} unresolvable ({e}) — purging anyway")
+    scenes_cache = scenes_cache or []
     doomed = list(Path(CONFIG["images_dir"]).glob(f"ch{chapter_num:03d}_*"))
     doomed += list((ROOT / "voice").glob(f"ch{chapter_num:03d}_*"))
     doomed += list((ROOT / "_temp").glob(f"ch{chapter_num:03d}_*.mp4"))
@@ -5648,6 +5715,22 @@ def clean_chapter(chapter_num, pins=None, scene_num=None):
             continue
         if scene_num is not None and number != scene_num:
             continue
+        # ponytail: keep a still whose cache sidecar still validates. It
+        # is content-addressed, so reusing it is exactly what the cache is
+        # for; deleting it and regenerating is ~4 GPU-minutes per scene for a
+        # byte-identical result.
+        #
+        # This must come BEFORE the unlink, and a still with no parseable
+        # sidecar is NOT valid (_still_cache_valid returns False), so fake or
+        # stale artefacts are still purged.
+        if keep_valid and path.suffix.lower() == ".png":
+            sc = None
+            for s in scenes_cache:
+                if s.get("scene_number") == number:
+                    sc = s
+                    break
+            if sc is not None and _still_cache_valid(path, sc):
+                continue
         if path.is_file():
             path.unlink()
             n += 1
@@ -5900,7 +5983,14 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                           _chapter_pins(chapter_num))
         log(f"Redo scene {redo_scene_num}: invalidated its cache", 1)
     elif not preserve:
-        clean_chapter(chapter_num)
+        # ponytail: a full purge made every retry re-run the whole render.
+        # clean_chapter() deleted all cached stills BEFORE checking them, so a
+        # chapter that failed at the clips phase (2h in) lost 90 minutes of
+        # finished image work and had to regenerate it. Stills are content-
+        # addressed with a sidecar fingerprint; drop only the ones that no
+        # longer validate, and keep the rest. `preserve=True` still forces a
+        # clean run.
+        clean_chapter(chapter_num, keep_valid=True, scenes_cache=scenes)
     # P0: sheets use Comfy — the LLM server must be stopped BEFORE any Comfy work
     # (16GB ceiling: Qwen14B 9GB + Qwen-Image-2.1 GGUF can never co-reside).
     unload_llm()
@@ -6206,6 +6296,24 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     note_phase("3")
     stop_vlm()
     require_phase("clips", [("stills complete", all(x is not None for x in scene_images))])
+    # ponytail: release the stills' models BEFORE loading H3. On a 25-scene
+    # chapter the image phase keeps Qwen-Image + the 32B text encoder resident
+    # for ~90 min; ComfyUI then OOM-crashed the moment H3 loaded and every
+    # remaining scene fell back to a still-pan. Cost is ~10s to reload a still
+    # model; the alternative is losing the whole clip phase.
+    free_comfyui_vram()
+    # The TTS clone server holds ~3GB of VRAM for the whole render but is
+    # not needed until Phase 5. Measured: H3 peaks at 13.1GB of 16.3GB, and
+    # with Qwen3-TTS resident alongside it comfy-aimdo aborts on the failed
+    # allocation. Evict it for the clip phase; the watchdog brings it back for
+    # Phase 5, and ensure_tts() is called there anyway.
+    try:
+        _tts_before_clips = check_tts_server()
+        if _tts_before_clips:
+            log("  [MEM] evicting TTS server for the clip phase (~3GB)", 1)
+            _stop_tts_server()
+    except Exception as _e:
+        log(f"  [MEM] TTS evict skipped: {str(_e)[:60]}", 2)
     log("\nPhase 3: Generating clips...")
     temp = ROOT / "_temp"
     temp.mkdir(exist_ok=True)
@@ -6429,8 +6537,44 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         finally:
                             shutil.rmtree(_hg, ignore_errors=True)
                 except (ComfyUIError, Exception) as e:
-                    log(f"  Scene {scene_num}: H3 error ({str(e)[:150]}), fallback...", 2)
-                    h3_src = None
+                    # ponytail: ComfyUI dying is RECOVERABLE, not a reason to
+                    # degrade the shot. comfy-aimdo aborts the whole process on
+                    # a failed CUDA allocation (cudaErrorMemoryAllocation) rather
+                    # than returning an OOM, which surfaces here as connection
+                    # refused. The old code logged and fell straight to a
+                    # still-pan, so one crashed process silently downgraded
+                    # EVERY remaining scene — that is how a 25-scene chapter
+                    # lost its whole clip phase. Restart and retry instead.
+                    _dead = ("unreachable" in str(e).lower()
+                             or "10061" in str(e)
+                             or "cannot access" in str(e).lower())
+                    if _dead and not _sibling_render_live():
+                        log(f"  Scene {scene_num}: ComfyUI is down "
+                            f"({str(e)[:80]}) - restarting it", 1)
+                        try:
+                            free_comfyui_vram()
+                        except Exception:
+                            pass
+                        if ensure_comfyui():
+                            log(f"  Scene {scene_num}: ComfyUI back, "
+                                f"retrying clip", 1)
+                            try:
+                                h3_src = _try_h3_clip(
+                                    staged, scene, chapter_num,
+                                    quality="fast", width=None, height=None,
+                                    length=None, seed_offset=attempt * 977,
+                                    relay_frame=relay)
+                            except Exception as e2:
+                                log(f"  Scene {scene_num}: retry failed "
+                                    f"({str(e2)[:90]})", 2)
+                                h3_src = None
+                        else:
+                            log(f"  Scene {scene_num}: ComfyUI would not "
+                                f"come back", 1)
+                            h3_src = None
+                    if h3_src is None:
+                        log(f"  Scene {scene_num}: H3 error "
+                            f"({str(e)[:150]}), fallback...", 2)
                 if h3_src is not None:
                     out_w, out_h = get_output_dims()
                     tmp_grade = clip_path.with_name(
