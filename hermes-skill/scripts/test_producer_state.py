@@ -402,5 +402,45 @@ class ProducerStateTests(unittest.TestCase):
         self.assertFalse(passed2, f"drifting clip passed: {why2}")
 
 
+    def test_grade_clip_face_count_does_not_gate(self):
+        # Measured on the real ch001 clips: _count_faces returns 0 on 4 of 5
+        # frames of clips that are fine (h301, h311), and 1-on-frame-0 for
+        # h302. One spurious detection therefore decided the verdict, which
+        # rejected ch001 scene 9 and cost two H3 generations (~11 min) for a
+        # good clip. The face count is recorded, never a gate; histogram and
+        # sharpness still are.
+        import numpy as np
+        from PIL import Image
+        import episode_producer as ep
+
+        d = self.root / "gateframes"
+        d.mkdir(parents=True, exist_ok=True)
+
+        def mk(name, scale=1.0, shift=0):
+            a = np.full((240, 320, 3), 200, dtype=np.uint8)
+            a[60:180, 100:220] = 120
+            a = np.clip(a.astype(np.int16) * scale + shift, 0, 255).astype(np.uint8)
+            Image.fromarray(a).save(d / name)
+            return d / name
+
+        # detector reports 1 face on the first frame only
+        fake_counts = iter([1, 0, 0, 0, 0])
+        orig = ep._count_faces
+        ep._count_faces = lambda p: next(fake_counts)
+        try:
+            frames = [mk(f"f{i}.png") for i in range(5)]
+            passed, why = ep.grade_clip(frames)
+            self.assertTrue(passed, f"face count gated the clip: {why}")
+            self.assertEqual(why, [])
+
+            # a real continuity failure still fails
+            drift = [mk("g0.png"), mk("g1.png", shift=20), mk("g2.png", shift=90),
+                     mk("g3.png", shift=160), mk("g4.png", shift=220)]
+            passed2, why2 = ep.grade_clip(drift)
+            self.assertFalse(passed2, "genuinely drifting clip passed")
+        finally:
+            ep._count_faces = orig
+
+
 if __name__ == "__main__":
     unittest.main()

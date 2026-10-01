@@ -2149,6 +2149,37 @@ def _comfy_argv(cmd):
     return argv, None
 
 
+_COMFY_LAUNCH_CACHE = ROOT / ".comfy_launch.json"
+
+
+def _remember_comfy_launch(argv, cwd):
+    """Persist the last known-good ComfyUI launch so a COLD start can use it.
+
+    ponytail: rebuild the command line from the running process works right up
+    until the process is dead -- which is the only time the recovery path
+    actually needs it. os.startfile(COMFY_EXE) does not bring the backend up
+    in a non-interactive session either. So record the argv/cwd once, while
+    there is something running to read it from.
+    """
+    try:
+        _COMFY_LAUNCH_CACHE.write_text(
+            json.dumps({"argv": list(argv), "cwd": cwd}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _recall_comfy_launch():
+    try:
+        d = json.loads(_COMFY_LAUNCH_CACHE.read_text(encoding="utf-8"))
+        argv = [str(a) for a in d["argv"]]
+        cwd = d.get("cwd")
+        if argv and (cwd is None or Path(cwd, "main.py").is_file()):
+            return argv, (str(cwd) if cwd else None)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None, None
+
+
 def restart_comfyui(why="", wait_s=240):
     """Hard-restart ComfyUI so the next job starts from a clean allocator.
 
@@ -2172,12 +2203,45 @@ def restart_comfyui(why="", wait_s=240):
         return False
     pid, cmd = _comfy_owner_cmd()
     if pid is None:
-        log("  [WARN] no ComfyUI process found to restart")
+        # No live process to copy the command line from. This is precisely the
+        # case that matters: the H3 recovery branch fires BECAUSE ComfyUI
+        # died, so "restart what is running" cannot be the whole answer. Hand
+        # it to the preflight launcher, which starts Comfy Desktop itself.
+        log("  ComfyUI is not running - starting it via the service launcher")
+        # ensure_services returns (ok, status); bool() of that tuple is
+        # ALWAYS True, which reported a successful recovery while ComfyUI was
+        # still down -- the worst possible answer here.
+        ok, _status = ensure_services(auto_start=True)
+        if ok:
+            return True
+        # Comfy Desktop's startfile does not bring the backend up in a
+        # non-interactive session. Fall back to the last launch we saw work.
+        argv, cwd = _recall_comfy_launch()
+        if not argv:
+            log("  [WARN] ComfyUI down and no recorded launch to reuse; "
+                "start it manually")
+            return False
+        log("  ComfyUI down - relaunching with the last known-good command")
+        proc = _launch_detached(argv, cwd=cwd)
+        if proc is None:
+            return False
+        deadline = time.time() + wait_s
+        while time.time() < deadline:
+            time.sleep(5)
+            if ensure_comfyui():
+                log("  ComfyUI back up")
+                return True
+            if proc.poll() is not None:
+                log(f"  [WARN] ComfyUI exited during startup "
+                    f"(rc={proc.returncode})")
+                return False
+        log(f"  [WARN] ComfyUI not healthy after {wait_s}s")
         return False
     argv, cwd = _comfy_argv(cmd)
     if not argv:
         log("  [WARN] could not reconstruct ComfyUI command line")
         return False
+    _remember_comfy_launch(argv, cwd)
     log(f"  ComfyUI restart{(' (' + why + ')') if why else ''}: pid {pid}")
     try:
         r = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -4312,16 +4376,29 @@ def grade_clip(frames):
         first = imgs[0][1]
         rest = imgs[1:]
 
-        # 1. Face-count drift (hallucinated / vanished faces)
+        # 1. Face-count drift -- RECORDED, NOT a gate.
+        # ponytail: this used to fail the clip, and it is not a usable signal
+        # here. Measured on the real ch001 clips: _count_faces returns 0 on
+        # 4 of 5 frames of clips that are perfectly good (h301, h311), and 1
+        # on frame 0 of h302 with 0 afterwards. So one spurious detection
+        # decides the verdict -- a coin flip, not a measurement. The codebase
+        # already documents why: "No local detector can judge anime faces
+        # (YuNet scores 0)", which is exactly why framing is gated on the VLM.
+        # It rejected ch001 scene 9 and cost two H3 generations (~11 min) for
+        # a clip that was fine. Kept as an observation for the receipt; the
+        # histogram and sharpness checks below measure real pixels.
+        _face_note = ""
         fa = _count_faces(imgs[0][0])
         counts = [_count_faces(f) for f, _ in rest]
         counts = [c for c in counts if c >= 0]
         if fa >= 0 and counts:
             fm = median(counts)
             if fm > fa:
-                reasons.append(f"faces {fa}->{fm:.0f} (hallucinated)")
+                _face_note = f"faces {fa}->{fm:.0f} (hallucinated?)"
             elif fa > 0 and fm == 0:
-                reasons.append(f"faces {fa}->0 (subject lost)")
+                _face_note = f"faces {fa}->0 (detector unreliable on anime)"
+        if _face_note:
+            log(f"  [clip-grade] {_face_note} (not a gate)", 2)
 
         # 2. Histogram correlation (subject/scene continuity)
         def _h(im):
