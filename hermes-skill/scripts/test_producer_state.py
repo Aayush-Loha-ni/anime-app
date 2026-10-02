@@ -423,10 +423,14 @@ class ProducerStateTests(unittest.TestCase):
             Image.fromarray(a).save(d / name)
             return d / name
 
-        # detector reports 1 face on the first frame only
+        # detector reports 1 face on the first frame only. iter(callable), not
+        # iter(list): the drift grade_clip below runs with the patch still
+        # installed, and a spent iterator raises StopIteration, which
+        # grade_clip swallows into "grader error" — so the assertion that a
+        # drifting clip fails would pass for the wrong reason. Keep answering 0.
         fake_counts = iter([1, 0, 0, 0, 0])
         orig = ep._count_faces
-        ep._count_faces = lambda p: next(fake_counts)
+        ep._count_faces = lambda p: next(fake_counts, 0)
         try:
             frames = [mk(f"f{i}.png") for i in range(5)]
             passed, why = ep.grade_clip(frames)
@@ -440,6 +444,34 @@ class ProducerStateTests(unittest.TestCase):
             self.assertFalse(passed2, "genuinely drifting clip passed")
         finally:
             ep._count_faces = orig
+
+
+    def test_grade_clip_rejects_blank_frames(self):
+        # A frame with no image structure is a visible defect on its own and
+        # must not be outvoted by four good frames. Continuity is a majority
+        # property; a blank frame is not.
+        import numpy as np
+        from PIL import Image
+        d = self.root / "blank"
+        d.mkdir(parents=True, exist_ok=True)
+
+        def mk(name, structure=True):
+            a = np.full((240, 320, 3), 200, dtype=np.uint8)
+            if structure:
+                a[60:180, 100:220] = 120
+                a[90:150, 130:190] = 30
+            Image.fromarray(a).save(d / name)
+            return d / name
+
+        good = [mk("g0.png"), mk("g1.png"), mk("g2.png"), mk("g3.png")]
+        blanks = [mk("b0.png", structure=False), mk("b1.png", structure=False)]
+        passed, why = ep.grade_clip(good + blanks)
+        self.assertFalse(passed, f"half-blank clip accepted: {why}")
+        self.assertTrue(any("blank" in r for r in why), why)
+
+        # and a uniformly good clip still passes
+        ok, why2 = ep.grade_clip([mk(f"c{i}.png") for i in range(5)])
+        self.assertTrue(ok, why2)
 
 
 if __name__ == "__main__":

@@ -186,6 +186,21 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
     if len(tiers) > 1 or (tiers and tiers != [assembly_receipt.get("quality_requested")]):
         _add("REVIEW", "quality",
              f"H3 quality tier fell back during this episode: {tiers}")
+    # ponytail: the producer RECORDS cinematic_fallbacks and the degraded-scene
+    # budget, but nothing here read them -- so an episode with a sixth of its
+    # scenes shipping as Ken Burns pans over stills still reported PASS with no
+    # mention. That is why re-wording the producer's warning changed nothing an
+    # auditor ever sees. Surface the actual counts.
+    fallbacks = assembly_receipt.get("cinematic_fallbacks")
+    if isinstance(fallbacks, int) and fallbacks > 0:
+        _add("REVIEW", "clips",
+             f"{fallbacks} scene(s) degraded to a still-pan instead of a "
+             f"generated clip (producer budget: max(1, scenes // 4))")
+    vids = assembly_receipt.get("video_clips")
+    par = assembly_receipt.get("parallax_clips")
+    if isinstance(vids, int) and isinstance(par, int):
+        _add("INFO", "clips",
+             f"{vids} generated clip(s), {par} parallax shot(s)")
     relay = assembly_receipt.get("relay_used") or {}
     if relay.get("enabled") and not relay.get("clips_with_relay"):
         _add("WARNING", "continuity",

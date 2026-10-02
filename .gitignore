@@ -45,3 +45,6 @@ watchdog.lock/
 # OS
 Thumbs.db
 desktop.ini
+.comfy_launch.json
+_comfy_in/
+_comfy_out/

@@ -15,6 +15,7 @@ import argparse
 import base64
 import errno
 import hashlib
+import http.client
 import json
 import math
 import tempfile
@@ -953,7 +954,12 @@ def http_get(url, timeout=30):
             req = urllib.request.Request(url)
             resp = urllib.request.urlopen(req, timeout=timeout)
             return loads_json(resp.read().decode("utf-8"))
-        except (ConnectionResetError, urllib.error.URLError, TimeoutError, OSError) as e:
+        # http.client.IncompleteRead is NOT an OSError, so a body truncated in
+        # transit used to escape all three attempts -- most likely on the
+        # multi-MB /object_info GET. CPython closes resp at return, so only
+        # the retry tuple was worth changing here.
+        except (ConnectionResetError, urllib.error.URLError, TimeoutError,
+                OSError, http.client.HTTPException) as e:
             last = e
             if attempt < 2:
                 time.sleep(5)
@@ -2018,10 +2024,16 @@ def _vlm_id():
 
 
 def ensure_vlm():
+    global _vlm_consecutive_failures
     """Swap the :8080 slot to the vision profile for grading phases."""
     if not bool(CONFIG.get("llm_vision_enabled", False)):
         return False
     if _pick_vlm():
+        # A live VLM means vision is available again, so re-arm the breaker.
+        # Without this, two failures anywhere in the pipeline disabled the
+        # framing gate for the whole process -- and pipeline_server renders
+        # many chapters per process, so chapter 2 inherited chapter 1's outage.
+        _vlm_consecutive_failures = 0
         return True
     if _sibling_render_live():
         log("  [WARN] sibling render owns the machine — refusing VLM swap")
@@ -2173,8 +2185,16 @@ def _recall_comfy_launch():
         d = json.loads(_COMFY_LAUNCH_CACHE.read_text(encoding="utf-8"))
         argv = [str(a) for a in d["argv"]]
         cwd = d.get("cwd")
-        if argv and (cwd is None or Path(cwd, "main.py").is_file()):
-            return argv, (str(cwd) if cwd else None)
+        if not argv:
+            return None, None
+        if cwd:
+            if Path(cwd, "main.py").is_file():
+                return argv, str(cwd)
+            return None, None
+        # No cwd recorded: safe only when main.py is absolute, otherwise
+        # ComfyUI would resolve custom_nodes/ relative to the producer's cwd
+        # and load no H3 node whatsoever.
+        return argv, None
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None, None
@@ -2263,13 +2283,23 @@ def restart_comfyui(why="", wait_s=240):
     # instance race the dying one for VRAM is the exact failure this exists to
     # prevent.
     deadline = time.time() + 60
+    gone = False
     while time.time() < deadline:
-        if subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
-                          capture_output=True, text=True,
-                          timeout=30).stdout.find(str(pid)) < 0:
+        try:
+            listing = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"],
+                                     capture_output=True, text=True,
+                                     timeout=30).stdout
+        except Exception as e:
+            # Could not confirm either way. Do NOT relaunch into a port the
+            # dying process may still be holding.
+            log(f"  [WARN] tasklist failed while waiting for ComfyUI to exit "
+                f"({str(e)[:60]}) - not relaunching", 1)
+            return False
+        if listing.find(str(pid)) < 0:
+            gone = True
             break
         time.sleep(1)
-    else:
+    if not gone:
         log("  [WARN] ComfyUI pid survived taskkill; not relaunching")
         return False
     proc = _launch_detached(argv, cwd=cwd)
@@ -2424,7 +2454,7 @@ _VLM_GRADE_TIMEOUT_S = 300
 # consecutive failures means the vision server is not coming back this run.
 _FRAME_GATE = {"checked": 0, "ungraded": 0, "failed": 0}
 _vlm_consecutive_failures = 0
-_VLM_TRIP_AFTER = 2
+_VLM_TRIP_AFTER = 3
 
 
 def gpu_heat_guard():
@@ -4011,8 +4041,12 @@ def _echo_nodes_available():
                 "will keep the still clip. Install "
                 "smthemex/ComfyUI_EchoMimic into custom_nodes to enable it.", 1)
     except Exception as e:
-        ok = False
-        log(f"  [WARN] lip-sync disabled: ComfyUI node probe failed ({e})", 1)
+        # NOT cached: a timeout on a multi-MB /object_info while ComfyUI is
+        # mid-render is transient. Caching it disabled lip-sync for the rest
+        # of the process -- and across chapters inside pipeline_server.
+        log(f"  [WARN] lip-sync node probe failed ({str(e)[:70]}) - not "
+            f"cached, will re-probe", 1)
+        return False
     _echo_node_cache["ok"] = ok
     return ok
 
@@ -4373,8 +4407,24 @@ def grade_clip(frames):
         imgs = [(f, im) for f, im in imgs if im is not None]
         if len(imgs) < 2:
             return False, ["unreadable frames"]
-        first = imgs[0][1]
-        rest = imgs[1:]
+
+        def _sh(im):
+            return cv2.Laplacian(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY),
+                                 cv2.CV_64F).var()
+
+        # ponytail: pick the REFERENCE frame by median sharpness, not by
+        # position. Both surviving gates compare everything back to one frame,
+        # and frame 0 is exactly as untrustworthy as the last one -- a fade-in
+        # or near-black first frame silently disarms them: a degenerate
+        # reference histogram makes OpenCV's HISTCMP_CORREL return 1.0 (always
+        # passes) and a near-zero Laplacian variance makes every ratio huge
+        # (blur gate never fires). That is a silent pass on a bad clip, which
+        # is the failure this function exists to catch.
+        _sharps = [_sh(im) for _, im in imgs]
+        _ref_i = sorted(range(len(imgs)), key=lambda i: _sharps[i])[len(imgs) // 2]
+        ref_path, first = imgs[_ref_i]
+        rest = [im for i, (_, im) in enumerate(imgs) if i != _ref_i]
+        rest_paths = [f for i, (f, _) in enumerate(imgs) if i != _ref_i]
 
         # 1. Face-count drift -- RECORDED, NOT a gate.
         # ponytail: this used to fail the clip, and it is not a usable signal
@@ -4388,8 +4438,8 @@ def grade_clip(frames):
         # a clip that was fine. Kept as an observation for the receipt; the
         # histogram and sharpness checks below measure real pixels.
         _face_note = ""
-        fa = _count_faces(imgs[0][0])
-        counts = [_count_faces(f) for f, _ in rest]
+        fa = _count_faces(ref_path)
+        counts = [_count_faces(f) for f in rest_paths]
         counts = [c for c in counts if c >= 0]
         if fa >= 0 and counts:
             fm = median(counts)
@@ -4400,26 +4450,38 @@ def grade_clip(frames):
         if _face_note:
             log(f"  [clip-grade] {_face_note} (not a gate)", 2)
 
-        # 2. Histogram correlation (subject/scene continuity)
+        # 2. Histogram correlation (subject/scene continuity).
+        # Majority rule, NOT a median: one odd frame must not convict a clip
+        # (that was ch001 scene 9, ~11 min wasted), but a clip whose frames
+        # mostly disagree with each other must still fail. Taking the median
+        # of the values was tried and was too lenient once the reference is
+        # self-selected -- a drifting clip kept passing.
         def _h(im):
             return cv2.calcHist([cv2.cvtColor(im, cv2.COLOR_BGR2HSV)], [0, 1],
                                 None, [32, 32], [0, 180, 0, 256])
         ha = _h(first)
         corrs = [cv2.compareHist(ha, _h(im), cv2.HISTCMP_CORREL)
-                 for _, im in rest]
-        corr = median(corrs)
-        if corr < 0.45:
-            reasons.append(f"hist corr {corr:.2f} (subject jump)")
+                 for im in rest]
+        n_bad = sum(1 for c in corrs if c < 0.45)
+        if n_bad * 2 > len(corrs):
+            reasons.append(f"hist corr {median(corrs):.2f} "
+                           f"({n_bad}/{len(corrs)} frames disagree)")
 
-        # 3. Sharpness collapse
-        def _sh(im):
-            return cv2.Laplacian(cv2.cvtColor(im, cv2.COLOR_BGR2GRAY),
-                                     cv2.CV_64F).var()
+        # 3. Sharpness collapse. Two rules, because the two failure shapes are
+        # different: gradual blur is a majority property (so a single dark
+        # tail frame must not convict), but a frame with essentially NO
+        # structure is a visible blank-frame defect on its own and must not be
+        # outvoted by four good ones.
         sa = _sh(first)
         if sa > 0:
-            ratios = [_sh(im) / sa for _, im in rest]
+            ratios = [_sh(im) / sa for im in rest]
+            blank = sum(1 for r in ratios if r < 0.02)
             if median(ratios) < 0.35:
-                reasons.append(f"sharpness x{median(ratios):.2f} (blur collapse)")
+                reasons.append(f"sharpness x{median(ratios):.2f} "
+                               f"({sum(1 for r in ratios if r < 0.35)}"
+                               f"/{len(ratios)} frames blurred)")
+            elif blank:
+                reasons.append(f"{blank} blank frame(s) (no image structure)")
     except Exception as e:
         return False, [f"grader error: {e}"]
     return (len(reasons) == 0), reasons
@@ -6457,10 +6519,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # its own failure path returns this same file. Real selection still
             # runs whenever regeneration left 2+ candidates to choose between.
             if len(existing) == 1:
-                # Now that we have DECIDED to use this file, record what we
-                # know about it. The check above stays a pure read, so a
-                # candidate we end up discarding never gains provenance.
-                _still_cache_valid(existing[0], scene, adopt=True)
                 scene_images[si] = existing[0]
                 log(f"  Scene {scene_num}: reference picked (1/1, single cached "
                     f"still, no re-grade)", 2)
@@ -6488,6 +6546,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     scene_images[si] = _newest(existing)
             else:
                 scene_images[si] = _newest(existing)
+            # Record provenance for whichever candidate was chosen, in every
+            # branch. Doing it only in the 1-candidate path left the VLM-
+            # selected still unrecorded, so the next resume took the 2+
+            # branch again and paid the selector a second time.
+            if scene_images[si] is not None:
+                _still_cache_valid(scene_images[si], scene, adopt=True)
             # M1: cached stills skip the reframe retry (no GPU spend on hits),
             # but still get a warn-only face flag for QA visibility.
             if scene.get("characters"):
@@ -6928,9 +6992,14 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         cand = find_comfy_file(h3_name) if h3_name else None
                         if cand is None:
                             continue
-                        # ponytail: grade first/last frames of the mp4 directly.
+                        # ponytail: grade sampled frames of the mp4 (1fps).
                         _hg = temp / f"h3grade_{scene_num:02d}"
-                        _hg.mkdir(exist_ok=True)
+                        # Wipe first: ffmpeg's g%02d.png only overwrites from
+                        # index 0, so an attempt killed mid-write leaves a
+                        # longer tail behind and the next attempt grades
+                        # frames from two different takes.
+                        shutil.rmtree(_hg, ignore_errors=True)
+                        _hg.mkdir(parents=True, exist_ok=True)
                         try:
                             subprocess.run(
                                 [CONFIG["ffmpeg"], "-y", "-i", str(cand),
@@ -6940,7 +7009,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                             if len(_hframes) >= 2:
                                 passed, why = grade_clip(_hframes)
                                 # Grade against the SOURCE STILL too. Internal
-                                # first-vs-last consistency only proves the
+                                # frame-to-frame consistency only proves the
                                 # model stayed consistent with its own mistake:
                                 # ch900 s1 became a doll-face close-up from a
                                 # wide mill and passed every internal check.
@@ -7114,7 +7183,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # identical to "relay is on and the identity holds".
     _LAST_ASSEMBLY["relay_used"] = {"enabled": _relay_on,
                                     "clips_with_relay": relay_count,
-                                    "clips_total": video_count + filler_count}
+                                    "clips_total": video_count + parallax_count + filler_count}
     # Clip-vs-still fidelity. The drift is recorded here; the vision flags are
     # deferred to Phase 8 (see run_clip_still_checks) because the check needs
     # the GPU and ComfyUI has it during this phase.
@@ -7648,8 +7717,18 @@ def qa_final_frames(candidate, workdir, n=4):
                                     "final episode frame: flag only severe defects "
                                     "(missing face on close-up, torso-only framing, "
                                     "garbled text, black/empty frame)")
+                # ponytail: count a frame only if the model actually ANSWERED.
+                # This used to increment unconditionally, so a tripped vision
+                # breaker produced a receipt reading {"checked": 4, "issues":
+                # []} -- a clean bill of health from a model that was never
+                # asked. Nothing reads that receipt either, which is how it
+                # stayed invisible.
+                if g is None:
+                    log(f"  [WARN] final-frame grade {k} ungraded (no VLM "
+                        f"result) - not counted as checked", 2)
+                    continue
                 checked += 1
-                for x in (g or {}).get("issues", []):
+                for x in g.get("issues", []):
                     issues.append(f"frame{k}: {x}")
             except Exception as e:
                 log(f"  [WARN] final-frame grade {k} skipped ({str(e)[:60]})", 2)
@@ -7660,6 +7739,11 @@ def qa_final_frames(candidate, workdir, n=4):
                     pass
         if issues:
             log(f"  [WARN] VLM final-frame notes: {'; '.join(issues[:4])}", 1)
+        if not checked:
+            # An empty issue list plus checked=0 means nothing was graded.
+            # Say so rather than handing back a receipt that reads as clean.
+            return {"checked": 0, "issues": [],
+                    "status": "unavailable - no VLM grade completed"}
         return {"checked": checked, "issues": issues}
     except Exception as e:
         log(f"  [WARN] final-frame review skipped ({e})", 1)
@@ -7738,8 +7822,11 @@ def vlm_grade_image(img_path, context="anime scene still"):
             timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200)
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
         if not m:
-            log("  [WARN] VLM grade returned unparseable output")
-            _vlm_consecutive_failures += 1
+            # A model that answers "I can't grade that" HAS answered -- that is
+            # a refusal, not an outage, so it must not push the breaker toward
+            # tripping. Only transport failures count.
+            log(f"  [WARN] VLM grade returned unparseable output: "
+                f"{txt[:80]!r}")
             return None
         _vlm_consecutive_failures = 0
         return json.loads(m.group(0))
