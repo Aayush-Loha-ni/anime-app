@@ -24,7 +24,7 @@ _LOAD_LOCK = threading.Lock()
 def available() -> bool:
     """True unless captioning is explicitly skipped."""
     from pipeline import config as _cfg
-    return not _cfg.SKIP_GENAI
+    return not _cfg.skip_genai()
 
 
 def _load():

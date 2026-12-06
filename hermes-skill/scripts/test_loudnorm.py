@@ -150,6 +150,14 @@ class LoudnormLraTests(unittest.TestCase):
         self.assertIn("-inf", json.dumps(block),
                       "premise changed: silent input no longer measures -inf")
 
+        # ponytail: `orig_run` was undefined here — pyflakes flagged it and the
+        # test still passed only because every call this test makes takes the
+        # branch below, so the fallback (and its NameError) was unreachable. A
+        # latent NameError in a test helper is a trap: the moment a second ffmpeg
+        # call appears, this fails with a name error instead of a real
+        # assertion. Bind the genuine implementation explicitly.
+        orig_run = subprocess.run
+
         def fake(cmd, *a, **k):
             self.captured.append(" ".join(map(str, cmd)))
             if "-f" in cmd and "null" in cmd:
@@ -160,6 +168,7 @@ class LoudnormLraTests(unittest.TestCase):
             filt = None
             out = self.root / "out.wav"
             ok = ep._loudnorm_dual(str(silent), str(out), -14.0)
+            self.assertTrue(ok, "a clamped filter must still produce output")
             p2 = [c for c in self.captured if "linear=true" in c]
             filt = p2[0] if p2 else None
         self.assertIsNotNone(filt)

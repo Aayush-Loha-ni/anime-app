@@ -34,6 +34,16 @@ class IntegrationTests(unittest.TestCase):
         path.write_text(json.dumps(value), encoding="utf-8")
         return path
 
+    def novel(self, novel_id="sinners_world"):
+        """A legacy-layout Novel rooted at this test's temp dir.
+
+        The server resolves a novel id to a Novel object; the tests inject
+        this instead of the real registry (which points at the live project).
+        """
+        from pipeline.novels import Novel
+        return Novel(id=novel_id or "sinners_world", title="Test Novel",
+                     root=self.root, legacy=True)
+
     def test_script_discovery_excludes_storyboards_and_invalid_roots(self):
         self.write_json("characters/characters.json", {"characters": {"hero": {}}})
         self.write_json("scenes/ch001.json", [{"scene_number": 1, "characters": ["hero"]}])
@@ -113,8 +123,15 @@ class IntegrationTests(unittest.TestCase):
         scenes = [{"scene_number": None}]
         path = self.write_json("scenes/ch001.json", scenes)
         original = path.read_bytes()
+        # Patch the real write path. This used to patch `script_reviewer.os`,
+        # which only worked while that module imported os; the persist path now
+        # goes through json_util.dump_json_atomic (fsync + bounded replace
+        # retry), so patch THAT. It must be the name as bound in
+        # script_reviewer (`from json_util import dump_json_atomic`), because
+        # patching json_util's attribute would not affect that local binding.
         with patch.object(script_reviewer, "ROOT", self.root), \
-                patch.object(script_reviewer.os, "replace", side_effect=OSError("locked")):
+                patch.object(script_reviewer, "dump_json_atomic",
+                             side_effect=OSError("locked")):
             with self.assertRaises(OSError):
                 script_reviewer.review_script(scenes, 1, persist=True)
         self.assertEqual(path.read_bytes(), original)
@@ -129,7 +146,9 @@ class IntegrationTests(unittest.TestCase):
         namespace = {"ROOT": self.root, "json": json, "ReviewReq": object,
                      "Request": object, "asyncio": asyncio,
                      "HTTPException": RuntimeError, "tasks": SimpleNamespace(active=lambda: []),
-                     "library": SimpleNamespace(load_characters=lambda: {}),
+                     "AssetLibrary": lambda root: SimpleNamespace(load_characters=lambda: {}),
+                     "DEFAULT_NOVEL_ID": "sinners_world",
+                     "_novel_or_404": self.novel,
                      "review_script": script_reviewer.review_script,
                      "ep": SimpleNamespace(render_alive=lambda: False),
                      "beats_summary": beats_summary}
@@ -191,8 +210,15 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(beats_summary([])["status"], "unplanned")
 
     def response(self, content):
-        return Mock(read=Mock(return_value=json.dumps(
+        # json_util.oai_chat opens the response as a context manager (it is a
+        # long-lived server; a leaked socket per call is a real leak), so the
+        # double has to honour the protocol. __enter__ returns SELF so the
+        # configured read() is still the one that runs.
+        r = Mock(read=Mock(return_value=json.dumps(
             {"choices": [{"message": {"content": content}}]}).encode()))
+        r.__enter__ = Mock(return_value=r)
+        r.__exit__ = Mock(return_value=False)
+        return r
 
     def test_oai_vision_payload_shape(self):
         selector = ReferenceImageSelector("http://127.0.0.1:8080", "test")
@@ -282,6 +308,9 @@ class IntegrationTests(unittest.TestCase):
               "tasks": SimpleNamespace(active=lambda: []),
               "ep": ep, "SceneUpdateReq": SimpleNamespace,
               "PINS_FILE": self.root / "pinned.json",
+              "DEFAULT_NOVEL_ID": "sinners_world",
+              "_novel_or_404": self.novel,
+              "AssetLibrary": AssetLibrary,
               "SCENE_EDITABLE": {"narration", "dialogue", "image_prompt", "shot_size",
                                  "camera_move", "mood", "angle", "animation_hint",
                                  "animation_style"}}
@@ -338,6 +367,8 @@ class IntegrationTests(unittest.TestCase):
                "re": __import__("re"), "HTTPException": RuntimeError,
                "tasks": ns_live["tasks"], "ep": ep, "SceneUpdateReq": SimpleNamespace,
                "SCENE_EDITABLE": ns["SCENE_EDITABLE"],
+               "DEFAULT_NOVEL_ID": "sinners_world",
+               "_novel_or_404": self.novel,
                "_live_render": lambda: True}
         exec(compile(ast.Module(body=[handler], type_ignores=[]), "x", "exec"), ns2)
         with self.assertRaises(RuntimeError):
@@ -346,7 +377,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_api_approve_rights_and_director(self):
         from pipeline.rights_manifest import (
-            load_rights_manifest, save_rights_manifest, preflight_rights_gate, _empty_manifest, _commercial_status)
+            load_rights_manifest, save_rights_manifest, preflight_rights_gate, _empty_manifest, _commercial_status, _is_non_commercial)
         from pipeline.director_package import load_director_package, save_director_package
         path = Path(__file__).with_name("pipeline_server.py")
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -360,6 +391,9 @@ class IntegrationTests(unittest.TestCase):
         ns = {"ROOT": self.root, "time": __import__("time"),
               "Request": object, "ApproveReq": SimpleNamespace,
               "_commercial_status": _commercial_status,
+              "_is_non_commercial": _is_non_commercial,
+              "DEFAULT_NOVEL_ID": "sinners_world",
+              "_novel_or_404": self.novel,
               "load_rights_manifest": load_rights_manifest,
               "save_rights_manifest": save_rights_manifest,
               "preflight_rights_gate": preflight_rights_gate,
@@ -384,7 +418,10 @@ class IntegrationTests(unittest.TestCase):
     def test_api_approve_all(self):
         from test_task_manager import server_functions
         from pipeline.preflight import check_rights, check_director_package
-        from pipeline.rights_manifest import save_rights_manifest, _empty_manifest, load_rights_manifest, _commercial_status, load_rights_manifest as _lr
+        from pipeline.rights_manifest import (save_rights_manifest, _empty_manifest,
+                                             load_rights_manifest, _commercial_status,
+                                             _is_non_commercial,
+                                             load_rights_manifest as _lr)
         from pipeline.director_package import save_director_package, load_director_package as _ldp
         save_rights_manifest(_empty_manifest(), self.root)
         (self.root / "chapters" / "Chapter_1.txt").write_text("Once upon a time.", encoding="utf-8")
@@ -395,8 +432,11 @@ class IntegrationTests(unittest.TestCase):
             ROOT=self.root,
             time=__import__("time"),
             Request=SimpleNamespace, ApproveAllReq=SimpleNamespace,
-            ep=SimpleNamespace(preflight=lambda ch: True),
+            ep=SimpleNamespace(preflight=lambda ch, novel=None: True),
+            DEFAULT_NOVEL_ID="sinners_world",
+            _novel_or_404=self.novel,
             _commercial_status=_commercial_status,
+            _is_non_commercial=_is_non_commercial,
             load_rights_manifest=_lr,
             save_rights_manifest=save_rights_manifest,
             load_director_package=_ldp,
@@ -422,9 +462,11 @@ class IntegrationTests(unittest.TestCase):
         self.write_json("scenes/ch001_director.json",
                         {"version": "1.0", "owner_approved": False})
         ns = server_functions(
-            "api_preflight", "_approval_hints", "_preflight_reason",
+            "api_preflight", "_approval_hints", "_preflight_reason", "_lip_sync_hint",
             ROOT=self.root,
-            ep=SimpleNamespace(preflight=lambda ch: True),
+            ep=SimpleNamespace(preflight=lambda ch, novel=None: True),
+            DEFAULT_NOVEL_ID="sinners_world",
+            _novel_or_404=self.novel,
             check_rights=check_rights,
             check_director_package=check_director_package)
         r = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
@@ -436,9 +478,29 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("blockers", items["rights"])
         self.assertIn("exists", items["director"])
         self.assertTrue(r["director_ok"] is False)
-        ns["ep"] = SimpleNamespace(preflight=lambda ch: False)
+        ns["ep"] = SimpleNamespace(preflight=lambda ch, novel=None: False)
         r2 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
         self.assertTrue(any("approve below" in h for h in r2["hints"]), r2["hints"])
+        # Lip-sync honesty: cached probe said the pack is missing and the
+        # setting is on -> exactly one plain hint; probed-ok -> no hint.
+        ns["ep"] = SimpleNamespace(
+            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
+            _echo_node_cache={"ok": False})
+        r3 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
+        lip = [h for h in r3["hints"] if "lip-sync" in h]
+        self.assertEqual(len(lip), 1, r3["hints"])
+        self.assertIn("still clips", lip[0])
+        ns["ep"] = SimpleNamespace(
+            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
+            _echo_node_cache={"ok": True})
+        r4 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
+        self.assertFalse(any("lip-sync" in h for h in r4["hints"]), r4["hints"])
+        # Unprobed (no cache entry) -> unknown -> no hint, no probing.
+        ns["ep"] = SimpleNamespace(
+            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
+            _echo_node_cache={})
+        r5 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
+        self.assertFalse(any("lip-sync" in h for h in r5["hints"]), r5["hints"])
 
     def test_best_image_attaches_and_labels_every_candidate_in_order(self):
         paths = []

@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, asdict
 from pathlib import Path
-from typing import Optional
+
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
 
 
 @dataclass
@@ -139,9 +141,12 @@ def generate_storyboard(chapter: int, scenes: list[dict],
 
 def save_storyboard(storyboard: Storyboard, output_dir: Path):
     """Save storyboard JSON to disk."""
+    # Path() first: every sibling save_* coerces its dir, and a str arg raised
+    # AttributeError on mkdir instead of writing the file.
+    output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     out_file = output_dir / f"ch{storyboard.chapter:03d}_storyboard.json"
-    out_file.write_text(json.dumps(storyboard.to_dict(), indent=2), encoding="utf-8")
+    dump_json_atomic(out_file, storyboard.to_dict(), indent=2)
     return out_file
 
 

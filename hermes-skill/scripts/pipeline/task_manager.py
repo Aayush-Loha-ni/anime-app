@@ -37,6 +37,7 @@ class Task:
     id: str
     kind: str  # "render", "redo", "review", "storyboard"
     chapter: int
+    novel: str = "sinners_world"
     status: TaskStatus = TaskStatus.PENDING
     progress: float = 0.0
     phase: str = ""
@@ -98,13 +99,14 @@ class TaskManager:
         self._history: list[dict] = []
 
     def submit(self, kind: str, chapter: int, fn: Callable[[Task], Any],
-               scene: int | None = None) -> Task:
+               scene: int | None = None, novel: str | None = None) -> Task:
         """Submit a new task. Returns the Task object."""
         task = Task(
             id=str(uuid.uuid4())[:8],
             kind=kind,
             chapter=chapter,
             scene=scene,
+            novel=novel or "sinners_world",
         )
         task.log("INFO", f"Task created: {kind} ch{chapter:03d}" +
                  (f"/s{scene:02d}" if scene else ""))
@@ -160,7 +162,8 @@ class TaskManager:
         return task
 
     def submit_if_idle(self, kind: str, chapter: int, fn: Callable[[Task], Any],
-                       scene: int | None = None) -> tuple[Task | None, str]:
+                       scene: int | None = None,
+                       novel: str | None = None) -> tuple[Task | None, str]:
         """Atomic check-and-submit. Returns (task, "") on success, (None, reason) on reject."""
         with self._lock:
             self._prune()
@@ -168,7 +171,7 @@ class TaskManager:
             if running >= self.max_concurrent:
                 return None, f"Max concurrent tasks ({self.max_concurrent}) reached"
         try:
-            t = self.submit(kind, chapter, fn, scene=scene)
+            t = self.submit(kind, chapter, fn, scene=scene, novel=novel)
             return t, ""
         except (RuntimeError, OSError) as e:
             return None, str(e)
@@ -189,9 +192,9 @@ class TaskManager:
             self._prune()
             return [t for t in self._tasks.values() if t.is_active]
 
-    def active_for_chapter(self, chapter: int) -> Task | None:
+    def active_for_chapter(self, chapter: int, novel: str | None = None) -> Task | None:
         for t in self.active():
-            if t.chapter == chapter:
+            if t.chapter == chapter and (novel is None or t.novel == novel):
                 return t
         return None
 

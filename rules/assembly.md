@@ -38,10 +38,28 @@
 - Loudnorm to LUFS −14, true peak ≤ −2.0 dBTP, LRA 11 (YouTube).
   1920×1080/24 YouTube, 1080×1920 vertical presets. EDL + cost logged
   per chapter (`chNNN_edl.json`, cost_log).
-- Captions: `subtitles: false` ships NO captions — logged platform/
-  discoverability debt, not a bug. Enabling requires: .ass→.vtt/.srt
-  export + forced-align pass + overlap/CPS assert before mux.
-- P3 LANDED: `.srt` sidecar auto-exports with every `.ass`; subs burn
-  uses absolute `fontsdir` + `FontName` (fontconfig-safe); `bridge_len`
+- Captions: `subtitles: true` BURNS them into the picture (2026-10-06).
+  A soft `mov_text` track was tried first and was effectively invisible — off
+  by default in most players, ignored in several — so burn is the default and
+  the `.srt` sidecar is the upload artefact, not the delivery.
+- Captions are built to a published standard, not to taste: 42 chars/line,
+  2 lines max, 17 CPS target with 20 a hard ceiling, 0.83s–6s per cue,
+  2-frame minimum gap, sentence case. Netflix Timed Text Style Guide
+  (General Requirements + English USA + Timing), cross-checked against BBC,
+  EBU and AVTpro. Tinker 1955 measured all-caps at 9.5–19% slower reading,
+  so caps is for 2–3 word hook cards only, never narration.
+- Timing comes from `speech_bounds` on the actual wav, NOT from estimating
+  text length. The estimate drifted ~⅓ s per line, which is visible.
+- Font size is DERIVED from the title-safe area, not hardcoded: 42 characters
+  must fit 90% of frame width. Horizontal 62–86px by resolution; vertical
+  gets 30% bottom dead zone for the platform UI, horizontal 10%.
+- The burn passes the ASS by BARE FILENAME with `cwd` set to the clip's
+  directory. An absolute path into the `subtitles` filter dies on the drive
+  colon (`Unable to parse original_size`) — that bug meant `subtitles: true`
+  had never once produced captions.
+- A narration longer than its slot cannot meet 17 CPS by any timing change
+  (170 chars in 3.6s is a 47 CPS floor). That is reported as a WARN, because
+  the fix is a shorter script line, not a cleverer caption.
+- P3 LANDED: `.srt` sidecar auto-exports with every `.ass`; `bridge_len`
   is constant 0.0 (hard-cut); `build_shorts_cut` (9:16 center-crop) +
   `pick_thumbnail` (sharpest A-still) power the Shorts pipeline.

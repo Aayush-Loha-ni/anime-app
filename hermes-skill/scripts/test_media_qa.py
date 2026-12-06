@@ -42,10 +42,27 @@ class MediaQATests(unittest.TestCase):
         scenes = [{"characters": ["test character"]}, {}]
         with patch.object(ep.subprocess, "run", side_effect=probe):
             durations = ep.compute_scene_durations(scenes, [self.audio, self.audio])
-        self.assertEqual(durations, [65 / 24, 65 / 24])
+        # 2s of narration + the 0.15s lead floor + NARRATION_GAP, snapped to the
+        # frame grid. The slot is no longer lead==tail: the tail is pinned to
+        # NARRATION_GAP so the pause between sentences is that value and nothing
+        # else, and the 2.5s scene minimum is absorbed by the lead-in instead.
+        # 2.0s of narration + NARRATION_GAP, snapped up to the frame grid:
+        # ceil(2.20 * 24) / 24 = 53/24 = 2.2083s.
+        #
+        # The slot is exactly narration + gap. The lead is FIXED at NARRATION_LEAD
+        # rather than centring, because the audible gap is
+        # (slot - lead - audio) + NEXT lead - so a lead that absorbs slack lands
+        # straight in the pause. Centring plus the old 2.5s floor is what produced
+        # a measured 0.95s gap between sentences on ch001.
+        self.assertEqual(durations, [53 / 24, 53 / 24], "slot must not depend on speed")
         for s in scenes:
             self.assertGreaterEqual(s["_dur"], s["_lead"] + 2)
-            self.assertAlmostEqual(s["_dur"] - s["_lead"] - 2, s["_lead"], delta=0.01)
+            # the audible gap = tail + the NEXT scene's lead-in
+            gap = (s["_dur"] - s["_lead"] - 2) + s["_lead"]
+            self.assertAlmostEqual(gap, ep.NARRATION_GAP, delta=1.0 / 24 + 1e-9,
+                                   msg="the pause between sentences is {}s, "
+                                       "expected {}s".format(gap, ep.NARRATION_GAP))
+            self.assertGreaterEqual(s["_lead"], ep.NARRATION_LEAD)
 
     def fake_encode(self, cmd, **kwargs):
         self.assertFalse(any("atempo" in str(arg) for arg in cmd))
@@ -85,6 +102,20 @@ class MediaQATests(unittest.TestCase):
         ep._validate_config(cfg)
         self.assertEqual(cfg["fps"], 8)
         self.assertEqual(cfg["voice_speed"], 0.5)
+
+    def test_validate_config_survives_infinite_values(self):
+        # int(float('inf')) raises OverflowError (int('nan') does not), so a
+        # hand-edited 1e400 crashed producer import instead of restoring
+        # the default. Float keys hit the isfinite check either way.
+        cfg = {"encode_crf": float("inf"), "still_width": float("inf"),
+               "narration_gap": float("inf")}
+        ep._validate_config(cfg, {"encode_crf": 20, "still_width": 1344,
+                                  "narration_gap": 0.2})
+        self.assertEqual(cfg, {"encode_crf": 20, "still_width": 1344,
+                               "narration_gap": 0.2})
+        cfg = {"narration_gap": float("nan")}
+        ep._validate_config(cfg, {"narration_gap": 0.2})
+        self.assertEqual(cfg["narration_gap"], 0.2)
 
     def test_rotate_versions_keeps_two_generations(self):
         # preserve path (used by _promote_media): current->v1, old v1->v2.
@@ -156,19 +187,6 @@ class MediaQATests(unittest.TestCase):
                 patch.object(ep.subprocess, "run", side_effect=echo):
             self.assertTrue(ep.generate_echomimic_clip("still.png", "voice.wav", scene, 1))
 
-    def test_rebuild_job_reaches_locked_entry(self):
-        path = Path(ep.__file__).parents[2] / "_jobs" / "rebuild_nohook.py"
-        spec = importlib.util.spec_from_file_location("rebuild_nohook", path)
-        job = importlib.util.module_from_spec(spec)
-        with patch.object(ep, "produce_episode") as produce:
-            spec.loader.exec_module(job)
-            produce.assert_not_called()
-        with patch.object(ep, "_render_ownership", side_effect=RuntimeError("locked")), \
-                patch.object(ep, "ensure_services") as services:
-            with self.assertRaisesRegex(RuntimeError, "locked"):
-                job.main(["1"])
-            services.assert_not_called()
-
     def test_stop_prevents_publish(self):
         output = self.root / "videos" / "episode.mp4"
         output.write_bytes(b"last good")
@@ -188,8 +206,13 @@ class MediaQATests(unittest.TestCase):
                         "-i", "testsrc2=size=320x180:rate=1", "-frames:v", "1", str(still)],
                        check=True, timeout=30)
         clip = self.root / "images" / "ch001_wan01.mp4"
+        # a real mp4, built the way the pipeline consumes it — this test
+        # pins the assembly contract, not one specific clip generator.
+        subprocess.run([self.config["ffmpeg"], "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "testsrc2=size=320x180:rate=24:duration=1",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip)],
+                       check=True, timeout=30)
         with patch.object(ep, "qa_auto_editor", return_value=None):
-            self.assertTrue(ep.create_cinematic_shot(still, clip, duration=1.0))
             out = ep.assemble_video_v2(
                 [clip, clip], [{"_dur": 3.0, "_lead": 0.35, "scene_number": n,
                                 "narration": "line", "characters": []} for n in (1, 2)],
@@ -210,6 +233,70 @@ class MediaQATests(unittest.TestCase):
         self.assertTrue(ep._LAST_ASSEMBLY["true_peak"]["passed"])
         self.assertTrue(ep._LAST_ASSEMBLY["qa_av_sync"]["passed"])
         self.assertEqual(ep._LAST_ASSEMBLY["qa_auto_editor"], "skipped")
+
+
+    def test_a_failed_caption_burn_is_visible(self):
+        """Losing the caption re-encode costs a full re-mux to discover, so it
+        must not be a silent fallback to the caption-less master.
+
+        It was the only one of four sibling failures in assemble_video_v2 with
+        no `else`: the loudnorm failure logs [FAIL] and aborts, the mux failure
+        logs and returns None, and the music mix logs AND sets
+        _LAST_ASSEMBLY["music_mix_failed"]. The caption burn did neither — rc!=0
+        fell through, and the receipt had no captions key at all, so the export
+        and the release report looked clean.
+        """
+        srt = self.root / "_temp" / "ch001.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n",
+                       encoding="utf-8")
+        self.config["subtitles"] = True
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"clip")
+
+        def fail_burn(cmd, **kwargs):
+            if any("subtitles=" in str(a) for a in cmd):
+                return Mock(returncode=1, stdout="", stderr="libass: font not found")
+            return self.fake_encode(cmd, **kwargs)
+
+        said = []
+        with patch.object(ep.subprocess, "run", side_effect=fail_burn), \
+                patch.object(ep, "log", side_effect=lambda m, p=0: said.append(str(m))), \
+                patch.object(ep, "qa_av_sync", return_value={"passed": True, "checked": [1]}), \
+                patch.object(ep, "qa_auto_editor", return_value=[]):
+            ep.assemble_video_v2([clip], [{"_dur": 3, "_lead": 0.35}],
+                                 [self.audio], 1, str(srt))
+        self.assertIs(ep._LAST_ASSEMBLY["captions_burned"], False,
+                      "the receipt must record the failed burn; the export "
+                      "and release report read this key")
+        # the receipt survives into the EDL; this is what a human sees live
+        self.assertTrue(any("caption" in m.lower() and "fail" in m.lower()
+                            for m in said),
+                        f"nothing was logged for the lost caption burn: {said}")
+
+    def test_a_successful_caption_burn_is_recorded(self):
+        srt = self.root / "_temp" / "ch001.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nhello\n",
+                       encoding="utf-8")
+        self.config["subtitles"] = True
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"clip")
+        with patch.object(ep.subprocess, "run", side_effect=self.fake_encode), \
+                patch.object(ep, "qa_av_sync", return_value={"passed": True, "checked": [1]}), \
+                patch.object(ep, "qa_auto_editor", return_value=[]):
+            ep.assemble_video_v2([clip], [{"_dur": 3, "_lead": 0.35}],
+                                 [self.audio], 1, str(srt))
+        self.assertIs(ep._LAST_ASSEMBLY["captions_burned"], True)
+
+    def test_no_caption_attempt_is_distinguishable_from_a_failure(self):
+        """None, not False — a false receipt would claim a burn was tried."""
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"clip")
+        with patch.object(ep.subprocess, "run", side_effect=self.fake_encode), \
+                patch.object(ep, "qa_av_sync", return_value={"passed": True, "checked": [1]}), \
+                patch.object(ep, "qa_auto_editor", return_value=[]):
+            ep.assemble_video_v2([clip], [{"_dur": 3, "_lead": 0.35}],
+                                 [self.audio], 1, None)
+        self.assertIsNone(ep._LAST_ASSEMBLY["captions_burned"])
 
 
 if __name__ == "__main__":

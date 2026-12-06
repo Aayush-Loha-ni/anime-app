@@ -8,6 +8,9 @@ import json
 import time
 from pathlib import Path
 
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
+
 
 def load_analytics_log(root):
     """Load analytics_learning_log.json. Returns list of entries."""
@@ -24,16 +27,19 @@ def load_analytics_log(root):
 def save_analytics_log(log, root):
     """Save analytics log."""
     p = Path(root) / "analytics_learning_log.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "w", encoding="utf-8") as f:
-        json.dump(log[-200:], f, indent=2, ensure_ascii=False)
+    # Atomic: this file is the only consumer of the "learning" history. A
+    # truncate-then-dump that dies mid-write left a partial file, and the next
+    # load_analytics_log returned [] silently — so the following append wrote a
+    # 1-row file that overwrote the entire history with no warning anywhere.
+    dump_json_atomic(p, log[-200:], indent=2, ensure_ascii=False)
+    return p
 
 
 def add_entry(root, chapter, impressions=None, ctr=None, avg_view_duration=None,
               retention_30s=None, completion_rate=None, subscribers_gained=None,
               comments_themes=None, manual_lesson=None,
               quality_score=None, episode_seconds=None, scene_count=None,
-              verdict=None):
+              verdict=None, novel=None):
     """Add an analytics entry for a chapter.
 
     The owner-entered YouTube metrics (ctr, completion_rate, ...) are
@@ -46,6 +52,7 @@ def add_entry(root, chapter, impressions=None, ctr=None, avg_view_duration=None,
     log = load_analytics_log(root)
     entry = {
         "chapter": chapter,
+        "novel": novel or "sinners_world",
         "added_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
     }
     if quality_score is not None:

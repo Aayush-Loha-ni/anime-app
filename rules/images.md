@@ -50,9 +50,10 @@
 - Seeds: `image_seed_base + chapter*1000 + scene` — deterministic takes.
   New take = bump `image_seed_base` (1000 → 2000 was take 2).
 - SDXL LoRAs (e.g. Edvyn) are architecture-locked and NEVER attach to the
-  Qwen DiT — the builder logs a skip. Character identity comes from sheet
-  anchors + bible tags. `pose` per scene picks from POSE_PRESETS
-  (stand/walk/run/sit/kneel/reach/look/carry).
+  Qwen DiT — the builder logs a skip. A Qwen-native LoRA DOES attach (it
+  carries `diffusion_model.*` keys). Character identity comes from the
+  bible tags plus the character's LoRA. `pose` per scene picks from
+  POSE_PRESETS (stand/walk/run/sit/kneel/reach/look/carry).
 
 ## Anime DNA (baked into every still prompt)
 
@@ -72,15 +73,29 @@ block bans photoreal/3d/pixar/disney explicitly (drift creeps back).
    and medium. The old blanket full-body rule drew torso-only close-ups
    in 1344×768 (the model fills frame width and pushes the head out).
    The images gate requires every A-still FILE on disk before clips.
-3. **Sheet anchor** (config `sheet_anchor_denoise: 0.7`): character scenes
-   start from the sheet front (cover-cropped to scene aspect) via I2I.
-   Establishing shots (no cast) stay pure T2I. Eye-verified: green eyes
-   carry over, outfits hold.
-4. **Character LoRA (SDXL path only):** convention
-   `models/loras/<key>*.safetensors`, strength 0.7, trigger word
-   auto-appended. Skipped with a log line on the Qwen DiT (identity via
-   sheets + anchor there). Mains only (Edvyn ✓); incidentals live on
-   sheets + anchor.
+3. **Pure T2I, no anchor**: the still path never loads a reference image.
+   The character sheets (and the I2I anchor they fed) were removed — an
+   anchored scene repeated one picture (pHash 0-2 across five scenes) and
+   dragged the sheet's flat backdrop into the scene. Identity is the bible
+   tags plus the character's LoRA, nothing else.
+4. **Character LoRA:** convention `models/loras/<key>*.safetensors`,
+   strength `lora_strength` (0.45), trigger word auto-appended per
+   character (bible `lora_trigger`; the global `qwen_lora_trigger` is the
+   fallback for `qwen_lora_trigger_owner` only). An SDXL LoRA is skipped
+   with a log line on the Qwen DiT. Mains only (Edvyn ✓); incidentals live
+   on their bible tags.
+4b. **A NOVEL OWNS ITS LOOK (2026-11-13).** `novel.json` → `art_direction`
+   REPLACES the shared style's still/motion/negative fragment (it is not a
+   suffix on it) and reaches BOTH the still prompt and the clip prompt, so
+   every episode of a book shares one look. An optional per-novel **style
+   LoRA** (`art_direction.lora`/`lora_strength`/`trigger`) is attached UNDER
+   the character LoRA — Qwen-Image chains LoRAs natively (style → character
+   → sampler), so the face sits on top of the book's look. Train one from the
+   book's own stills (`_jobs/stage_style_dataset.py` then
+   `_jobs/train_style_lora.py`; ~21 min for 400 steps). The whole art
+   direction is in the still cache key, so changing a book's look invalidates
+   that book's stills and nothing else. A style fragment must not name a
+   LOCATION — the per-scene `settings` own that.
 5. **Head-inside-frame gate** (fresh A-stills, cast only): prompt locks
    head + headroom, negatives ban cropped/decapitated heads; VLM
    `face_visibility_check` (regex on explicit head/crop phrases, hair
@@ -95,13 +110,14 @@ block bans photoreal/3d/pixar/disney explicitly (drift creeps back).
 
 ## Limits (do not re-learn)
 
-- Fringe hides faces BY DESIGN (messy parted-left hair). Sheets lock
-  outfit/hair/eye-color; frontal face detail will not come from sheets.
+- Fringe hides faces BY DESIGN (messy parted-left hair). The bible tags
+  lock outfit/hair/eye-color; frontal face detail has to come from the
+  scene prompt.
 - Civitai LoRAs need login (blocked). Impact-Pack detectors score 0 on
   anime — no detector-based refiner will fire.
-- Sheet prompt doctrine: fullbody FIRST as I2I anchor; never say
-  "reference/model sheet" (the image model renders collages); xstack tiling
-  (ffmpeg v9 `tile` takes one input).
+- LoRA training images are STAGED, not generated: captioned PNGs in
+  `dataset/<key>_lora/` (see characters.md). The character sheets that used
+  to supply them are gone.
 - Grade once: `unsharp` lives in the assembly norm stage ONLY. Build-stage
   filters (cinematic/parallax) run fit-only — double sharpening shimmers
   edges into fake motion.

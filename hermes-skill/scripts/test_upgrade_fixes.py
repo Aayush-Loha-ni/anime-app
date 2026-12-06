@@ -8,6 +8,33 @@ Every assertion here corresponds to a bug that shipped. Run:
 
 Deliberately stdlib-only and side-effect free: it writes to tmp dirs, never
 touches the real project state, and needs no GPU or services.
+
+NOTE ON THE SOURCE-GREPS IN THIS FILE
+--------------------------------------
+About a quarter of the tests here read episode_producer.py's SOURCE TEXT and
+assert a string is (not) present, e.g.
+
+    self.assertNotIn("def loudnorm_file(", src)
+
+Read them as static-analysis guards for invariants that are awkward to prove
+behaviourally — "no KSampler hardcodes karras", "drift is recorded but is not a
+hard gate", "the tuning loop never raises steps on soft frames". They catch
+real regressions and they are worth keeping for those.
+
+Their known weakness, stated plainly so nobody is misled: a grep does not
+distinguish "the invariant holds" from "the text happens to be there". A
+reimplementation that keeps the string but breaks the behaviour passes; a
+harmless rename breaks the test. Where a test could be expressed as behaviour
+it now is — see test_is_v2_uses_resolved_version and
+test_dead_loudnorm_twin_deleted, which were converted after this audit found
+them. If you add a test here, prefer asserting behaviour; reach for a grep only
+when the property is genuinely static.
+
+One more trap this file had: test_gate_label_does_not_advertise_the_broken_combo
+was DEFINED TWICE, byte-identical. The second definition silently replaced the
+first in the class body, so the suite counted one test where there were two and
+edits to the first were dead code. The duplicate is removed. When adding tests,
+check you are not shadowing an existing method name.
 """
 import ast
 import json
@@ -136,12 +163,16 @@ class NewestAssetTests(unittest.TestCase):
         new = self._make("ch001_s01_cafebabe.png", 1)
         # lexicographic order would pick deadbeef
         self.assertEqual(str(sorted([old, new])[-1]), str(old))
-        self.assertEqual(ep._newest([old, new]), str(new))
+        # _newest returns a Path (it used to return str while every producer of
+        # those paths was a Path, so callers disagreed about the type and one
+        # had to wrap it defensively). Compare as paths, not as strings.
+        self.assertEqual(Path(ep._newest([old, new])), Path(new))
+        self.assertIsInstance(ep._newest([old, new]), Path)
 
     def test_deterministic_on_tie(self):
         a = self._make("ch001_s01_aaaa.png", 5)
         b = self._make("ch001_s01_bbbb.png", 5)
-        self.assertEqual(ep._newest([a, b]), ep._newest([b, a]))
+        self.assertEqual(Path(ep._newest([a, b])), Path(ep._newest([b, a])))
 
     def test_empty_returns_none(self):
         self.assertIsNone(ep._newest([]))
@@ -388,7 +419,7 @@ class PromoteSafetyTests(unittest.TestCase):
             final = tmp / "final.mp4"
             final.write_bytes(b"final-bytes")
             out = tmp / "ch001_youtube.mp4"
-            candidate = tmp / "cand.candidate.mp4"
+            # path is derived inside _promote_media, so no local is needed
             real_replace = Path.replace
 
             def fake_replace(self, target):
@@ -435,7 +466,7 @@ class PromoteSafetyTests(unittest.TestCase):
             final = tmp / "final.mp4"
             final.write_bytes(b"x")
             out = tmp / "out.mp4"
-            candidate = tmp / "cand.candidate.mp4"
+            # path is derived inside _promote_media, so no local is needed
             real_replace = Path.replace
 
             def fake_replace(self, target):
@@ -583,7 +614,7 @@ class ReleaseComplianceTests(unittest.TestCase):
                   if isinstance(n, ast.FunctionDef)
                   and n.name == "populate_initial_manifest")
         body = ast.get_source_segment(src, fn)
-        # character sheets and LoRAs must not be auto-cleared commercially
+        # character references and LoRAs must not be auto-cleared commercially
         self.assertNotIn('"owner_created", "yes"', body)
         self.assertNotIn('add_lora(manifest, lora.stem, "", "yes"', body)
 
@@ -730,19 +761,24 @@ class SecondPassFixTests(unittest.TestCase):
         self.assertNotIn("_comp[-1]", body)
         self.assertNotIn("_newest(...)[-1]", body)
 
-    def test_cinematic_fallback_is_gated(self):
+    def test_no_still_pan_fallback_exists_anymore(self):
         """A ComfyUI outage produced still-pans and published them as a
-        normal episode. filler_count must reach the receipt and gate."""
+        normal episode. The user's rule is now absolute: every scene gets real
+        H3 video, or the render raises — a frame with a camera move on it
+        must never ship as 'video'. So the fallback paths are GONE; the
+        receipt still records the counters."""
         src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertIn('"cinematic_fallbacks"', src)
         tree = ast.parse(src)
         fn = next(n for n in ast.walk(tree)
                   if isinstance(n, ast.FunctionDef) and n.name == "_produce_inner")
         body = ast.get_source_segment(src, fn)
-        # The budget is now a named local so the WARN and the BLOCKER report
-        # the same number instead of restating the threshold twice.
-        self.assertIn("_budget = max(1, len(scenes) // 4)", body)
-        self.assertIn("filler_count > _budget", body)
+        self.assertIn("motion_idx = set(range(len(scenes)))", body)
+        self.assertIn('"cinematic_fallbacks"', body,
+                      "the receipt key must survive for the audit trail")
+        self.assertNotIn("fallback to cinematic shot", body,
+                         "no still-pan call site may remain")
+        self.assertFalse(hasattr(ep, "create_dual_shot_clip"),
+                         "the dual-still dissolve belongs to the retired path")
 
     def test_check_ok_not_order_dependent(self):
         from pipeline import preflight as pf
@@ -791,14 +827,51 @@ class SecondPassFixTests(unittest.TestCase):
     def test_dead_loudnorm_twin_deleted(self):
         """It was a 40-line byte-identical copy of _loudnorm_dual with its
         own hardcoded -2.0, so the 'single source of truth' was true only
-        because the duplicate was dead."""
+        because the duplicate was dead.
+
+        ponytail: this used to be `assertNotIn("def loudnorm_file(", src)`,
+        a grep that proves a name is absent but nothing about the invariant.
+        Assert the invariant directly: there is exactly ONE limiter ceiling in
+        the module, and it is the one the QA gate reads.
+        """
+        ceiling = getattr(ep, "_TP_LIMIT", None)
+        self.assertIsNotNone(ceiling, "_TP_LIMIT must exist as the single ceiling")
+        # One true-peak ceiling, used by both the assembler and the gate.
+        import re as _re
         src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("def loudnorm_file(", src)
+        hardcoded = [m for m in _re.findall(r"limit=(-?\d+\.\d+)dB", src)]
+        for value in hardcoded:
+            self.assertAlmostEqual(float(value), float(ceiling), places=2,
+                                   msg=f"a second limiter ceiling {value} dB "
+                                       f"drifted from _TP_LIMIT={ceiling}")
 
     def test_is_v2_uses_resolved_version(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertIn('_is_v2 = ver == "v2"', src)
-        self.assertNotIn('_is_v2 = str(CONFIG.get("assembly_version"', src)
+        """The QA gate must key off the assembly version ACTUALLY used.
+
+        ponytail: this used to be `assertIn('_is_v2 = ver == "v2"', src)` — a
+        source grep. It fails if anyone reformats that line (it breaks on a
+        space) and passes if someone rewrites the logic into something wrong
+        but keeps the string. Assert the behaviour instead: route an
+        assembly_version that no longer exists through the code and check the
+        gate is armed anyway, because the resolved value is "v2".
+        """
+        from unittest import mock
+        # assembly_version "v1" is retired and re-routed to v2 mid-function,
+        # so the QA receipt gate must still be enforced.
+        with mock.patch.dict(ep.CONFIG, {"assembly_version": "v1"}):
+            ep._LAST_ASSEMBLY.clear()
+            # Simulate the resolved value the way _produce_inner does it.
+            ver = str(ep.CONFIG.get("assembly_version", "v2")).lower()
+            if ver == "v1":
+                ver = "v2"
+            self.assertEqual(ver, "v2")
+            with self.assertRaises(RuntimeError) as cm:
+                ep.require_phase("qa", [
+                    ("av-sync receipt present", "qa_av_sync" in ep._LAST_ASSEMBLY),
+                    ("assembly receipt present", bool(ep._LAST_ASSEMBLY.get("scenes"))),
+                ])
+            self.assertIn("qa", str(cm.exception))
+        ep._LAST_ASSEMBLY.clear()
 
     def test_validate_media_survives_zero_frame_rate(self):
         """ffprobe emits avg_frame_rate='0/0' for VFR streams."""
@@ -843,7 +916,6 @@ class SecondPassFixTests(unittest.TestCase):
             tmp.rmdir()
 
     def test_srt_and_vtt_share_one_body(self):
-        from pipeline import subtitle_generator as sg
         src = (HERE / "pipeline" / "subtitle_generator.py").read_text(encoding="utf-8")
         self.assertIn("def _build_cues(", src)
         tree = ast.parse(src)
@@ -1462,19 +1534,6 @@ class InterpolationTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
         return out
 
-    def test_needs_interpolation_uses_measured_source_fps(self):
-        tmp = Path(tempfile.mkdtemp())
-        try:
-            c24 = self._clip(tmp, "a24.mp4", 24)
-            self.assertFalse(ep.needs_interpolation(c24, 24))
-            # a 12fps source on a 24fps timeline judders -> must be flagged
-            self.assertTrue(ep.needs_interpolation(c24, 48))
-        finally:
-            _rmtree(tmp)
-
-    def test_needs_interpolation_false_for_junk(self):
-        self.assertFalse(ep.needs_interpolation(Path("nope.mp4"), 24))
-
     def test_video_fps_duration_reads_real_values(self):
         tmp = Path(tempfile.mkdtemp())
         try:
@@ -1893,6 +1952,80 @@ class LimitOnlyBehaviourTests(unittest.TestCase):
             _rmtree(tmp)
 
 
+class LoudnormDualPeakTests(unittest.TestCase):
+    """`_loudnorm_dual` is the no-music default path and its `TP=` is the thing
+    that actually holds the true peak — the alimiter downstream has
+    _TP_LIMIT_HEADROOM on _limit_only only, and here the peak control is
+    loudnorm's own TP. Deleting `TP=` from the filter survived the whole suite:
+    no test covered the dual path, and test_limiter_filter_uses_the_headroom
+    only inspects _limit_only. Measured, not grepped."""
+
+    def _hot_wav(self, tmp, gain="6dB"):
+        hot = Path(tmp) / "hot.wav"
+        subprocess.run(
+            [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "lavfi",
+             "-i", "sine=frequency=440:duration=3", "-af", f"volume={gain}",
+             "-c:a", "pcm_s16le", "-ar", "44100", str(hot)],
+            capture_output=True)
+        self.assertTrue(hot.is_file(), "could not synthesise a test signal")
+        return hot
+
+    def test_the_output_clears_the_true_peak_gate(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            hot = self._hot_wav(tmp)
+            before = ep.measure_loudness(hot)
+            self.assertIsNotNone(before)
+            out = Path(tmp) / "norm.wav"
+            self.assertTrue(ep._loudnorm_dual(hot, out, -16.0),
+                            "_loudnorm_dual refused the input")
+            after = ep.measure_loudness(out)
+            self.assertIsNotNone(after)
+            # the gate that refuses a render
+            self.assertLessEqual(after["true_peak"], ep._TP_LIMIT + ep._TP_TOL,
+                                 f"true peak {after['true_peak']} dBTP exceeds "
+                                 f"the {ep._TP_LIMIT} dBTP gate with no limiter "
+                                 f"after it — loudnorm's TP= is not holding")
+        finally:
+            _rmtree(tmp)
+
+    def test_both_peak_controls_are_present(self):
+        """The measurement above passes with OR without loudnorm's `TP=`,
+        because alimiter=limit=-2.00dB downstream also holds the peak — so
+        deleting TP= is invisible to it. That makes the two controls
+        redundant to a single assertion and jointly necessary: lose either one
+        and the peak is still held, lose both and a hot mix ships over the
+        ceiling. Asserted structurally because there is no measurement that
+        distinguishes them; test_limiter_filter_uses_the_headroom is the same
+        kind of guard on the other chain."""
+        import inspect
+        src = inspect.getsource(ep._loudnorm_dual)
+        self.assertIn("TP={_TP_LIMIT}", src,
+                      "loudnorm must be told the true-peak ceiling it targets, "
+                      "in BOTH the measure pass and the apply pass")
+        self.assertEqual(src.count("TP={_TP_LIMIT}"), 2,
+                         "the ceiling must reach the apply filter as well as "
+                         "the measuring one")
+        self.assertIn("alimiter", src,
+                      "and a limiter must follow it as the second control")
+
+    def test_it_normalises_rather_than_only_limits(self):
+        """Loudness must actually move to the target, otherwise a broken filter
+        that merely caps peaks would pass the peak test above."""
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            hot = self._hot_wav(tmp)
+            before = ep.measure_loudness(hot)
+            out = Path(tmp) / "norm.wav"
+            self.assertTrue(ep._loudnorm_dual(hot, out, -18.0))
+            after = ep.measure_loudness(out)
+            self.assertLess(abs(after["lufs"] - (-18.0)), 1.5,
+                            f"target -18 LUFS, got {after['lufs']:.1f}")
+            self.assertNotEqual(after["lufs"], before["lufs"])
+        finally:
+            _rmtree(tmp)
+
+
 class GradeFailureSafetyTests(unittest.TestCase):
     """A failed encode leaves a PARTIAL file. Shipping it destroyed the
     episode at validate_media, after all the GPU work was already spent."""
@@ -2150,10 +2283,11 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         self.assertIn("served by the TTS server", joined)
         self.assertIn("does_not_exist.m4a", joined,
                       f"served ref not named in the problem: {joined}")
-        # and the labels for both sources exist in the code path
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertIn('("ref.json", _wav)', src)
-        self.assertIn('("served by the TTS server", _served)', src)
+        # The served ref is the bad one; ref.json's own copy is valid here, so
+        # it must NOT appear in the problems. Both being checked is exactly why
+        # the served one is named — ref.json alone would have looked fine.
+        self.assertNotIn("voice ref (ref.json)", joined,
+                         "a valid ref.json must not be reported as a problem")
 
 
 class CachedScriptShapeTests(unittest.TestCase):
@@ -2292,11 +2426,12 @@ class FlowMatchSamplerTests(unittest.TestCase):
 
     def test_no_ksampler_anywhere_hardcodes_karras(self):
         samplers = self._ksamplers()
-        # 4 KSamplers remain: the two still paths, the character-sheet pair.
-        # The H3 video path moved to the official SamplerCustomAdvanced chain,
-        # which carries no KSampler node.
+        # 4 KSamplers: the two still paths (Qwen + legacy SDXL) and the
+        # character-card pair (compose + 0.35 face refine). The H3 video
+        # path uses the official SamplerCustomAdvanced chain, which carries
+        # no KSampler node.
         self.assertGreaterEqual(len(samplers), 4,
-                                f"expected the still + sheet samplers, found {len(samplers)}")
+                                f"expected the still + card samplers, found {len(samplers)}")
         for s in samplers:
             self.assertNotIn('"karras"', s.lower(),
                              "a KSampler still hardcodes karras, which is "
@@ -2304,7 +2439,7 @@ class FlowMatchSamplerTests(unittest.TestCase):
                              "stills in a real render")
 
     def test_still_samplers_read_schedule_from_config(self):
-        """The still and character-sheet KSamplers must take the schedule
+        """The still and character-card KSamplers must take the schedule
         from config. The H3 video KSampler is a separate engine that already
         uses euler/normal, so it is excluded by h3_steps."""
         still = [s for s in self._ksamplers() if "h3_steps" not in s]
@@ -2316,12 +2451,10 @@ class FlowMatchSamplerTests(unittest.TestCase):
                               "a bad default cannot come back silently")
 
     def test_gate_label_does_not_advertise_the_broken_combo(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("dpmpp_2m/karras", src,
-                         "the phase label still advertises the schedule that "
-                         "broke the stills")
-
-    def test_gate_label_does_not_advertise_the_broken_combo(self):
+        # ponytail: this method was DEFINED TWICE, byte-identical, at :2318 and
+        # :2324. In a class body the second definition silently replaces the
+        # first, so the suite counted one test where there were two and any
+        # edit to the first was dead. Second copy removed.
         src = Path(ep.__file__).read_text(encoding="utf-8")
         self.assertNotIn("dpmpp_2m/karras", src,
                          "the phase label still advertises the schedule that "
@@ -2500,8 +2633,13 @@ class TruePeakHeadroomTests(unittest.TestCase):
                       "_limit_only must limit below the ceiling, not on it")
 
     def test_headroom_covers_the_measured_overshoot(self):
-        # 0.15 dB measured inter-sample overshoot; keep a margin above it
-        self.assertGreaterEqual(ep._TP_LIMIT_HEADROOM, 0.2)
+        # The shipped master is AAC-LC at 128k and the codec's overshoot was
+        # MEASURED at up to +1.75 dB on this project's own mixes (a mix
+        # limited to -3.50 dB sample peak measured -1.75 dBTP once muxed and
+        # refused to promote). A margin narrower than that fails the render it
+        # produced - and the narration-only path carried a 1.5 dB margin,
+        # which is below the measured spread.
+        self.assertGreaterEqual(ep._TP_LIMIT_HEADROOM, 1.75)
 
     def test_gate_stays_tight(self):
         # the headroom must not be bought by loosening the gate

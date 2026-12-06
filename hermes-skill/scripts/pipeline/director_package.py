@@ -12,6 +12,9 @@ from pathlib import Path
 
 from pipeline.schemas import validate_director_package
 
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
+
 
 def _llm_generate(prompt, llm_chat_fn, timeout=900, temperature=0.3,
                   max_tokens=8192):
@@ -41,6 +44,81 @@ def _llm_generate(prompt, llm_chat_fn, timeout=900, temperature=0.3,
             except json.JSONDecodeError:
                 pass
     return None
+
+
+# Rotation pools + keyword nudges for the deterministic fallback package.
+_FB_ANGLES = ("eye-level", "low", "over-shoulder", "high", "dutch",
+              "side-profile", "top-down")
+_FB_MOVES = ("static", "push-in", "pan-right", "tracking", "pull-out",
+             "handheld", "pan-left")
+_FB_FX = ("warm gaslamp key", "drifting fog", "rim light", "candle flicker",
+          "cold blue rim", "firelight glow", "volumetric light shafts",
+          "silhouette against moon", "steam haze")
+_FB_NUDGE = (
+    ("push-in", ("realiz", "understand", "sudden", "shock", "stare")),
+    ("tracking", ("walk", "approach", "follow", "enter", "leave")),
+    ("pull-out", ("reveal", "wide", "landscape", "city", "room")),
+    ("handheld", ("panic", "fear", "chaos", "struggle", "run")),
+    ("rim light", ("god", "deity", "divine", "holy", "angel", "sun god")),
+    ("drifting fog", ("fog", "mist", "mist", "shadow", "dark")),
+    ("firelight glow", ("candle", "fire", "lamp", "warm", "hearth")),
+    ("cold blue rim", ("cold", "moon", "night", "dread", "ominous")),
+)
+
+
+def _fb_pick(i, pool, narration):
+    low = narration.lower()
+    for value, keys in _FB_NUDGE:
+        if value in pool and any(k in low for k in keys):
+            return value
+    return pool[i % len(pool)]
+
+
+def _deterministic_package(chapter_text, chapter_num, scenes):
+    """Build a schema-valid director package when the LLM answer is unusable."""
+    plan = []
+    for i, s in enumerate(scenes or []):
+        nar = (s.get("narration") or s.get("dialogue") or "").strip()
+        plan.append({
+            "scene_number": s.get("scene_number", i + 1),
+            "purpose": "HOOK" if i == 0 else ("CLIMAX" if i == len(scenes) - 1 else "TURN"),
+            "conflict_or_change": nar[:120] or "beat advances",
+            "focal_character": s.get("focal_character") or (
+                (s.get("characters") or [None])[0] or ""),
+            "location": s.get("location") or "",
+            "time_of_day": s.get("time_of_day") or "night",
+            "narration_or_dialogue": "narration",
+            "visual_motif": s.get("visual_motif") or "shadow and light",
+            "narration_visuals": " ".join(nar.split()[:24]) or "character in scene",
+            "intended_shot_type": s.get("shot_size") or "medium",
+            "camera_angle": _fb_pick(i, _FB_ANGLES, nar),
+            "camera_movement": _fb_pick(i, _FB_MOVES, nar),
+            "effects": _fb_pick(i, _FB_FX, nar),
+            "target_duration": str(round(float(s.get("_dur", 10) or 10))),
+        })
+    pkg = {
+        "episode_promise": "The chapter's essential beats, directed shot by shot.",
+        "target_audience": "Fans of dark fantasy anime",
+        "target_emotion": "Tension and wonder",
+        "cold_open_hook": {"description": "Opening beat", "duration_range": "0-15s",
+                           "visual": "the first scene's focal subject",
+                           "audio_cue": "low ominous drone"},
+        "central_dramatic_question": "What happens next in the chapter?",
+        "midpoint_reversal": "The stakes shift at the midpoint.",
+        "climax": "The final beat resolves the tension.",
+        "ending": "Cliffhanger into the next chapter.",
+        "beat_sheet": [{"beat_number": i + 1, "description": p["conflict_or_change"],
+                        "source_chapter_ref": f"ch{chapter_num}"}
+                       for i, p in enumerate(plan)],
+        "scene_plan": plan,
+        "shot_budget": {"total_shots": len(plan), "shot_type_limits": {},
+                        "composition_rules": "no consecutive duplicate compositions",
+                        "max_consecutive_same_type": 2, "max_same_location": 5},
+        "continuity_ledger": {"character_states": {}, "unresolved_promises": [],
+                              "prohibited_contradictions": []},
+        "source_chapter": chapter_num,
+    }
+    return pkg, []
 
 
 def generate_director_package(chapter_text, chapter_num, scenes,
@@ -109,11 +187,19 @@ Return ONLY a valid JSON object with these keys:
       "time_of_day": "when",
       "narration_or_dialogue": "narration|dialogue|both",
       "visual_motif": "recurring visual element",
+      "narration_visuals": "physical action the voice describes",
       "intended_shot_type": "close-up|medium|wide|extreme-wide",
+      "camera_angle": "eye-level|low|high|dutch|over-shoulder|top-down|side-profile",
       "camera_movement": "push-in|pull-out|pan-left|pan-right|tracking|handheld|static",
+      "effects": "short effect, e.g. rim light|drifting fog|firelight glow|cold blue rim",
+      "lens": "e.g. 35mm wide-angle, deep focus | 85mm portrait, compressed perspective",
+      "lighting": "e.g. warm gaslamp key with deep chiaroscuro shadows | hard high-contrast key",
       "target_duration": "seconds"
     }}
   ],
+  "camera_move_diversity": "no single camera_movement may be used in more than 30% of scenes",
+  "clip_uniqueness": "NO two scenes may share the same (camera_angle, camera_movement, effects) combination. Vary all three every scene so no clip in the episode looks like another.",
+  "narration_driven_visuals": "MUST-HAVE for every scene. Each clip must ACT OUT its narration line: image_prompt, narration_visuals, camera_angle, camera_movement and effects must all be chosen to match what the voice says and how it feels - the visible action for most of the shot, not just a mood or a static portrait. camera_angle/movement/effects are REQUIRED on every scene_plan item and must serve the narration, not be arbitrary.",
   "shot_budget": {{
     "total_shots": {len(scenes)},
     "shot_type_limits": {{"close-up": "max 30%", "wide": "min 20%", "medium": "max 40%"}},
@@ -134,11 +220,17 @@ RULES:
 - Scene plan must cover ALL scenes from the breakdown.
 - Shot budget must ban consecutive duplicate compositions.
 - Continuity ledger tracks character state, wardrobe, injuries, props, relationships.
+- For EVERY scene, camera_angle/camera_movement/effects/narration_visuals are REQUIRED and MUST match the narration: angle for the beat (low=power, over-shoulder=confrontation, top-down=isolation, dutch=unease), movement for the action (push-in=realization, tracking=movement, pull-out=reveal, handheld=panic, static=stillness), effects for the mood (rim=divinity, fog=mystery, firelight=warmth, cold rim=dread). No two scenes share the same (angle, movement, effects) combo.
 - Return ONLY the JSON object, no prose."""
 
     pkg = _llm_generate(prompt, llm_chat_fn, timeout=900, temperature=0.3)
     if pkg is None:
-        return None, ["LLM returned unparseable director package"]
+        # Owner rule 2026-11-25: camera angle/movement/effects are MUST-HAVE.
+        # An intermittent LLM parse failure must never drop them, so build a
+        # valid package deterministically from the scenes instead of rendering
+        # script-only. Values rotate from fixed pools and are nudged by the
+        # narration's keywords so they still serve the beat.
+        return _deterministic_package(chapter_text, chapter_num, scenes)
 
     errors = validate_director_package(pkg)
     if errors:
@@ -181,8 +273,11 @@ def save_director_package(pkg, scenes_dir, chapter_num, force=False):
     if json_path.exists() and not force:
         return json_path, md_path, False
 
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(pkg, f, indent=2, ensure_ascii=False)
+    # Atomic: load_director_package returns None on a parse error, so a torn
+    # write made the whole package silently disappear and get regenerated from
+    # scratch next render — losing exactly the manual edits the "never overwrite
+    # manual edits" contract above exists to protect.
+    dump_json_atomic(json_path, pkg, indent=2, ensure_ascii=False)
 
     md = _director_to_markdown(pkg, chapter_num)
     with open(md_path, "w", encoding="utf-8") as f:

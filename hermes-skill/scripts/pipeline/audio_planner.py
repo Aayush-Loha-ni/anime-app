@@ -6,8 +6,10 @@ for each scene. Ties every asset to the rights manifest.
 """
 
 import json
-import time
 from pathlib import Path
+
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
 
 
 def generate_audio_plan(scenes, chapter_num, music_dir=None, sfx_dir=None):
@@ -67,7 +69,11 @@ def generate_audio_plan(scenes, chapter_num, music_dir=None, sfx_dir=None):
 
     for i, scene in enumerate(scenes):
         num = scene.get("scene_number", i + 1)
-        mood = scene.get("mood", "neutral").lower()
+        # `or` not `.get(k, default)`: that default covers a MISSING key, not a null
+        # one, and scenes/*.json is hand-edited — `mood: None` raised
+        # AttributeError on `.lower()`. Sibling modules (beat_planner,
+        # script_reviewer) already used the tolerant form.
+        mood = (scene.get("mood") or "neutral").lower()
         shot = scene.get("shot_size", "")
         has_characters = bool(scene.get("characters"))
         has_narration = bool(scene.get("narration") or scene.get("dialogue"))
@@ -124,8 +130,7 @@ def save_audio_plan(plan, chapter_num, scenes_dir):
     scenes_dir = Path(scenes_dir)
     scenes_dir.mkdir(parents=True, exist_ok=True)
     path = scenes_dir / f"ch{chapter_num:03d}_audio_plan.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(plan, f, indent=2, ensure_ascii=False)
+    dump_json_atomic(path, plan, indent=2, ensure_ascii=False)
     return path
 
 

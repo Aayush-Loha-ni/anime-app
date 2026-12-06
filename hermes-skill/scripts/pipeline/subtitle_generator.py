@@ -5,7 +5,6 @@ Generates subtitle files with speaker labels for dialogue.
 Preserves existing ASS generation, adds SRT/VTT export.
 """
 
-import re
 from pathlib import Path
 
 
@@ -91,7 +90,14 @@ def _build_cues(scenes, ts_fn, header=()):
         # assembly mixes that audio in this slot.
         is_dialogue = bool(dialogue)
         text = dialogue or narration
-        speaker = f"[{characters[0]}] " if (is_dialogue and characters) else ""
+        # Only label the speaker when the scene has exactly ONE character. With three
+        # on screen, `characters[0]` is a guess: a scene where only the second
+        # character speaks was captioned `[Kael] "I never said that."` —
+        # attributed to the wrong person, in the shipped subtitle track. There
+        # is no speaker field in the scene schema, so an ambiguous scene gets
+        # no label rather than a confident wrong one.
+        speaker = (f"[{characters[0]}] "
+                   if (is_dialogue and len(characters) == 1) else "")
 
         text = text.strip('"').strip("'")
         if not text:

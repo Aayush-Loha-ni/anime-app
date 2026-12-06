@@ -7,7 +7,6 @@ disclosure checklist, thumbnail concepts, and credit note.
 
 import hashlib
 import json
-import time
 from pathlib import Path
 
 
@@ -23,20 +22,58 @@ def _file_sha256(path):
         return ""
 
 
-def generate_metadata(chapter_num, scenes, director_package=None):
-    """Generate title options, description, chapters, tags from episode content."""
-    narration_words = []
-    for s in scenes:
-        text = s.get("narration") or s.get("dialogue") or ""
-        narration_words.extend(text.split())
+def music_license_state(rights_manifest):
+    """Derive the music-licence claim from the manifest. Never assert it.
 
-    avg_mood = max(set(s.get("mood", "neutral") for s in scenes),
-                   key=lambda m: sum(1 for s in scenes if s.get("mood") == m))
+    Returns one of not_used | verified | unverified, using exactly the rule
+    disclosure.json already used. Both callers go through here so the copy a
+    viewer reads and the compliance document cannot disagree.
+    """
+    music = (rights_manifest or {}).get("music") or []
+    if not isinstance(music, list) or not music:
+        return "not_used"
+    licenses = {str(m.get("commercial_use", "unknown")).lower()
+                for m in music if isinstance(m, dict)}
+    # ponytail: an empty set is a subset of ANY set, so a manifest whose rows
+    # are all non-dicts filtered `licenses` down to set() and
+    # `set() <= {"yes","original"}` returned True — auto-signing "verified"
+    # from a manifest that verified nothing, which is the exact failure this
+    # function exists to prevent. Verified: music=["oops"] -> verified.
+    if not licenses:
+        return "unverified"
+    return "verified" if licenses <= {"yes", "original"} else "unverified"
+
+
+def _hashtag(name):
+    """#Sinner's World -> #SinnersWorld (YouTube hashtags are alphanumeric)."""
+    return "#" + "".join(ch for ch in str(name or "") if ch.isalnum())
+
+
+def generate_metadata(chapter_num, scenes, director_package=None,
+                      rights_manifest=None, series_name=None):
+    """Generate title options, description, chapters, tags from episode content.
+
+    rights_manifest is used for exactly one thing: the music credit line. The
+    previous version hardcoded "Music: Licensed/Fesliyan Studios (see credits
+    below)" for every episode — a licence claim nothing verified, pointing at a
+    credits section the function never emitted, and in direct contradiction of
+    rules/assembly.md ("Do not automatically assert Fesliyan licensing") while
+    rights_manifest.json still carries "Needs owner verification".
+    """
+    scenes = scenes or []
+    series_name = (series_name or (director_package or {}).get("series_name")
+                   or "Sinner's World")
+
+    moods = [s.get("mood") or "neutral" for s in scenes if isinstance(s, dict)]
+    # max() on an empty iterable used to raise ValueError, which the caller's
+    # bare `except Exception` turned into "Release package failed" — a
+    # half-written package directory and no metadata at all.
+    avg_mood = (max(sorted(set(moods)), key=moods.count) if moods else "neutral")
 
     title_options = [
-        f"Chapter {chapter_num} — Sinner's World",
-        f"The Truth Revealed | Sinner's World Ep {chapter_num}",
-        f"What He Found Changed Everything | Sinner's World Ch {chapter_num}",
+        f"Chapter {chapter_num} — {series_name}",
+        f"The Truth Revealed | {series_name} Ep {chapter_num}",
+        f"What He Found Changed Everything | {series_name} Ch {chapter_num}",
     ]
 
     if director_package:
@@ -45,7 +82,7 @@ def generate_metadata(chapter_num, scenes, director_package=None):
             title_options.insert(0, promise[:80])
 
     description_parts = [
-        f"Sinner's World — Chapter {chapter_num}",
+        f"{series_name} — Chapter {chapter_num}",
         "",
     ]
     if director_package:
@@ -59,14 +96,35 @@ def generate_metadata(chapter_num, scenes, director_package=None):
         "- Novel: Original work by the channel owner",
         "- Animation: AI-generated with Qwen-Image-2.1 + MiniMax H3",
         "- Voice: Owner's own voice clone (Qwen3-TTS)",
-        "- Music: Licensed/Fesliyan Studios (see credits below)",
-        "",
-        "#Anime #OriginalAnimation #SinnerWorld",
     ])
 
+    # Credits: derived, and it always emits the section it refers to.
+    state = music_license_state(rights_manifest)
+    music_rows = [m for m in ((rights_manifest or {}).get("music") or [])
+                  if isinstance(m, dict)]
+    if state == "verified":
+        description_parts.append(
+            "- Music: Licensed / cleared for commercial use (see Credits)")
+    elif state == "unverified":
+        description_parts.append(
+            "- Music: USED — licence NOT YET VERIFIED. Do not publish until "
+            "confirmed; see disclosure.json")
+    else:
+        description_parts.append("- Music: none used in this episode")
+
+    description_parts += ["", f"#Anime #OriginalAnimation {_hashtag(series_name)}", "", "Credits"]
+    if state == "verified" and music_rows:
+        for m in music_rows:
+            who = m.get("source") or m.get("asset_id") or "music bed"
+            note = m.get("license_note") or m.get("license") or ""
+            description_parts.append(f"- Music: {who}" + (f" ({note})" if note else ""))
+    else:
+        description_parts.append(
+            "- Music: see disclosure.json in the release package for the "
+            "licence status of every audio asset used.")
+
     chapters = []
-    cumulative = 0.0
-    cumulative = 0.0  # hook disabled by default
+    cumulative = 0.0   # no hook: the timeline starts at the first scene
     for s in scenes:
         dur = float(s.get("_cap_dur", s.get("_dur", 5)))
         num = s.get("scene_number", 0)
@@ -76,7 +134,7 @@ def generate_metadata(chapter_num, scenes, director_package=None):
         cumulative += dur
 
     tags = [
-        "anime", "original animation", "sinner's world", "dark fantasy",
+        "anime", "original animation", series_name.lower(), "dark fantasy",
         "gothic anime", "ai animation", "animated series",
     ]
     if avg_mood:
@@ -197,16 +255,19 @@ def _screen_prompts(scenes):
 
 def build_release_package(chapter_num, output_path, scenes,
                           director_package=None, release_report=None,
-                          rights_manifest=None, srt_path=None, vtt_path=None):
+                          rights_manifest=None, srt_path=None, vtt_path=None,
+                          series_name=None):
     """Assemble the complete release package directory.
 
     Returns the package dict.
     """
     output_path = Path(output_path)
-    pkg_dir = output_path.parent / f"release_package" / f"ch{chapter_num:03d}"
+    pkg_dir = output_path.parent / "release_package" / f"ch{chapter_num:03d}"
     pkg_dir.mkdir(parents=True, exist_ok=True)
 
-    metadata = generate_metadata(chapter_num, scenes, director_package)
+    metadata = generate_metadata(chapter_num, scenes, director_package,
+                             rights_manifest=rights_manifest,
+                             series_name=series_name)
     # Disclosure is derived, not asserted. The old call hardcoded
     # has_music=False and left music_license "unverified" no matter what,
     # which auto-signed the compliance document with statements that could
@@ -215,15 +276,10 @@ def build_release_package(chapter_num, output_path, scenes,
     _voice_ok = bool((rights_manifest or {}).get("voice", {}).get("reference_file_hash")
                      or (rights_manifest or {}).get("voice", {}).get("owner_confirmation"))
     _music = (rights_manifest or {}).get("music") or []
-    _music_present = bool(_music)
-    _music_licenses = {str(m.get("commercial_use", "unknown")).lower() for m in _music
-                       if isinstance(m, dict)}
-    if not _music_present:
-        _music_license = "not_used"
-    elif _music_licenses <= {"yes", "original"}:
-        _music_license = "verified"
-    else:
-        _music_license = "unverified"
+    _music_present = bool(_music) if isinstance(_music, list) else False
+    # Same function the description text uses — one rule, two call sites, so
+    # the viewer-facing copy and the compliance file can never disagree.
+    _music_license = music_license_state(rights_manifest)
     disclosure = generate_disclosure_checklist(
         has_voice_clone=_voice_ok,
         # This pipeline always renders AI video and AI stills; the only
@@ -235,7 +291,8 @@ def build_release_package(chapter_num, output_path, scenes,
 
     video_sha = _file_sha256(output_path) if output_path.exists() else ""
 
-    series_name = (director_package or {}).get("series_name") or "Sinner's World"
+    series_name = (series_name or (director_package or {}).get("series_name")
+                   or "Sinner's World")
     # ponytail: screen the prompts, or don't claim the result. The old note
     # asserted "no living persons, studios, or existing franchises were
     # imitated" unconditionally while check_safety / check_prompt_rights had
@@ -293,11 +350,17 @@ def build_release_package(chapter_num, output_path, scenes,
 
     pkg = {
         "chapter": chapter_num,
-        "video_path": str(output_path),
+        # Point at the COPY that ships with the package. The old value was the
+        # absolute source path in videos/, so a consumer resolving it relative
+        # to the package directory got a file that was not there. Keep the
+        # original location too — it is genuinely useful for provenance.
+        "video_path": str(pkg_dir / output_path.name) if output_path.exists()
+                       else str(output_path),
+        "source_video": str(output_path),
         "video_sha256": video_sha,
         "subtitles": {
-            "srt": str(srt_path) if srt_path else None,
-            "vtt": str(vtt_path) if vtt_path else None,
+            "srt": str(pkg_dir / Path(srt_path).name) if srt_path else None,
+            "vtt": str(pkg_dir / Path(vtt_path).name) if vtt_path else None,
         },
         "metadata": metadata,
         "disclosure_checklist": disclosure,

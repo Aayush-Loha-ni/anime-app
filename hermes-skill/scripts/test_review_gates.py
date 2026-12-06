@@ -40,18 +40,6 @@ class ReviewGateTests(unittest.TestCase):
                     "-pix_fmt", "yuv420p", "-c:v", "libx264", str(p))
         return p
 
-    def test_sheet_missing_tiny_corrupt_rejected(self):
-        self.assertFalse(ep.qa_sheet_file(self.root / "nope.png"))
-        tiny = self.root / "tiny.png"
-        tiny.write_bytes(b"\x89PNG" + b"\x00" * 100)
-        self.assertFalse(ep.qa_sheet_file(tiny))
-        corrupt = self.root / "corrupt.png"
-        corrupt.write_bytes(b"\x00" * 20000)
-        self.assertFalse(ep.qa_sheet_file(corrupt))
-
-    def test_sheet_good_accepted(self):
-        self.assertTrue(ep.qa_sheet_file(self._png()))
-
     def test_clip_missing_rejected(self):
         ok, _ = ep.qa_clip_file(self.root / "nope.mp4")
         self.assertFalse(ok)

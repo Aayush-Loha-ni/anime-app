@@ -6,14 +6,16 @@ character continuity, and emotional arc.
 """
 from __future__ import annotations
 
-import json
-import os
-import tempfile
+import logging
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from pipeline.viral_narration import score_narration
+
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -64,7 +66,8 @@ ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
 def review_script(scenes: list[dict], chapter_num: int = 0,
                   known_characters: set[str] | None = None,
-                  persist: bool = False) -> ReviewResult:
+                  persist: bool = False,
+                  scenes_dir: str | Path | None = None) -> ReviewResult:
     """Review a scene array for quality issues. Returns issues + auto-fixes."""
     issues: list[ReviewIssue] = []
     auto_fixes: list[dict] = []
@@ -172,18 +175,19 @@ def review_script(scenes: list[dict], chapter_num: int = 0,
                                       "Add to characters.json or check spelling"))
 
     if persist and auto_fixes:
-        target = ROOT / "scenes" / f"ch{chapter_num:03d}.json"
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
-                                             suffix=".tmp", delete=False) as output:
-                temporary = Path(output.name)
-                json.dump(scenes, output, indent=2, ensure_ascii=False)
-                output.write("\n")
-            os.replace(temporary, target)
-        finally:
-            if temporary is not None:
-                temporary.unlink(missing_ok=True)
+        base = Path(scenes_dir) if scenes_dir else (
+            ROOT / "novels" / "Sinner's World" / "scenes" if
+            (ROOT / "novels" / "Sinner's World" / "scenes").is_dir()
+            else ROOT / "scenes")
+        target = base / f"ch{chapter_num:03d}.json"
+        # mkdir first. NamedTemporaryFile(dir=target.parent) raises
+        # FileNotFoundError when scenes/ does not exist, and the old try had a
+        # finally but no except — so a fresh project (or a deleted scenes/)
+        # turned a dashboard "review" click into a 500 instead of a review.
+        # A genuine write failure still propagates: rules/00_overview.md says
+        # fail loud, and swallowing it would claim the auto-fixes were saved.
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dump_json_atomic(target, scenes, indent=2, ensure_ascii=False)
 
     # --- Viral retention pass (deterministic, no LLM) ---
     # ponytail: warning/info only — this drags the score, never flips validity.
@@ -217,6 +221,6 @@ def review_script(scenes: list[dict], chapter_num: int = 0,
 
 def auto_repair(scenes: list[dict], chapter_num: int = 0) -> list[dict]:
     """Run review + auto-fix pass. Returns repaired scenes."""
-    result = review_script(scenes, chapter_num)
+    review_script(scenes, chapter_num)
     # Auto-fixes are already applied in-place by review_script
     return scenes

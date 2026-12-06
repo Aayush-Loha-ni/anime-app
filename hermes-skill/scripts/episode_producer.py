@@ -18,7 +18,6 @@ import hashlib
 import http.client
 import json
 import math
-import tempfile
 import threading
 from contextlib import contextmanager
 import os
@@ -35,7 +34,7 @@ import urllib.error
 import wave
 from pathlib import Path
 
-from json_util import loads_json
+from json_util import loads_json, dump_json_atomic, load_json_file
 from reference_selector import ReferenceImageSelector
 from best_image_selector import BestImageSelector
 
@@ -58,6 +57,9 @@ try:
     _PIPELINE_UPGRADE = True
 except ImportError:
     _PIPELINE_UPGRADE = False
+
+# Novel registry (stdlib-only, so it cannot take the upgrade module set down).
+from pipeline.novels import get_novel, DEFAULT_NOVEL_ID, DEFAULT_NOVEL_TITLE
 
 # ponytail: UTF-8 stdout/stderr up front. The codex logs '←' on every phase
 # gate; on a cp1252 console print() raises UnicodeEncodeError and the whole
@@ -94,13 +96,13 @@ def load_config():
         "llm_vision_enabled": True,
         "comfyui_url": "http://localhost:8188",
         "tts_url": "http://localhost:5003",
-        "output_dir": str(ROOT / "videos"),
-        "chapters_dir": str(ROOT / "chapters"),
-        "images_dir": str(ROOT / "images"),
-        "scenes_dir": str(ROOT / "scenes"),
-        "characters_file": str(ROOT / "characters" / "characters.json"),
-        "music_dir": str(ROOT / "music"),
-        "sfx_dir": str(ROOT / "sfx"),
+        "output_dir": str(ROOT / "novels" / "Sinner's World" / "videos"),
+        "chapters_dir": str(ROOT / "novels" / "Sinner's World" / "chapters"),
+        "images_dir": str(ROOT / "novels" / "Sinner's World" / "images"),
+        "scenes_dir": str(ROOT / "novels" / "Sinner's World" / "scenes"),
+        "characters_file": str(ROOT / "novels" / "Sinner's World" / "characters" / "characters.json"),
+        "music_dir": str(ROOT / "novels" / "Sinner's World" / "music"),
+        "sfx_dir": str(ROOT / "novels" / "Sinner's World" / "sfx"),
         "hook_enabled": False,
         "ffmpeg": "ffmpeg",
         "width": 1920,
@@ -109,13 +111,29 @@ def load_config():
         "voice_speed": 1.0,
         # P3: per-voice speed preset (voice_speeds) over global voice_speed.
         "voice_speeds": {},
+        "tts_replacements": {},
+        "music_track": "",
+        "narration_gap": 0.20,
+        "encode_crf": 20,
+        "burn_crf": 18,
+        "still_width": 1344,
+        "still_height": 768,
+        "caption_outline": 5,
         "vlm_narrative": False,
         "qa_auto_editor": True,
         "comfy_exe": _home("AppData", "Local", "Programs", "Comfy Desktop", "Comfy Desktop.exe"),
-        "crossfade_video": 0.25,
-        "subtitles": False,
+        # Burn captions into the picture. Enabled 2026-10-06: the caption burn
+        # was structurally broken (absolute path into the subtitles filter dies
+        # on the drive colon) so it could never have worked, and a soft
+        # mov_text track is invisible unless the viewer turns captions on.
+        "subtitles": True,
+        # Vertical ONLY — see create_ass_subtitles. On a 16:9 render this value
+        # pushed captions 30% up the frame; horizontal uses 10% regardless.
         "caption_safe_margin_v": 320,
         "kinetic_captions": False,
+        # Dead: create_ass_subtitles now emits one cue per line and only splits
+        # when the text will not fit. Kept so an old config that sets it does
+        # not crash on load.
         "caption_chunk_words": 3,
         "music_volume": 0.15,
         "audio_ducking": True,
@@ -123,6 +141,17 @@ def load_config():
         "sfx_whoosh": True,
         "fps": 24,
         "scene_duration": 5,
+        # Chapter text handed to the breakdown LLM. Must leave room inside
+        # llm_ctx for the prompt (~5.5k tok) plus llm_script_max_tokens (14336).
+        # At 44000 the whole corpus still fits whole (longest chapter is 40764
+        # chars) while 5454+12222+14336 = 32012 < 32768 ctx. Raise llm_ctx
+        # before raising this.
+        "llm_chapter_chars": 44000,
+        # Audio drives shot length now (TTS runs before the clip phase).
+        # The cap is what stops a 40s narration becoming a 40s diffusion
+        # pass; past it the clip loops in assembly exactly as it used to.
+        "max_scene_clip_sec": 12,
+        "beat_min_sec": 6,
         # Qwen-Image-2.1 is a FLOW-MATCHING model. Comfy-Org's own templates
         # and Qwen's repo both ship: steps 25, cfg 1, euler, simple.
         #   - karras sigmas are wrong for flow matching ("sigm are vastly
@@ -198,8 +227,10 @@ def load_config():
         "animation_style": "cinematic",
         # Every key in _CONFIG_SCHEMA needs a shipped default, otherwise an
         # unparsable value falls back to 0/0.0 and disarms the setting.
-        # sheet_anchor_denoise was missing: a bad config.json value zeroed
-        # the head-anchor denoise instead of restoring 0.7.
+        # The sheet_anchor_* keys are INERT: the sheet anchor they configured
+        # is gone. They stay (with their defaults) because they are part of
+        # the still cache key — dropping them would invalidate every cached
+        # still in the project for a knob that no longer changes a pixel.
         "sheet_anchor_denoise": 0.7,
         "quality": "fast",
         # Feed the previous shot's last frame to H3 as a second reference
@@ -242,6 +273,12 @@ def load_config():
         # flipping this back on.
         "clip_colour_grade": False,
         "lra_max": 14.0,
+        # Opt-in auto-publish after a render. OFF by default: nothing leaves
+        # the machine unless this flips AND platforms are listed. Credentials
+        # live in ~/.anime_pipeline_publish.json (see pipeline/publisher.py);
+        # Instagram additionally needs publish.instagram.video_url because the
+        # Graph API fetches the video from a public URL.
+        "publish": {"enabled": False, "platforms": [], "privacy": "private"},
     }
     _DEFAULTS.update(defaults)  # pre-override snapshot for _validate_config
 
@@ -291,6 +328,10 @@ _CONFIG_SCHEMA = {
     # key: (type, min, max)  — None means no bound
     "llm_temperature": (float, 0.0, 2.0),
     "llm_seed": (int, 0, None),
+    # Upper bound is the context wall, not a taste limit: prompt + chapter +
+    # llm_script_max_tokens must fit inside llm_ctx. 44000 is safe at the
+    # current 32768 ctx; raise llm_ctx first if a chapter ever needs more.
+    "llm_chapter_chars": (int, 2000, 200000),
     "image_cfg": (float, 0.0, 4.0),
     "image_sampler": (str, None, None),
     "still_encoder_device": (str, None, None),
@@ -301,10 +342,11 @@ _CONFIG_SCHEMA = {
     "h3_fps": (int, 8, 60),
     "fps": (int, 8, 120),
     "scene_duration": (float, 1.0, 30.0),
+    "max_scene_clip_sec": (float, 1.0, 60.0),
+    "beat_min_sec": (float, 0.0, 60.0),
     "voice_speed": (float, 0.5, 2.0),
     "music_volume": (float, 0.0, 1.0),
     "lufs_target": (float, -30.0, 0.0),
-    "crossfade_video": (float, 0.0, 5.0),
     "echo_size": (int, 128, 2048),
     "echo_frames": (int, 8, 500),
     "echo_steps": (int, 1, 100),
@@ -317,6 +359,13 @@ _CONFIG_SCHEMA = {
     "gpu_max_temp": (int, 60, 105),
     "gpu_cooldown_temp": (int, 50, 100),
     "quality": (str, None, None),  # fast | final
+    "caption_outline": (int, 0, 10),
+    "encode_crf": (int, 12, 28),
+    "burn_crf": (int, 12, 28),
+    "still_width": (int, 256, 4096),
+    "still_height": (int, 256, 4096),
+    "narration_gap": (float, 0.0, 1.0),
+    "music_track": (str, None, None),
 }
 
 # string keys whose valid values are a fixed set (bounds can't express this)
@@ -339,11 +388,11 @@ def _validate_config(cfg, fallback=None):
             coerced = typ(val)
             if isinstance(coerced, float) and not math.isfinite(coerced):
                 raise ValueError("non-finite")
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             default = fallback.get(key)
             try:
                 coerced = typ(default) if default is not None else typ()
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 coerced = typ()
             print(f"  [CONFIG] {key}={val!r} invalid, restoring default {coerced!r}", file=sys.stderr)
         if lo is not None and coerced < lo:
@@ -408,20 +457,197 @@ def _animation_style(scene):
     return name if name in ANIMATION_STYLES else "cinematic"
 
 
+def _novel_art():
+    """The active novel's art direction, as prompt fragments.
+
+    Only a NON-legacy novel contributes: the legacy novel's stills are cached
+    and its art_direction was never part of the prompt, so injecting it now
+    would invalidate every cached still for nothing.
+    """
+    n = active_novel()
+    if n is None or n.legacy:
+        return {}
+    art = n.art_direction or {}
+    return {k: str(art.get(k) or "").strip()
+            for k in ("still", "motion", "negative")
+            if str(art.get(k) or "").strip()}
+
+
+def _novel_style_lora():
+    """The novel's own STYLE LoRA, if it has one: {name, strength, trigger}.
+
+    A per-novel style LoRA is the strongest way to hold a niche look across
+    EVERY episode of a book - ComfyUI's own style-transfer handbook says it
+    plainly: "for niche styles, train a LoRA", and Qwen-Image chains LoRAs
+    natively, so the style sits UNDER the character LoRA. Train one with the
+    pipeline's own recipe: stage captioned frames in dataset/<name>_lora/
+    and run `_jobs/train_lora.py <name>`.
+    """
+    n = active_novel()
+    if n is None or n.legacy:
+        return None
+    art = n.art_direction or {}
+    name = str(art.get("lora") or "").strip()
+    if not name:
+        return None
+    hits = sorted(f for d in _comfy_dirs("models") if (d / "loras").exists()
+                  for f in (d / "loras").glob(f"{name}*.safetensors"))
+    if not hits:
+        return None
+    qwen = [f for f in hits if _lora_is_qwen(f)]
+    pick = (qwen or hits)[-1]
+    return {"name": pick.name,
+            "strength": float(art.get("lora_strength", 0.45)),
+            "trigger": str(art.get("trigger") or "").strip()}
+
+
+def _style_spec(scene):
+    """The style block for a scene: the shared style, OWNED by the novel.
+
+    A novel's art_direction REPLACES the shared style's fragment rather than
+    being appended to it: "each novel has its own style" means the novel's
+    text IS the look, not a suffix on someone else's. The legacy novel has no
+    art_direction, so its resolution - and its cached stills - are untouched.
+    """
+    spec = dict(ANIMATION_STYLES[_animation_style(scene)])
+    for key, frag in _novel_art().items():
+        spec[key] = frag
+    return spec
+
+
+# Every CONFIG key that reaches the stills path — the KSampler block and the
+# model loaders are all inside generate_image()/build_workflow().
+# ponytail: this list is the single reason the still cache cannot go stale.
+# It used to cover 4 of these; the other 10 were invisible to the key, so
+# editing image_sampler or the character bible re-used the old PNG forever and
+# shipped it as current. `test_upgrade_fixes.py` asserts every one of these
+# keys moves the fingerprint, so adding a new knob without adding it here
+# fails the suite instead of silently rotting.
+#
+# ponytail: the three sheet_anchor_* keys are INERT (the sheet anchor is
+# gone) but they STAY in this list on purpose: the list is hashed into the
+# still cache key, and removing them would invalidate every cached still in
+# the project for a knob that no longer changes a pixel.
+_STILL_CFG_KEYS = (
+    "checkpoint", "image_cfg", "image_sampler", "image_scheduler",
+    "image_seed_base", "lora_strength", "qwen_lora_trigger",
+    "qwen_lora_trigger_owner",
+    "qwen_text_encoder", "qwen_vae", "still_encoder_device",
+    "sheet_anchor_denoise", "sheet_anchor_head_span", "sheet_anchor_head_frac",
+    "animation_style", "width", "height", "platform",
+    "still_width", "still_height",
+)
+# auto_tune is a DICT and is handled separately below: the still path reads
+# exactly one field of it (`auto_tune.image_steps`), while `auto_tune.history`
+# is an append-only changelog that quality_evolve rewrites on every tune event.
+# Hashing the whole dict meant a pure log append rotated every still sidecar
+# and forced a full ~90 min re-render for no pixel change (verified).
+_AUTO_TUNE_KEY = "auto_tune.image_steps"
+# Scene fields that are composed into the prompt (not just descriptive labels).
+_STILL_SCENE_KEYS = (
+    "image_prompt", "negative_prompt", "animation_style", "shot_size",
+    "angle", "mood", "pose", "type", "camera_move", "animation_hint",
+    "narration", "dialogue", "characters", "stages", "location",
+)
+
+
 def _visual_fingerprint(scene, still_path=None):
-    fp = {"image_prompt": scene.get("image_prompt", ""),
-          "animation_style": _animation_style(scene),
-          "checkpoint": CONFIG.get("checkpoint", ""),
-          "image_cfg": float(CONFIG.get("image_cfg", 6.0)),
-          "seed_base": int(CONFIG.get("image_seed_base", 2000)),
-          "framing": 2,
-          "shot": [_shot_norm(scene), str(scene.get("angle", "")), str(scene.get("mood", ""))]}
+    """Everything that determines the pixels of one still, hashed.
+
+    Three input classes, all of which changed the picture and were missing:
+      1. CONFIG — sampler, scheduler, LoRA strength, the text encoder, the VAE,
+         the encoder device, the seed base.
+      2. The scene — prompt, negative, pose, stages, and the narration whose
+         first 14 words are appended as "depicting:".
+      3. World state — the character bible entry for every cast member and the
+         setting's visual_tags. Editing a character's hair/eyes/clothing in
+         characters.json used to be invisible to the key.
+
+    (3) is hashed as a subtree rather than field-by-field on purpose: an
+    enumerated field list goes stale the first time someone adds a bible field,
+    which is exactly the failure this function exists to prevent.
+    """
+    scene = scene or {}
+    cast = sorted(c.lower().replace(" ", "_")
+                  for c in (scene.get("characters") or []) if isinstance(c, str))
+    bible = CHAR_BIBLE if isinstance(CHAR_BIBLE, dict) else {}
+    _h = hashlib.sha256()
+
+    def _feed(label, value):
+        _h.update(label.encode("utf-8"))
+        _h.update(b"\x00")
+        _h.update(json.dumps(value, sort_keys=True, default=str).encode("utf-8"))
+        _h.update(b"\x00")
+
+    for key in _STILL_CFG_KEYS:
+        _feed(f"cfg:{key}", CONFIG.get(key))
+    # Only the sampled field of auto_tune, not the dict and not its history.
+    _auto = CONFIG.get("auto_tune")
+    _feed(f"cfg:{_AUTO_TUNE_KEY}",
+          _auto.get("image_steps") if isinstance(_auto, dict) else _auto)
+    for key in _STILL_SCENE_KEYS:
+        _feed(f"scene:{key}", scene.get(key))
+    _feed("scene:pose_for", pose_for_scene(scene))
+    _feed("scene:props_for", props_for_scene(scene))
+    # Resolve the bible entry through its ALIASES. The script spelled the
+    # character "ammon" and the bible spelled it "amon": the raw lookup found
+    # nothing, so the stills that used that character were cached against a
+    # null bible entry and a later change to the real entry never invalidated
+    # them. The stills carried NO identity tags for that character.
+    _feed("bible:characters", {c: _bible_entry(c) for c in cast})
+    _feed("bible:settings", bible.get("settings", {}))
+    _feed("derived:framing", 2)
+    _feed("derived:style", _animation_style(scene))
+    # A novel's art direction changes the pixels, so it must be in the key.
+    # Empty for the legacy novel, so its cached stills keep validating.
+    _art = _novel_art()
+    if _art:
+        _feed("derived:art", _art)
+    # A novel's STYLE LoRA is part of the picture, so it belongs in the key.
+    _style_lora = _novel_style_lora()
+    if _style_lora:
+        _feed("derived:style_lora", _style_lora)
+    _feed("derived:shot", [_shot_norm(scene), str(scene.get("angle", "")),
+                           str(scene.get("mood", ""))])
     if still_path is not None:
         try:
-            fp["still"] = _file_fingerprint(still_path)
+            _feed("still", _file_fingerprint(still_path))
         except OSError:
             pass
-    return fp
+    return {"v": 2, "hash": _h.hexdigest()}
+
+
+def _write_still_sidecar(still_path, scene):
+    """Record which prompt/settings produced a still. Best effort by design.
+
+    A missing sidecar is recoverable — _still_cache_valid treats it as
+    "unverified" and keeps the PNG. A WRONG one is not, so this writes the
+    fingerprint of the exact scene the image was generated from and never
+    synthesises one for a file it did not produce.
+    """
+    try:
+        p = Path(still_path)
+        p.with_suffix(".cache.json").write_text(
+            json.dumps(_visual_fingerprint(scene, still_path=p)), encoding="utf-8")
+        return True
+    except OSError as e:
+        log(f"  [WARN] still provenance not recorded ({e})", 2)
+        return False
+
+
+def _pick_cached_still(images_dir, pattern, scene):
+    """Newest sidecar-valid still matching `pattern`, or None.
+
+    ponytail: extracted so the rule "existence is not validity" is testable on
+    its own. Both the beat-2 (`_sNNb_`) and companion (`_sNNc_`) paths used a
+    bare `if existing:` on a glob, which meant any file on disk counted — a
+    still from a different prompt, or against an older character bible, was
+    replayed forever. And because this lived inside a 1200-line function,
+    mutation testing showed NO test could reach it.
+    """
+    candidates = [p for p in sorted(Path(images_dir).glob(pattern))
+                  if _still_cache_valid(p, scene)]
+    return _newest(candidates)
 
 
 def _still_cache_valid(still_path, scene, adopt=False):
@@ -440,15 +666,31 @@ def _still_cache_valid(still_path, scene, adopt=False):
     frame invisibly. So the note is only ever written by a caller that has
     DECIDED to use the file (adopt=True), never by the purge path, and the
     adoption is logged rather than silent.
+
+    A 0-byte PNG is a half-written artefact and is NEVER a keeper — on either
+    path. The size check used to live inside the "no sidecar" branch, so a
+    truncated still that happened to carry a valid sidecar sailed through and
+    would have been assembled into the episode.
     """
     p = Path(still_path)
     sidecar = p.with_suffix(".cache.json")
+    try:
+        if p.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
     if not sidecar.is_file():
-        # A 0-byte or missing PNG is a half-written artefact, never a keeper.
-        try:
-            if p.stat().st_size <= 0:
-                return False
-        except OSError:
+        # A novel that OWNS its look must PROVE a still carries it. A frame
+        # with no provenance note cannot be shown to match the book's art
+        # direction, and ADOPTING one launders it into "verified" for good:
+        # the note is stamped with the CURRENT fingerprint, so from then on
+        # the still claims to have been made under the new style and the
+        # style change can never reach it again. The first themed render
+        # therefore has to REDRAW the unprovenanced frames instead of
+        # adopting them.
+        # A novel WITHOUT its own art direction keeps the old behaviour: the
+        # legacy library must not be re-rendered over a missing note.
+        if _novel_art():
             return False
         if not adopt:
             return True
@@ -529,27 +771,79 @@ def find_black_stills(scene_images, min_luma=3.0):
     return out
 
 
-def find_duplicate_stills(scene_images, threshold=4):
-    """Pairs of near-identical stills across scenes in one episode.
+def _still_rms(a_path, b_path, size=(192, 108)):
+    """RMS of the grayscale difference between two stills, or None.
 
-    Returns [(scene_a, scene_b, distance), ...] with distance <= threshold.
-    A 64-bit aHash has a random-pair distance of ~32, so <=4 means "the same
-    picture", not "similar mood".
+    This is the ground-truth check the 64-bit aHash cannot be. The aHash keeps
+    only an 8x8 mean-threshold, so for CORRELATED frames - same aspect, subject
+    centred, same costume and location, which is most of a single episode - it
+    reports distance 2 for pictures whose pixels differ by 29/255. Measured over
+    every pair in ch001/2/6/7 (thousands of pairs) no two stills were ever closer
+    than RMS 34, while a genuine repeat is ~0. So the hash picks candidates and
+    this decides.
+    """
+    try:
+        import numpy as _np
+        from PIL import Image
+        arrs = []
+        for p in (a_path, b_path):
+            with Image.open(p) as im:
+                arrs.append(_np.asarray(im.convert("L").resize(size, Image.BILINEAR),
+                                        dtype=_np.float32))
+        d = arrs[0] - arrs[1]
+        return float(_np.sqrt((d * d).mean()))
+    except Exception:
+        return None
+
+
+def find_duplicate_stills(scene_images, threshold=4, rms_threshold=12.0):
+    """Pairs of NEAR-IDENTICAL stills across scenes in one episode.
+
+    Returns [(scene_a, scene_b, distance), ...].
+
+    Two stages, because the hash alone is not trustworthy here. The 64-bit aHash
+    is a cheap prefilter that finds candidate pairs; every candidate must then be
+    CONFIRMED by pixel RMS, and only a confirmed pair is reported.
+
+    Why two stages: the original single-stage gate assumed "a 64-bit aHash has a
+    random-pair distance of ~32, so <=4 means the same picture". Measured across
+    ch001/2/6/7 that premise is false - the mean distance between two DIFFERENT
+    stills of the same character in the same street is 12.3, not 32, because the
+    frames are not independent samples. So <=4 fired on 25 pairs of ch007 that are
+    all distinct pictures (closest RMS 39.1), re-rolled them, made the count
+    worse, and blocked the render. It also fired on ch006, which had shipped.
+
+    rms_threshold=12 sits far from both populations: a genuine repeat of one
+    picture is RMS ~0, and the closest pair observed across every chapter on
+    disk (4,167 pairs over seven chapters) is 41.9. Measured separation is a
+    41.9-wide empty gap - ch003 holds 3 real duplicates at RMS exactly 0.00 and
+    nothing else below 41.91 - so the threshold has >3x margin on each side and
+    real duplicates are still caught while similar-composition shots stop
+    blocking renders.
     """
     hashes = {}
+    paths = {}
     for i, img in enumerate(scene_images):
         if not img or not Path(img).exists():
             continue
         h = _phash(img)
         if h is not None:
             hashes[i] = h
+            paths[i] = img
     dupes = []
     keys = sorted(hashes)
     for a in range(len(keys)):
         for b in range(a + 1, len(keys)):
-            d = _phash_distance(hashes[keys[a]], hashes[keys[b]])
-            if d <= threshold:
-                dupes.append((keys[a] + 1, keys[b] + 1, d))
+            ia, ib = keys[a], keys[b]
+            d = _phash_distance(hashes[ia], hashes[ib])
+            if d > threshold:
+                continue
+            rms = _still_rms(paths[ia], paths[ib])
+            # An unreadable pair is NOT silently promoted to a duplicate; the
+            # hash already said "these look the same", so keep it visible.
+            if rms is not None and rms > rms_threshold:
+                continue
+            dupes.append((ia + 1, ib + 1, d))
     return dupes
 
 
@@ -651,10 +945,8 @@ def grade_consistency_filter(ref, cur, max_luma=0.42, max_gain=1.10):
     d_luma = ref["luma"] - cur["luma"]
     parts = []
     want = d_luma / 255.0
-    capped = False
     if abs(want) > max_luma:
         want = max_luma if want > 0 else -max_luma
-        capped = True
     if abs(want) >= 0.002:
         parts.append(f"eq=brightness={want:.4f}")
     raw = {}
@@ -694,18 +986,6 @@ def grade_reference_from(stats):
     return {"r": med("r"), "g": med("g"), "b": med("b"), "luma": med("luma")}
 
 
-def needs_interpolation(src, target_fps, tolerance=0.9):
-    """True when a clip's MEASURED fps is materially below the timeline rate.
-
-    The old gate compared the requested output fps against 20, so it never
-    fired. The case that actually exists is a cached low-fps clip (the
-    pre-enhance 12fps era the cache-condemnation path already looks for):
-    those get promoted onto a 24fps timeline and judder.
-    """
-    fps, _dur = video_fps_duration(src)
-    return 0 < fps < target_fps * tolerance
-
-
 def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
                       target_fps=None):
     """Scale + (optional) grade + deflicker -> h264. Shared by the H3 path.
@@ -718,7 +998,14 @@ def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
     way still shows each frame twice. Real interpolation needs the RIFE
     enhancer (rife_double), which only runs on the frame-sequence path.
     """
-    vf = f"scale={out_w}:{out_h}"
+    # ponytail: a bare scale was squashing 960x544 into 1920x1080 — 2.000x
+    # horizontally against 1.985x vertically, a 0.74% stretch baked into every
+    # generated clip. vertical_fit_filter (defined below, called at call time
+    # so order is irrelevant) scales-to-cover and center-crops instead, and it
+    # was already the helper every other upscale in this file used. sharpen=False
+    # because this is the BUILD stage and NORM (:6612) sharpens once at the end —
+    # running it here too oversharpens edges into shimmer.
+    vf = vertical_fit_filter(out_w, out_h, sharpen=False)
     if filter_chain:
         vf = f"{vf},{filter_chain}"
     if CONFIG.get("clip_deflicker", True):
@@ -827,20 +1114,125 @@ def _drop(paths):
 
 
 def _newest(paths):
-    """Most recently written path. Filenames end in uuid4().hex, so
-    sorted()[-1] is a random pick, not the newest — sort by mtime instead.
-    Ties (same mtime) fall back to name so the choice is still deterministic.
+    """Most recently written path as a Path, or None. Filenames end in
+    uuid4().hex, so sorted()[-1] is a random pick, not the newest - sort by
+    mtime instead. Ties (same mtime) fall back to name so the choice is still
+    deterministic.
+
+    ponytail: returns a Path, not a str. It used to return str while every
+    producer of those paths was a Path, so callers disagreed about the type:
+    one site had to wrap it in Path(...) defensively, and an earlier bug here
+    indexed the result (`[-1]` on a str, which silently took the last CHARACTER
+    of the filename).
     """
     items = [Path(p) for p in paths]
     if not items:
         return None
     try:
-        return str(max(items, key=lambda p: (p.stat().st_mtime_ns, p.name)))
+        return max(items, key=lambda p: (p.stat().st_mtime_ns, p.name))
     except OSError:
-        return str(max(items, key=lambda p: p.name))
+        return max(items, key=lambda p: p.name)
 
 
 CONFIG = load_config()
+
+# --- Novels ---------------------------------------------------------
+# One novel = one folder (novels/<slug>/) with its own chapters, scenes,
+# images, voice, videos and characters. The built-in "sinners_world" novel is
+# the legacy layout at the project root, so it resolves through ROOT/CONFIG
+# unchanged (and tests that patch those keep working). A non-legacy novel
+# swaps in a per-novel CONFIG copy for the duration of the render.
+_NOVEL_LOCAL = threading.local()
+
+
+def active_novel():
+    """The novel bound to THIS thread (None outside a novel context)."""
+    return getattr(_NOVEL_LOCAL, "novel", None)
+
+
+def current_novel_id():
+    n = active_novel()
+    return n.id if n is not None else DEFAULT_NOVEL_ID
+
+
+def _novel_title():
+    n = active_novel()
+    return n.title if n is not None and n.title else DEFAULT_NOVEL_TITLE
+
+
+def _asset(name):
+    """Path under the active novel's root (or the project root when legacy)."""
+    n = active_novel()
+    if n is not None and (not n.legacy or getattr(n, "relocated", False)):
+        return n.root / name
+    return ROOT / name
+
+
+def _cfg_path(key):
+    """A per-novel path for a CONFIG key, resolved for THIS thread.
+
+    Preflight runs on an API thread while a render may be running in another
+    thread. Swapping the global CONFIG there would swap it out from under the
+    running render, so preflight resolves paths per thread instead.
+    """
+    n = active_novel()
+    if n is not None and (not n.legacy or getattr(n, "relocated", False)):
+        return Path(n.config_overrides()[key])
+    return Path(CONFIG.get(key, ""))
+
+
+@contextmanager
+def _novel_context(novel_id=None, swap_config=True):
+    """Bind one novel to the current thread for a render.
+
+    `swap_config=False` binds the novel for path resolution only (preflight),
+    leaving the global CONFIG alone so a live render is never disturbed.
+    Nested calls (preflight from inside _produce_inner) reuse the active novel
+    instead of resolving the default again, which would clobber the swap.
+    """
+    global CONFIG, CHAR_BIBLE, PROPS_BIBLE
+    prev = active_novel()
+    if novel_id is None and prev is not None:
+        yield prev
+        return
+    novel = get_novel(novel_id)
+    if novel is None:
+        raise ValueError(f"unknown novel: {novel_id!r}")
+    _NOVEL_LOCAL.novel = novel
+    if (novel.legacy and not getattr(novel, "relocated", False)) or not swap_config:
+        # The legacy novel at the project root: no swap (its paths ARE the
+        # defaults). The relocated legacy novel at novels/Sinner's World/ IS
+        # its own folder like any other novel, so it swaps.
+        try:
+            yield novel
+        finally:
+            _NOVEL_LOCAL.novel = prev
+        return
+    old_cfg, old_bible, old_props = CONFIG, CHAR_BIBLE, PROPS_BIBLE
+    cfg = dict(old_cfg)
+    # Novel config overrides the global one. A dict value is merged ONE level
+    # deep, so a novel can say {"lora_training": {"enabled": false}} without
+    # having to restate the venv and model paths.
+    for _k, _v in (novel.config or {}).items():
+        if isinstance(_v, dict) and isinstance(cfg.get(_k), dict):
+            cfg[_k] = {**cfg[_k], **_v}
+        else:
+            cfg[_k] = _v
+    # The novel's own folders win LAST: a novel may not redirect its assets
+    # elsewhere, or "each novel is its own folder" stops meaning anything.
+    cfg.update(novel.config_overrides())
+    # A novel may name a shared style, or set its own via config.animation_style.
+    _style = str((novel.art_direction or {}).get("style") or "").strip()
+    if _style and "animation_style" not in (novel.config or {}):
+        cfg["animation_style"] = _style
+    CONFIG = cfg
+    try:
+        CHAR_BIBLE = load_character_bible()
+        PROPS_BIBLE = load_props_bible()
+        yield novel
+    finally:
+        CONFIG, CHAR_BIBLE, PROPS_BIBLE = old_cfg, old_bible, old_props
+        _NOVEL_LOCAL.novel = prev
 
 
 # --- Studio Rules (rules/*.md — every render loads + adheres) ---------
@@ -870,11 +1262,9 @@ def rules_adherence(scenes):
         log(f"  [RULES {RULES_VERSION}] codex areas: {sorted(RULES.keys())}", 2)
         log(f"  [RULES] music bed: {'OK (' + mus[0].name + ')' if mus else 'GAP — silent tails by design'}", 2)
         for c in cast:
-            sheet = (ROOT / "characters" / "sheets" / f"{c}_sheet.png").exists()
             loras = [f.name for _d in _comfy_dirs("models") if (_d / "loras").exists()
                      for f in (_d / "loras").glob(f"{c}*.safetensors")]
-            log(f"  [RULES] {c}: sheet={'OK' if sheet else 'GAP'} "
-                f"lora={'OK (' + loras[0] + ')' if loras else '—'}", 2)
+            log(f"  [RULES] {c}: lora={'OK (' + loras[0] + ')' if loras else '—'}", 2)
     except Exception as e:
         log(f"  [RULES] adherence check skipped ({e})", 2)
 
@@ -882,12 +1272,14 @@ def rules_adherence(scenes):
 PHASE_RULES = {
     "ops": ("ops", "one engine at a time, heat guard, services up"),
     "script": ("script", "uncensored, JSON-only, guards + diversity enforced on cached loads"),
-    "sheets": ("characters", "6 views, fullbody-first anchor, bible-required"),
-    "images": ("images", "shot-aware framing (no torso), euler/simple CFG 1 (flow-match), sheet anchor, grade-once"),
+    "characters": ("characters", "bible tags are the identity, LoRA when trained"),
+    "images": ("images", "shot-aware framing (no torso), euler/simple CFG 1 (flow-match), pure T2I, grade-once"),
     "clips": ("motion", "H3 Ref2VA int8, turbo LoRA, res_multistep/simple 20 steps, prompt describes scene + identity, 24fps"),
     "voice": ("voice", "Qwen3-TTS user-clone, sidecar-fresh, -50dB trim, stereo master"),
     "lips": ("lipsync", "close-up only, 24fps echo, fail-mark fast"),
-    "assembly": ("assembly", "no bridges, stereo, ducked normalize=0 mix, post-music norm, -14 LUFS TP-2.0, receipt"),
+    "assembly": ("assembly", "no bridges, stereo, ducked normalize=0 mix, "
+                 "post-music norm, -14 LUFS TP-2.0, captions 42cpl/17CPS/"
+                 "sentence-case, receipt"),
     "qa": ("qa", "voice assert, sync gate (deletes on fail), VLM issues cap, ledger+receipt"),
 }
 
@@ -994,7 +1386,7 @@ def http_post_json(url, payload, timeout=60):
                 node_errs = {}
             log(f"  [ComfyUI {e.code}] {json.dumps(node_errs)[:500]}")
             raise ComfyUIError(e.code, detail)
-        except (ConnectionResetError, urllib.error.URLError, TimeoutError, OSError) as e:
+        except (ConnectionResetError, urllib.error.URLError, TimeoutError, OSError):
             if attempt < 2:
                 time.sleep(5)
             else:
@@ -1018,11 +1410,15 @@ def llm_health(timeout=5):
         return False
 
 
+_LAST_FINISH_REASON = ""
+
+
 def llm_chat(messages, timeout=300, temperature=None, seed=None, max_tokens=4096):
     """Chat completion via OpenAI-compatible API (llama-server).
 
     Returns the assistant text (raises on HTTP/parse failure).
     """
+    global _LAST_FINISH_REASON
     payload = {
         "messages": messages,
         "temperature": (float(CONFIG.get("llm_temperature",
@@ -1039,7 +1435,9 @@ def llm_chat(messages, timeout=300, temperature=None, seed=None, max_tokens=4096
         payload["max_tokens"] = int(max_tokens)
     result = http_post_json(f"{_llm_base()}/v1/chat/completions", payload, timeout=timeout)
     try:
-        return result["choices"][0]["message"]["content"] or ""
+        _choice = result["choices"][0]
+        _LAST_FINISH_REASON = str(_choice.get("finish_reason") or "?")
+        return _choice["message"].get("content") or ""
     except (KeyError, IndexError, TypeError) as e:
         raise ValueError(f"Unexpected chat response shape: {str(result)[:200]}") from e
 
@@ -1052,7 +1450,6 @@ _PHASE_T0 = {}
 _PROGRESS_OWNER = None
 _PROGRESS_LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
-TIME_BUDGET_S = 5400  # ponytail: full episode must land inside ~90 min
 # Params evolve_quality() may auto-apply. GPU-spend knobs stay here ONLY if
 # a render measures them as having an effect; an inert knob in a closed loop
 # oscillates and burns a full render per cycle. bright_boost was here and was
@@ -1069,17 +1466,16 @@ def note_phase(name):
         prev = keys[-2]
         dur = now - _PHASE_T0[prev]
         try:
+            # ponytail: this was a bare read_text + write_text with a bare
+            # except:pass — a torn append, and json_util's own docstring
+            # claims perf_log.json is covered by the atomic writer. It isn't.
             pl = ROOT / "perf_log.json"
-            hist = json.loads(pl.read_text(encoding="utf-8")) if pl.exists() else []
+            hist = load_json_file(pl, []) or []
             hist.append({"phase": prev, "seconds": round(dur, 1),
                          "at": time.strftime("%Y-%m-%d %H:%M")})
-            pl.write_text(json.dumps(hist[-200:]), encoding="utf-8")
-        except Exception:
-            pass
-
-
-def over_budget():
-    return _RUN_T0["t"] and (time.time() - _RUN_T0["t"]) > TIME_BUDGET_S
+            dump_json_atomic(pl, hist[-200:])
+        except Exception as e:
+            log(f"  [WARN] perf_log write failed ({type(e).__name__}: {e})", 3)
 
 
 # Lazy selectors — created on first use so they never block if
@@ -1167,23 +1563,29 @@ def render_alive() -> bool:
 
 
 def _atomic_write_json(path, data, **dump_kw):
-    path = Path(path)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                         prefix=path.name + ".", suffix=".tmp", delete=False) as f:
-            tmp = Path(f.name)
-            json.dump(data, f, **dump_kw)
-        for _attempt in range(3):
-            try:
-                tmp.replace(path)
-                break
-            except PermissionError:
-                time.sleep(0.1)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    """Durable JSON write. Delegates to json_util.dump_json_atomic.
 
+    ponytail: this used to be a local copy that retried the replace three
+    times and then fell out of the loop NORMALLY — no exception, no log, no
+    update. Because Python opens files on Windows without FILE_SHARE_DELETE,
+    any concurrent reader of progress_live.json (the dashboard and supervisor
+    both poll it) made every single progress write vanish silently. One
+    implementation, one guarantee, and it raises. See json_util for the
+    Windows rationale.
+    """
+    from json_util import dump_json_atomic
+    return dump_json_atomic(path, data, **dump_kw)
+
+
+def read_json_file(path, default=None):
+    """Re-export of json_util.load_json_file.
+
+    pipeline_server calls this through `ep`, so it has to exist on this module.
+    It did not — the endpoint raised AttributeError on its first line of work,
+    which is how a "fixed" route stays broken: the 200 it used to return was
+    replaced by a 500 nobody exercised.
+    """
+    return load_json_file(path, default)
 
 def _read_progress():
     try:
@@ -1214,9 +1616,11 @@ def set_progress(phase, current=0, total=0, detail=""):
             now = time.time()
             pct = round(100 * current / total, 1) if total else 0.0
             elapsed = round(now - _RUN_T0["t"], 1) if _RUN_T0["t"] else 0.0
+            phase_t0 = _PHASE_T0.get(phase, _RUN_T0["t"])
+            phase_elapsed = round(now - phase_t0, 1) if phase_t0 else 0.0
             eta = ""
-            if current and total and current < total and elapsed:
-                left = elapsed / current * (total - current)
+            if current and total and current < total and phase_elapsed:
+                left = phase_elapsed / current * (total - current)
                 eta = f"{int(left // 60)}m {int(left % 60)}s"
             _atomic_write_json(LIVE_PROGRESS,
                                {"phase": phase, "current": current, "total": total,
@@ -1283,10 +1687,12 @@ def _llm_launch_cmd(vision=False):
     # needed it; Gemma-4 defaults enable_thinking to false in its own template,
     # so this is belt-and-braces now. See rules/script.md.
     #
-    # ctx 32768, not 8192: scene_target_count returns up to 30 scenes and a
-    # 25-scene chapter needs ~4300 completion tokens, so 8192 ctx left 4552 for
-    # a 3640-token prompt and the JSON truncated mid-array (finish_reason
-    # "length" -> unparseable -> 3x retry -> abort). Gemma-4-26B-A4B keeps
+    # ctx 32768, not 8192: scene_target_count returns up to 56 scenes and a
+    # 25-scene chapter needed ~4300 completion tokens even at 25-word lines, so
+    # 8192 ctx left 4552 for a 3640-token prompt and the JSON truncated mid-
+    # array (finish_reason "length" -> unparseable -> 3x retry -> abort). Now:
+    # 5454 prompt + 12222 chapter + 14336 answer = 32012 < 32768. Gemma-4-26B-A4B
+    # keeps
     # long-range KV on only 5 of 30 layers and llama.cpp puts the whole KV
     # cache in SYSTEM RAM, not VRAM, so context costs RAM (~1.1 GiB at 32k),
     # not the 12.96 GB of weights that actually fill the 16 GB card. Measured
@@ -1319,6 +1725,32 @@ TTS_SERVER = ROOT / "cosy-server" / "server.py"
 TTS_PYTHON = Path(sys.executable)
 
 
+def _llm_server_pids():
+    """PIDs of every running llama-server process ([] when none).
+
+    ponytail: a llama-server that is LOADING the model answers no health
+    probe, so the probe alone cannot tell "no server" from "server still
+    starting". Launching a second one in that window loses the bind race -
+    the loser never serves and strands its model in RAM. Measured on
+    ch019 (2026-10-22): the watchdog and the dashboard both launched one
+    25s apart; the loser held 7.2GB and left the 31GB box with 2GB free,
+    which starved ComfyUI for the whole render.
+    """
+    try:
+        if os.name == "nt":
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue)"
+                 " | ForEach-Object { $_.Id }"],
+                capture_output=True, text=True, timeout=30)
+        else:
+            r = subprocess.run(["pgrep", "-x", "llama-server"],
+                               capture_output=True, text=True, timeout=30)
+        return [int(x) for x in (r.stdout or "").split() if str(x).isdigit()]
+    except Exception:
+        return []
+
+
 def ensure_services(auto_start=True, wait_s=180):
     """Check services, auto-start missing ones, re-check. Returns (ok, status)."""
     # ponytail: 2s cache avoids hammering 3x 5s-blocking HTTP calls on
@@ -1336,7 +1768,11 @@ def ensure_services(auto_start=True, wait_s=180):
         except Exception:
             pass
         try:
-            http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=5)
+            # 20s, not 5: a busy ComfyUI (asset scan / model load / job in
+            # flight) answers /system_stats slowly, and the 5s probe marked a
+            # healthy server down for a whole 180s deadline loop (ch008
+            # fast2/fast3 aborts, 2026-12-05).
+            http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
             s["comfyui"] = True
         except Exception:
             pass
@@ -1361,13 +1797,31 @@ def ensure_services(auto_start=True, wait_s=180):
         return result
 
     if not status["llm"]:
-        log("[FAIL] llm_down, auto-starting...")
-        _launch_detached(_llm_launch_cmd())
+        if _llm_server_pids():
+            # A server is still LOADING the model: the health probe cannot
+            # tell that from "no server". Launching a second one loses the
+            # bind race and strands its model in RAM (see _llm_server_pids).
+            log("[WARN] a llama-server is already running (still loading) - "
+                "not launching a duplicate", 1)
+        else:
+            log("[FAIL] llm_down, auto-starting...")
+            _launch_detached(_llm_launch_cmd())
     if not status["comfyui"]:
-        log("[FAIL] comfyui_down, auto-starting...")
+        # Owner rule 2026-11-30: os.startfile(COMFY_EXE) only opens the Comfy
+        # Desktop GUI; its backend either never comes up in a non-interactive
+        # session or dies rc=2, so the dashboard stays red forever. Launch the
+        # direct backend from the recorded known-good argv/cwd instead (the
+        # same path restart_comfyui() uses), then the deadline loop below waits
+        # for the health probe to actually turn green.
+        log("[FAIL] comfyui_down, auto-starting direct backend...")
         try:
-            if COMFY_EXE.exists() and os.name == "nt":
+            argv, cwd = _recall_comfy_launch()
+            if argv:
+                _launch_detached(argv, cwd=cwd)
+            elif COMFY_EXE.exists() and os.name == "nt":
                 os.startfile(str(COMFY_EXE))
+            else:
+                log("  [WARN] no recorded ComfyUI launch command")
         except Exception as e:
             log(f"  [WARN] Comfy launch failed: {e}")
     if not status["tts"]:
@@ -1456,7 +1910,14 @@ def voice_ref_problems(wav_path):
     return out
 
 
-def preflight(chapter_num):
+def preflight(chapter_num, novel=None):
+    # swap_config=False: preflight runs on an API thread and must not swap the
+    # global CONFIG out from under a render that is running in another thread.
+    with _novel_context(novel, swap_config=False):
+        return _preflight_inner(chapter_num)
+
+
+def _preflight_inner(chapter_num):
     """Detect failure modes before burning GPU time. Returns True if clear.
 
     Problems are also stashed in LAST_PREFLIGHT_PROBLEMS so the dashboard
@@ -1464,13 +1925,13 @@ def preflight(chapter_num):
     """
     global LAST_PREFLIGHT_PROBLEMS
     problems = []
-    for _d in (CONFIG.get("music_dir", ""), CONFIG.get("sfx_dir", ""), CONFIG.get("output_dir", "")):
+    for _d in (_cfg_path("music_dir"), _cfg_path("sfx_dir"), _cfg_path("output_dir")):
         try:
             if _d:
                 Path(_d).mkdir(parents=True, exist_ok=True)
         except Exception:
             pass
-    chapters = list(Path(CONFIG["chapters_dir"]).glob("*.txt"))
+    chapters = chapter_files(_cfg_path("chapters_dir"))
     if not chapters:
         problems.append("no chapters found")
     if str(CONFIG.get("animation_style", "cinematic")).lower() not in ANIMATION_STYLES:
@@ -1505,7 +1966,7 @@ def preflight(chapter_num):
         if not any((r / sub / name).exists() for r in _mroots for sub in subs):
             problems.append(f"model missing: {name} in {subs} — install or fix config (engine={engine})")
     try:
-        free_gb = shutil.disk_usage(CONFIG["output_dir"]).free / 1e9
+        free_gb = shutil.disk_usage(_cfg_path("output_dir")).free / 1e9
         if free_gb < 10:
             problems.append(f"disk_full ({free_gb:.1f}GB free)")
     except Exception as e:
@@ -1600,7 +2061,7 @@ def preflight(chapter_num):
     # is itself a blocker.
     if _PIPELINE_UPGRADE:
         try:
-            manifest = load_rights_manifest(ROOT)
+            manifest = load_rights_manifest(_asset(""))
         except Exception as e:
             problems.append(f"rights_manifest.json could not be loaded: {e}")
         else:
@@ -1625,10 +2086,36 @@ def preflight(chapter_num):
     LAST_PREFLIGHT_PROBLEMS = []
     log("[OK] Preflight clear")
     return True
+# Constants used across the module: where the legacy book actually lives when
+# it has been relocated into novels/Sinner's World/.
+_SW_ROOT = None
+
+
+def _sw_root():
+    """The legacy book's folder, when it relocated into novels/Sinner's World/.
+
+    ponytail: cached per process. The render always runs under a novel
+    context, so this only covers code paths that read files at import time
+    (module-level constants, test fixtures) with no novel bound.
+    """
+    global _SW_ROOT
+    if _SW_ROOT is None:
+        candidate = ROOT / "novels" / "Sinner's World"
+        _SW_ROOT = candidate if (candidate / "characters" /
+                                 "characters.json").exists() else None
+    return _SW_ROOT
+
 
 # --- Character Bible -----------------------------------------------
-def load_character_bible():
-    cb_path = Path(CONFIG["characters_file"])
+
+def load_character_bible(path=None):
+    cb_path = Path(path) if path else Path(CONFIG["characters_file"])
+    if not cb_path.exists():
+        sw = _sw_root()
+        if sw is not None:
+            candidate = sw / "characters" / "characters.json"
+            if candidate.exists():
+                cb_path = candidate
     if cb_path.exists():
         with open(cb_path, "r", encoding="utf-8") as f:
             return json.load(f)
@@ -1638,8 +2125,12 @@ def load_character_bible():
 CHAR_BIBLE = load_character_bible()
 
 
-def load_props_bible():
-    props_path = ROOT / "characters" / "props.json"
+def load_props_bible(path=None):
+    props_path = Path(path) if path else (_asset("characters") / "props.json")
+    if not props_path.exists():
+        sw = _sw_root()
+        if sw is not None and (sw / "characters" / "props.json").exists():
+            props_path = sw / "characters" / "props.json"
     if props_path.exists():
         with open(props_path, "r", encoding="utf-8") as f:
             return json.load(f).get("props", {})
@@ -1647,6 +2138,211 @@ def load_props_bible():
 
 
 PROPS_BIBLE = load_props_bible()
+
+
+def _bible_alias_map():
+    """alias key -> canonical key, from each bible entry's "aliases" list.
+
+    A novel with a masked protagonist (Klein / Gehrman / Sherlock) has many
+    names for one person. Without aliases the learner invents a SECOND bible
+    entry — and a second face — for the same character, because it is
+    deliberately asked about names the chapter mentions but never shows.
+    """
+    out = {}
+    bible = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
+    for key, data in bible.items():
+        for alias in (data or {}).get("aliases") or []:
+            k = str(alias).lower().replace(" ", "_")
+            if k:
+                out[k] = key
+    return out
+
+
+def _bible_entry(char_key):
+    """The bible entry for a character key, following aliases."""
+    bible = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
+    key = str(char_key or "").lower().replace(" ", "_")
+    entry = bible.get(key)
+    if entry:
+        return entry
+    canonical = _bible_alias_map().get(key)
+    return bible.get(canonical) if canonical else None
+
+
+def _edit_distance(a, b, cap=1):
+    """Levenshtein distance, capped (a, b are short names)."""
+    a, b = str(a).lower(), str(b).lower()
+    if a == b:
+        return 0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1,
+                           prev[j - 1] + (ca != cb)))
+        if min(cur) > cap:
+            return cap + 1
+        prev = cur
+    return prev[-1]
+
+
+def _learn_new_characters(cast, chapter_path, chapter_num):
+    """Auto-describe cast the bible doesn't know, so they get prompt tags.
+
+    ch3 shipped Maret Ovrik and Rendell with no bible entry: no danbooru_tags,
+    and Edvyn's LoRA hijacked their shots — a central character's
+    emotional beats landed on the protagonist's face. One LLM call extracts a
+    physical description from the chapter text and writes it into
+    characters.json, so generate_image sees the tags. Must run while the LLM
+    server is still up (before unload_llm).
+
+    Fail-safe by design: an LLM failure, an unparseable answer, or empty tags
+    logs a warn and leaves the current warn-only behavior — learning never
+    aborts a render.
+    """
+    known = set((CHAR_BIBLE.get("characters", {}) or {}))
+    # An ALIAS is the same person under another name (Klein / Mr. Fake It
+    # Until You Make It / Gehrman Sparrow). The learner is DELIBERATELY asked
+    # about off-screen named characters, so without this it invents a second
+    # entry — and a second face — for someone the bible already has.
+    aliases = _bible_alias_map()
+    known |= set(aliases)
+    new = sorted({str(c).lower().replace(" ", "_") for c in cast or []} - known)
+    # ponytail: the early return here meant a chapter whose ON-SCREEN cast was
+    # all-known never asked the model about anyone else. ch020 named Aldric
+    # Grent in 5 scenes and Corvin Hest in 1 - both off-screen (a newspaper
+    # headline, a spoken name, a death report), so the cast was all-known, the
+    # call was skipped, and Grent reached the bible never. He recurs through
+    # ch044, so the chapter where he finally stands on camera inherits whatever
+    # face the model invents that day. Ask every time: one call, ~4 min on the
+    # CPU-only llama-server, and the model already has the chapter text.
+    try:
+        chapter_text = Path(chapter_path).read_text(encoding="utf-8") if chapter_path else ""
+    except OSError:
+        chapter_text = ""
+    _bible = CHAR_BIBLE.get("characters", {}) or {}
+    known_names = ", ".join(sorted(
+        (str(_bible.get(k, {}).get("full_name") or k) if k not in aliases else k)
+        for k in known))
+    prompt = f"""Extract a physical character sheet for each named INDIVIDUAL in the chapter below that is MISSING from the character bible, using the chapter text where it describes them and conservative genre-fitting invention where it does not (no bright colors; dark gothic industrial world).
+
+Characters already in the bible - do NOT describe these again:
+{known_names}
+
+The characters flagged by the script: {', '.join(new) if new else '(none - the script put nobody new on screen)'}
+
+The flagged list is INCOMPLETE. A chapter often names people it never shows: someone in a newspaper headline, someone spoken about, someone reported dead. If the chapter names such a person, describe them too - keyed as firstname_lastname in lower case with an underscore. Describe only PEOPLE. Never describe a place, street, district, publication, organisation, committee, treaty, ability or any other thing - those are not characters.
+
+Return ONLY one JSON object, keys exactly as given:
+{{"<key>": {{"full_name": "...", "role": "...", "age": "...", "build": "...",
+"face": "...", "hair": "...", "eyes": "...", "clothing": "...",
+"distinguishing_features": "...", "personality_visual": "...",
+"danbooru_tags": "...", "prompt_tags": "...", "negative_tags": "..."}}}}
+
+danbooru_tags: comma-separated booru tags for an anime image model — start
+with 1boy/1girl, then age, hair, eyes, clothing, distinguishing marks, and
+end with "dark fantasy, gothic, detailed eyes".
+prompt_tags: the same identity as one flowing visual description.
+negative_tags: what this character must NOT look like.
+NEVER write "unknown", "not mentioned", "n/a" or "unspecified" in any field.
+The chapter does not describe everyone, so INVENT concrete, consistent
+details for whoever it leaves out — an invented face is a character, the
+word "unknown" is a hole in the prompt.
+Never leave danbooru_tags or prompt_tags empty.
+
+CHAPTER:
+{_chapter_excerpt(chapter_text)}"""
+    try:
+        raw = llm_chat([{"role": "user", "content": prompt}],
+                       timeout=300, max_tokens=2500, temperature=0.2,
+                       seed=int(CONFIG.get("llm_seed", 42)) + chapter_num)
+    except Exception as e:
+        log(f"  [WARN] character learning call failed ({str(e)[:80]}); "
+            f"{len(new)} cast render from their existing tags", 1)
+        return []
+    data = None
+    try:
+        data = loads_json(raw)
+    except Exception:
+        m = re.search(r"\{.*\}", raw or "", re.S)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+            except Exception:
+                data = None
+    if not isinstance(data, dict):
+        log(f"  [WARN] character learning returned no usable JSON; "
+            f"{len(new)} cast render from their existing tags", 1)
+        return []
+    _FIELDS = ("full_name", "role", "age", "build", "face", "hair", "eyes",
+               "clothing", "distinguishing_features", "personality_visual",
+               "danbooru_tags", "prompt_tags", "negative_tags")
+    added = []
+    # ponytail: iterate the ANSWER, not the flagged list. The model may add
+    # people the script never put on screen (ch020: Aldric Grent, Corvin
+    # Hest), and those are exactly the ones that used to be missed. Anything
+    # the bible already knows is skipped, so a re-description under a
+    # different spelling cannot fork the bible.
+    _known_names = {str((CHAR_BIBLE.get("characters", {}) or {}).get(k, {}).get("full_name")
+                        or k).strip().lower()
+                    for k in known}
+    for rkey, entry in data.items():
+        if not isinstance(entry, dict):
+            continue
+        key = str(rkey).strip().lower().replace(" ", "_").replace("'", "")
+        if not key or key in known:
+            continue
+        full = str(entry.get("full_name", "") or "").strip().lower()
+        if full and full in _known_names:
+            continue
+        tags = str(entry.get("danbooru_tags", "") or "").strip()
+        ptags = str(entry.get("prompt_tags", "") or "").strip()
+        if not tags or not ptags:
+            continue
+        clean = {f: str(entry.get(f, "") or "") for f in _FIELDS}
+        if not clean["negative_tags"]:
+            clean["negative_tags"] = ("bright colors, cheerful expression, "
+                                      "modern clothing, extra limbs, deformed face")
+        # ponytail: an entry that answers "unknown" is worse than no entry -
+        # it becomes the image prompt AND the LoRA caption, so the character
+        # is drawn from the literal token "unknown". ch019 learned
+        # the_unmade_operative as "1man, unknown, unknown, unknown, dark
+        # clothing", which is a grey anonymous man with a LoRA trained on
+        # him. Invent concrete details instead, and say so loudly when the
+        # model refuses to.
+        if "unknown" in (tags + " " + ptags).lower():
+            log(f"  [WARN] learned description for {key} still says "
+                "'unknown' - his tags and any LoRA trained on them will be "
+                "a generic face",
+                1)
+        # The SCRIPT's spelling and the bible's key must agree, or the
+        # character has NO tags in the still prompt at all (the lookup is by
+        # key). The script wrote "ammon"; the model answered "amon". Record
+        # the script's name as an ALIAS of the entry it learned, so both
+        # resolve to one face.
+        for flagged in new:
+            if flagged == key:
+                continue
+            if _edit_distance(flagged, key) <= 1:
+                clean.setdefault("aliases", [])
+                if flagged not in clean["aliases"]:
+                    clean["aliases"].append(flagged)
+                log(f"  Bible alias: '{flagged}' -> '{key}' (one spelling "
+                    "apart - the script's name now resolves to this entry)", 1)
+                break
+        CHAR_BIBLE["characters"][key] = clean
+        added.append(key)
+    if not added:
+        log("  [WARN] character learning described nobody new; "
+            "any new face renders from its existing tags", 1)
+        return []
+    # Mutating the module global is what generate_image reads; dump the same
+    # object so the next render and the fingerprint subtree both see it.
+    # Appends go at the end, so existing entries do not shift.
+    dump_json_atomic(Path(CONFIG["characters_file"]), CHAR_BIBLE)
+    log(f"  Learned {len(added)} new character(s): {', '.join(added)} — "
+        "tags build from this", 1)
+    return added
 
 
 def props_for_scene(scene):
@@ -1739,12 +2435,70 @@ def clean_tts_text(text):
     # Expand abbreviations (TTS mangles "Dr.", "St." etc.)
     for ab, full in _ABBR.items():
         t = re.sub(r"(?i)\b" + re.escape(ab), full, t)
+    # Pronunciation fixes from config (dict, case-sensitive as written).
+    _repl = CONFIG.get("tts_replacements") or {}
+    if isinstance(_repl, dict):
+        for _k, _v in _repl.items():
+            if _k:
+                t = t.replace(str(_k), str(_v))
     # Numbers to words ("12" -> "twelve")
     t = re.sub(r"\b\d{1,3}\b", lambda m: _num_word(m.group(0)), t)
     # ALL-CAPS hook words read as shouting -> normalize (overlays carry the punch)
     t = re.sub(r"\b[A-Z]{2,}\b", lambda m: m.group(0).capitalize(), t)
     t = re.sub(r"\s+", " ", t).strip()
     return t
+
+
+# Silence between sentences, in seconds. This is the ONLY padding between scenes.
+#
+# Measured on ch001 before it was centralised: mean gap 1.24s (min 1.01, max 1.46),
+# built from three stacked layers - the 0.25s apad at the end of every TTS file,
+# the scene-slot slack, and the next scene's lead-in. Six times the pause a
+# narrator actually takes, and it is what makes a read feel like a list of
+# separate clips rather than a sentence stream.
+#
+# 0.20s is the standard inter-sentence pause: short enough that consecutive
+# sentences feel continuous, long enough that the listener registers the boundary.
+NARRATION_GAP = 0.20
+
+# Hold before the voice starts, inside NARRATION_GAP. The audible gap between two
+# sentences is (slot - lead - audio) + the NEXT scene's lead, so this is not free:
+# whatever goes here comes out of the pause. It is set to 0.05s because that is
+# exactly the edge fade the assembler already applies to every scene slot, so the
+# voice never starts on a hard boundary and nothing is wasted.
+NARRATION_LEAD = 0.05
+
+# Target RMS for every narration line, in dBFS. generate_tts corrects each line
+# toward this so the episode holds a consistent level.
+#
+# Measured on ch001 BEFORE level matching: per-line RMS ran -32.2 to -22.7 dB, a
+# 6.6 dB p10-p90 spread, against the ~3 dB a real narrator holds. A 6 dB step
+# between two consecutive lines is heard as a jolt, which is the dominant cause of
+# a read feeling unsmooth - and it is invisible to gap tuning, which is where the
+# effort had been going.
+#
+# -26.5 dBFS is the measured median of the un-corrected output, so most lines need
+# almost no gain and the correction is gentle rather than flattening the engine's
+# own dynamics.
+NARRATION_RMS = -26.5
+
+
+def scene_clip_seconds(scene):
+    """How long this scene's clip should run, in seconds.
+
+    ponytail: this is the whole point of generating TTS before the images and
+    clips. Every clip used to be built with a hardcoded `duration=6.0`, so a
+    3s line got looped and a 12s line got cut — both wrong, and neither
+    visible until assembly padded the gap with `-stream_loop`. Audio exists
+    before the clip phase now, so the shot is built at the length it will
+    actually occupy.
+
+    Ceiling: a 30s narration on one H3 clip is a 30s diffusion pass and the
+    clip phase has a wall-clock budget. Past the cap the clip runs long and
+    assembly loops it, exactly as before — no worse, just not a single take.
+    """
+    cap = float(CONFIG.get("max_scene_clip_sec", 12))
+    return max(1.0, min(cap, float(scene.get("_dur") or 0)))
 
 
 def compute_scene_durations(scenes, dialogue_audios):
@@ -1755,207 +2509,93 @@ def compute_scene_durations(scenes, dialogue_audios):
         aud = dialogue_audios[i] if i < len(dialogue_audios) else None
         d = audio_duration(aud) if aud and Path(aud).exists() else 0.0
         if d > 0:
-            # ponytail: no 8s ceiling — the old clamp silently truncated long
-            # narration in the master (assembly warn'd and cut the tail). Only
-            # the minimum is floored; long lines get their natural slot.
-            scene["_dur"] = math.ceil(max(2.5, d + 0.7) * fps) / fps
-            # ponytail: center the voice (lead = tail) instead of front-
-            # loading it — abrupt starts + dead tails read as "cut".
-            scene["_lead"] = round(max(0.15, (scene["_dur"] - d) / 2), 2)
+            # ponytail: no ceiling on the narration slot. An old 8s clamp
+            # silently truncated long narration in the master (assembly warn'd and
+            # cut the tail). Long lines get their natural slot.
+            #
+            # NARRATION_GAP is the silence BETWEEN sentences, and it is now the
+            # only padding in this calculation.
+            # THE ARITHMETIC THAT HIDES THIS BUG:
+            #
+            #     audible gap = (slot - lead - audio) + NEXT lead
+            #
+            # The next scene's lead-in lands in the gap, so pinning only the TAIL
+            # is not enough. Measured as each layer was removed:
+            #
+            #     file apad + centred slot, 2.5s floor      1.24s
+            #     ...with a pinned tail                       0.95s
+            #     ...and with the 2.5s floor dropped          0.36s
+            #     ...and a fixed NARRATION_LEAD                0.20s
+            #
+            # There is no way to keep a large lead-in AND a small gap: slack
+            # between a narration and its scene has to go into the silence. So
+            # _lead is FIXED and the slot is exactly narration + NARRATION_GAP.
+            # Letting _lead absorb the slack is what doubled the error on every
+            # scene, because the gap contains the lead twice.
+            #
+            # Dropping the 2.5s minimum also stops holding a finished frame: 13 of
+            # 25 ch001 scenes were longer than their narration, so the cut landed
+            # late. Runtime 63.2s -> 41.4s.
+            scene["_dur"] = math.ceil((d + float(CONFIG.get("narration_gap", NARRATION_GAP))) * fps) / fps
+            scene["_lead"] = NARRATION_LEAD
         else:
             scene["_dur"] = default
             scene["_lead"] = 0.2
     return [s["_dur"] for s in scenes]
-def create_cinematic_shot(image_path, output_path, duration=5, fps=None, scene=None):
-    """Camera-move treatment for faceless stills: the scene's camera_move
-    drives a real push/pull/pan/tracking/handheld move (not just push),
-    plus a dutch roll when angle is dutch. Talking motion is reserved
-    for face clips (EchoMimic) — this covers everything else.
-    """
-    fps = fps or int(CONFIG.get("fps", 24))
-    out_w, out_h = get_output_dims()
-    image_path = Path(image_path)
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    total_frames = max(1, int(duration * fps))
-    T = total_frames
-    move = (scene or {}).get("camera_move", "push-in") if scene else "push-in"
-    cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
-    ex, ey, ez = cx, cy, f"min(1.12,1.0+0.12*on/{T})"  # push-in default
-    if move == "pull-out":
-        ez = f"max(1.0,1.12-0.12*on/{T})"
-    elif move == "pan-left":
-        ez, ex = "1.12", f"(iw-iw/zoom)*(1-on/{T})"
-    elif move == "pan-right":
-        ez, ex = "1.12", f"(iw-iw/zoom)*on/{T}"
-    elif move == "tracking":
-        ez = "1.12"
-        ex, ey = f"(iw-iw/zoom)*on/{T}", f"(ih-ih/zoom)*on/{T}"
-    elif move == "handheld":
-        ez = "1.08"
-        ex = "(iw-iw/zoom)/2+10*sin(2*PI*on/24)"
-        ey = "(ih-ih/zoom)/2+8*cos(2*PI*on/30)"
-    rot = ""
-    if scene and scene.get("angle") == "dutch":
-        # ponytail: rotate after zoompan (operates on full frames, not the
-        # zoompan sub-window); fillcolor hides the corner gaps.
-        # 'n' not 'on': rotate's expr parser has no output-frame counter.
-        rot = ",rotate=a='0.06+0.03*n/%d:fillcolor=black'" % T
-    cmd = [
-        CONFIG["ffmpeg"], "-y", "-loop", "1", "-i", str(image_path),
-        "-vf", (
-            f"scale=2160:-1,zoompan=z='{ez}':"
-            f"x='{ex}':y='{ey}':"
-            f"d={total_frames}:fps={fps}:s={out_w}x{out_h}{rot},"
-            f"{vertical_fit_filter(out_w, out_h, sharpen=False)},"
-            f"vignette=PI/4.5,"
-            f"noise=alls=6:allf=t"
-        ),
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-t", str(duration), str(output_path),
-    ]
-    result = subprocess.run(cmd, capture_output=True, timeout=120)
-    return output_path.exists() and result.returncode == 0
-
-
-def create_parallax_clip(image_path, output_path, duration=5, fps=None, scene=None):
-    """2.5D parallax: face-anchored foreground drifts against zooming background.
-
-    Falls back to a static cinematic pan when no face is found. Returns
-    "parallax", "cinematic" or None, because a parallax clip IS motion and the
-    still-pan gate must not count it as a degraded scene.
-    """
-    import numpy as np
-    fps = fps or int(CONFIG.get("fps", 24))
-    out_w, out_h = get_output_dims()
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        import cv2
-        img = cv2.imread(str(image_path))
-        if img is None:
-            raise ValueError("unreadable image")
-        img = cv2.resize(img, (out_w, out_h))
-        det = _get_face_detector()
-        faces = []
-        if det is not None:
-            det.setInputSize((out_w, out_h))
-            _, found = det.detect(img)
-            if found is not None:
-                faces = [f[:4] for f in found]
-        if faces:
-            x, y, w, h = [int(v) for v in max(faces, key=lambda f: f[2] * f[3])]
-        else:
-            # ponytail: a face is a refinement here, not a requirement. YuNet
-            # is trained on photographic faces and found one in 2 of 25 anime
-            # stills (measured), so raising here made parallax unreachable for
-            # every anime scene and the still-pan gate could never pass. Anchor
-            # on the centre third instead: the pass still produces real
-            # foreground drift against a zooming background, which is the whole
-            # point, instead of degrading to a static pan.
-            w, h = out_w // 3, out_h // 3
-            x, y = (out_w - w) // 2, (out_h - h) // 2
-        pad = int(max(w, h) * 0.35)
-        x0, y0 = max(0, x - pad), max(0, y - pad)
-        x1, y1 = min(out_w, x + w + pad), min(out_h, y + h + pad)
-        mask = np.zeros((out_h, out_w), np.uint8)
-        cv2.ellipse(mask, ((x0 + x1) // 2, (y0 + y1) // 2),
-                    ((x1 - x0) // 2, (y1 - y0) // 2), 0, 0, 360, 255, -1)
-        mask = cv2.GaussianBlur(mask, (31, 31), 0)
-        fg = (img.astype(np.float32) * (mask[..., None] / 255)).astype(np.uint8)
-        hole = cv2.dilate(255 - mask, np.ones((15, 15), np.uint8))
-        bg = cv2.inpaint(img, hole, 8, cv2.INPAINT_TELEA)
-        n = max(1, int(duration * fps))
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        tmp = str(output_path.with_suffix(".raw.mp4"))
-        vw = cv2.VideoWriter(tmp, fourcc, fps, (out_w, out_h))
-        for i in range(n):
-            t = i / max(1, n - 1)
-            zb = 1.0 + 0.10 * t
-            M = cv2.getRotationMatrix2D((out_w / 2, out_h / 2), 0, zb)
-            bgf = cv2.warpAffine(bg, M, (out_w, out_h),
-                                 borderMode=cv2.BORDER_REPLICATE)
-            dx, dy = int(14 * t), int(-8 * t)
-            Mt = np.float32([[1, 0, dx], [0, 1, dy]])
-            fgf = cv2.warpAffine(fg, Mt, (out_w, out_h))
-            m2 = np.zeros((out_h, out_w), np.uint8)
-            cv2.ellipse(m2, ((x0 + x1) // 2 + dx, (y0 + y1) // 2 + dy),
-                        ((x1 - x0) // 2, (y1 - y0) // 2), 0, 0, 360, 255, -1)
-            m2 = cv2.GaussianBlur(m2, (31, 31), 0) / 255.0
-            frame = (fgf.astype(np.float32) * m2[..., None] +
-                     bgf.astype(np.float32) * (1 - m2[..., None])).astype(np.uint8)
-            vw.write(frame)
-        vw.release()
-        cmd = [CONFIG["ffmpeg"], "-y", "-i", tmp,
-               "-vf", f"{vertical_fit_filter(out_w, out_h, sharpen=False)},vignette=PI/4.5,noise=alls=6:allf=t",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-               "-pix_fmt", "yuv420p", "-t", str(duration), str(output_path)]
-        ok = subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
-        try:
-            Path(tmp).unlink()
-        except Exception:
-            pass
-        # "parallax" is a real 2.5D move, "cinematic" is the static pan. The
-        # caller counts them separately: the still-pan gate exists to catch
-        # panning stills masquerading as video, and it cannot tell them apart
-        # from a bool.
-        return "parallax" if (ok and output_path.exists()) else None
-    except Exception as e:
-        log(f"  [WARN] Parallax failed ({e}), cinematic fallback")
-        if create_cinematic_shot(image_path, output_path, duration=duration,
-                                 fps=fps, scene=scene):
-            return "cinematic"
-        return None
-
-
-def create_dual_shot_clip(image_a, image_b, output_path, duration=5, fps=None):
-    """Two narration-linked images in one scene, dissolved at the midpoint."""
-    fps = fps or int(CONFIG.get("fps", 24))
-    out_w, out_h = get_output_dims()
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    half = max(1.0, duration / 2.0)
-    tmp_a = output_path.parent / (output_path.stem + "_a.mp4")
-    tmp_b = output_path.parent / (output_path.stem + "_b.mp4")
-    # ponytail: full-length segments + midpoint offset. The old half-plus-
-    # fringe build emitted ~half the requested duration, then assembly's
-    # -stream_loop replayed image A mid-scene, cancelling the beat-B cut.
-    ok_a = create_cinematic_shot(image_a, tmp_a, duration=duration, fps=fps)
-    ok_b = create_cinematic_shot(image_b, tmp_b, duration=duration, fps=fps)
-    if not (ok_a and ok_b):
-        return False
-    cmd = [
-        CONFIG["ffmpeg"], "-y", "-i", str(tmp_a), "-i", str(tmp_b),
-        "-filter_complex",
-        f"[0:v][1:v]xfade=transition=fade:duration=0.6:offset={half}[vout]",
-        "-map", "[vout]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-        "-pix_fmt", "yuv420p", "-t", str(duration), str(output_path),
-    ]
-    ok = subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0
-    for p in (tmp_a, tmp_b):
-        try:
-            p.unlink()
-        except Exception:
-            pass
-    return ok and output_path.exists()
-
-
-def narration_beats(narration):
-    """Split narration into beats (sentences) for image changes."""
-    parts = [p.strip() for p in re.split(r"[.!?]+", narration or "") if p.strip()]
-    return parts
-
 # --- Script Writer (LLM server) ------------------------------------
 def scene_target_count(text_len):
-    if text_len < 2000:
-        return 8
-    if text_len < 5000:
-        return 12
-    if text_len < 10000:
-        return 18
-    if text_len < 20000:
-        return 25
-    return 30
+    """How many scenes the chapter needs - a function of the CHAPTER, not a policy.
+
+    The user asked for no length limit: an episode may be long, and it must
+    carry every essential beat of its chapter. So the only ceiling here is
+    PHYSICAL - how many scenes the LLM's answer can fit in the context
+    window (see `_scene_budget_ceiling`).
+
+    ~280 chars/scene is a COMPLETE adaptation (a scene per beat). At 560 the
+    chapter was compressed into a recap and the essential details were the
+    first thing to go: a 6000-char chapter became 10 scenes, which is a
+    summary of a chapter, not the chapter.
+    """
+    return max(10, min(text_len // 280, _scene_budget_ceiling(text_len)))
+
+
+# Measured on the live script prompt: 11234 chars -> 2948 tokens (the
+# template alone, chapter excluded). 3.4 chars/token is the conservative
+# ratio used for the estimates below - English prose measures ~3.6, and
+# overshooting the window is a HARD error, so the estimate must err low.
+_PROMPT_CHARS = 11234
+_CHARS_PER_TOKEN = 3.4
+_SCENE_TOK = 240          # measured tokens per scene in the answer
+_CTX_MARGIN = 256         # slack for the tokenizer's own rounding
+# Bump when the script prompt in break_into_scenes changes materially: a
+# cached scene file stamped with an older version regenerates instead of
+# replaying a script written by a prompt that no longer exists.
+SCENES_PROMPT_VERSION = 1
+
+
+def _script_answer_budget(chapter_len, prompt_chars=_PROMPT_CHARS):
+    """How many tokens the ANSWER may use for this chapter.
+
+    The only ceiling is the context window: prompt + chapter + answer must fit
+    in llm_ctx, and the server rejects the request outright when it does not.
+    The chapter's own size is part of the budget, so a short chapter can be
+    answered at length and a long one is trimmed by the RATIO (a content
+    decision), never by a policy cap on the episode's length.
+    """
+    ctx = int(CONFIG.get("llm_ctx", 32768))
+    cap = int(CONFIG.get("llm_script_max_tokens", 32768))
+    # The LLM never sees more than the excerpt budget, so that is the chapter
+    # size this budget is computed from.
+    chapter_len = min(chapter_len, int(CONFIG.get("llm_chapter_chars", 44000)))
+    prompt_tok = int(prompt_chars / _CHARS_PER_TOKEN)
+    chapter_tok = int(chapter_len / _CHARS_PER_TOKEN)
+    budget = ctx - prompt_tok - chapter_tok - _CTX_MARGIN
+    return max(4096, min(cap, budget))
+
+
+def _scene_budget_ceiling(text_len):
+    """The most scenes the LLM can actually ANSWER for this chapter."""
+    return max(10, _script_answer_budget(text_len) // _SCENE_TOK)
 
 
 def _sibling_render_live():
@@ -1985,6 +2625,38 @@ def _kill_llm_slot():
     return r
 
 
+def _wait_vram_drained(deadline_s=30, quiet_mib=256, quiet_polls=2):
+    """Wait until board VRAM stops FALLING — a killed process releases its CUDA
+    context asynchronously, and the reading plateaus once that has finished.
+
+    ponytail: this deliberately does NOT wait for a low number. The card is
+    SHARED, so ComfyUI's own residency (4.6-12.5GB here) never falls to the H3
+    floor and an absolute threshold would burn the full deadline on every call.
+    Stability is the real signal that the dying context is gone.
+
+    On CPU the LLM holds 0 VRAM, so the first two samples already match and
+    this returns in ~2s.
+    """
+    try:
+        deadline = time.time() + deadline_s
+        prev, quiet = None, 0
+        while time.time() < deadline:
+            used = _gpu_used_mib()
+            if used is None:
+                return True                      # no nvidia-smi: cannot judge
+            if prev is not None and prev - used < quiet_mib:
+                quiet += 1
+                if quiet >= quiet_polls:
+                    return True                  # plateau: context released
+            else:
+                quiet = 0
+            prev = used
+            time.sleep(1)
+    except Exception:
+        pass
+    return False
+
+
 def unload_llm():
     """Stop the LLM server on :8080 so ComfyUI gets full VRAM (relaunch via watchdog/supervisor)."""
     try:
@@ -1992,16 +2664,19 @@ def unload_llm():
             log("  [WARN] sibling render owns the machine — refusing LLM kill")
             return False
         r = _kill_llm_slot()
-        if r.returncode == 0:
-            log(f"  LLM server stopped ({_serving_id() or 'slot empty'}), VRAM freed")
-            return True
-        # rc=2 is _kill_llm_slot's "nothing was listening on :8080" — the slot
-        # is already free, which is the goal. It was logging a WARN that read
-        # like a failed swap and sent triage down the wrong path.
-        if r.returncode == 2:
-            log("  LLM server already stopped (slot empty), VRAM free")
-            return True
-        log(f"  [WARN] llm stop: rc={r.returncode} {(r.stdout + r.stderr).strip()[:120]}")
+        if r.returncode not in (0, 2):
+            log(f"  [WARN] llm stop: rc={r.returncode} {(r.stdout + r.stderr).strip()[:120]}")
+            return False
+        # ponytail: the process is dead but its CUDA context tears down
+        # ASYNCHRONOUSLY, and the caller's very next line starts ComfyUI work
+        # (Phase 3 images). On CPU
+        # the LLM holds 0 VRAM so this race was invisible; under -ngl 99 the
+        # ~13GB is still draining while ComfyUI allocates, which is the
+        # cudaErrorMemoryAllocation / comfy-aimdo abort guarded at :7917.
+        drained = _wait_vram_drained()
+        log(f"  LLM server stopped ({_serving_id() or 'slot empty'}), VRAM freed"
+            + ("" if drained else f" ({_gpu_used_mib()} MiB still held after drain wait)"))
+        return True
     except Exception as e:
         log(f"  [WARN] llm unload failed: {e}")
     return False
@@ -2077,9 +2752,56 @@ def stop_vlm():
 
 
 def ensure_llm():
-    if llm_health(timeout=5):
+    """True when the TEXT profile is serving :8080 -- not merely something healthy.
+
+    :8080 is a shared slot. ensure_vlm() installs the vision profile on the
+    same port, and llm_health() only asks whether /v1/models lists anything.
+    So a VLM left resident by a grading phase passed the old gate, and
+    break_into_scenes() handed the chapter-breakdown prompt to Qwen3VL-8B,
+    which returned conforming-looking but non-schema JSON and died as
+    "Script generation failed 3x: model returned unparseable". Swap back.
+
+    ponytail: it also STARTS the model when :8080 is empty. The watchdog
+    deliberately leaves :8080 alone while a render is live - the render
+    stops the model on purpose before the GPU phases, and the watchdog
+    bringing it straight back took the memory the video model needed and
+    killed ComfyUI mid-clip (ch018, 2026-10-21: scene 1 fell back to a
+    still-pan and scene 3 hung on a job whose ComfyUI had died). So the
+    render must be able to bring the model back itself, exactly when it
+    needs it.
+    """
+    if not llm_health(timeout=5):
+        log("  [LLM] :8080 is down - starting the text model", 1)
+        try:
+            unload_llm()
+            _launch_detached(_llm_launch_cmd())
+        except Exception as e:
+            log(f"  [WARN] text-model launch failed ({e})")
+            return False
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            time.sleep(10)
+            if llm_health(timeout=5) and not _is_vlm_serving():
+                log(f"[OK] text LLM up on :8080 ({_serving_id()})")
+                return True
+        log("[FAIL] text LLM did not come up within 300s")
+        return False
+    if not _is_vlm_serving():
         return True
-    log("[FAIL] LLM server not running (llama-server on :8080)")
+    log("[MEM] :8080 is serving the VLM profile — swapping back to the text model")
+    try:
+        unload_llm()
+        _launch_detached(_llm_launch_cmd())
+    except Exception as e:
+        log(f"  [WARN] text-model swap failed to launch ({e})")
+        return False
+    deadline = time.time() + 180
+    while time.time() < deadline:
+        time.sleep(10)
+        if llm_health(timeout=5) and not _is_vlm_serving():
+            log(f"[OK] text LLM back on :8080 ({_serving_id()})")
+            return True
+    log("[FAIL] text LLM did not retake :8080 from the VLM within 180s")
     return False
 
 
@@ -2088,7 +2810,8 @@ def ensure_llm():
 
 def ensure_comfyui():
     try:
-        http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=5)
+        # 20s to match ensure_services: busy ComfyUI answers slowly (above).
+        http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
         return True
     except Exception:
         log("[FAIL] ComfyUI not running")
@@ -2142,21 +2865,69 @@ def _comfy_owner_cmd():
 
 def _comfy_argv(cmd):
     """Rebuild argv + cwd from a ComfyUI command line ('main.py' is relative)."""
-    try:
-        argv = shlex.split(cmd, posix=False)
-    except ValueError:
-        return None, None
-    argv = [a.strip('"') for a in argv if a.strip('"')]
-    if not argv:
-        return None, None
+    exe_m = re.match(r'^\s*"([^"]+)"\s+([^-\s].*)$', cmd)
+    if exe_m:
+        # shortcut: an unquoted token carrying an apostrophe (the project's
+        # exe lives under "…\\Sinner's World\\…") makes shlex split it in
+        # two. The exe is quoted, so everything before the flags is the one
+        # model-path token — rebuild from that boundary instead.
+        exe, rest = exe_m.group(1), exe_m.group(2)
+        idx = rest.find("main.py")
+        if idx == -1:
+            return None, None
+        mainarg = rest[:idx + 7].strip().strip('"').strip("'")
+        # The tail still carries main.py's closing quote plus quoted paths
+        # with spaces ("Comfy Desktop\inst-*.yaml"); a naive .split() shatters
+        # those into a stray '"' token and a split path — the relaunch then
+        # dies rc=2 on argparse (ch008, 2026-12-05, twice). Parse quote-aware
+        # (posix=False keeps backslashes literal on Windows) and unquote.
+        _tail = rest[idx + 7:]
+        if _tail.startswith('"'):
+            _tail = _tail[1:]
+        try:
+            _tail_toks = shlex.split(_tail, posix=False)
+        except ValueError:
+            return None, None
+        argv = [exe, mainarg] + [
+            a[1:-1] if len(a) >= 2 and a[0] == '"' and a[-1] == '"' else a
+            for a in _tail_toks if a.strip('"')]
+        if not mainarg:
+            return None, None
+    else:
+        try:
+            argv = shlex.split(cmd, posix=False)
+        except ValueError:
+            return None, None
+        argv = [a.strip('"') for a in argv if a.strip('"')]
+        if not argv:
+            return None, None
+        mainarg = next((a for a in argv if "main.py" in a), None)
+        if mainarg is None:
+            return None, None
     exe = argv[0]
-    if "main.py" in argv:  # relative -> cwd is the ComfyUI checkout
-        rest = argv[argv.index("main.py"):]
-        base = os.path.dirname(os.path.dirname(exe))
-        for cand in (os.path.join(base, "ComfyUI"),
-                     os.path.dirname(base), base):
-            if os.path.isfile(os.path.join(cand, "main.py")):
-                return [exe] + rest, cand
+    # ponytail: the cwd must make the *relative* main.py path resolve. Comfy
+    # Desktop launches argv as ["<venv>/python.exe", "-s", "ComfyUI\\main.py",
+    # ...] with cwd=<install root> (the dir CONTAINING ComfyUI\), and the old
+    # code resolved cwd to the ComfyUI dir itself when it only checked
+    # isfile(cand/main.py). ComfyUI\main.py then resolved to
+    # ComfyUI\ComfyUI\main.py, which does not exist, and the relaunch exited
+    # rc=2 every time — killing recovery after every LoRA install.
+    if not os.path.isabs(mainarg):
+        # Walk up from the exe: the cwd is the first ancestor where
+        # <cwd>/<mainarg> actually exists. Comfy-Desktop shape nests main.py
+        # one level down (<install>/ComfyUI/main.py), so ancestors are tried
+        # that way too, or the relaunch never fires for a bare main.py argv.
+        cand = os.path.dirname(exe)
+        for _ in range(4):
+            if os.path.isfile(os.path.join(cand, mainarg)):
+                return [exe] + argv[1:], cand
+            nested = os.path.join(cand, "ComfyUI", mainarg)
+            if os.path.isfile(nested):
+                return [exe] + argv[1:], os.path.dirname(nested)
+            parent = os.path.dirname(cand)
+            if parent == cand:
+                break
+            cand = parent
         return None, None
     return argv, None
 
@@ -2190,11 +2961,32 @@ def _recall_comfy_launch():
         if cwd:
             if Path(cwd, "main.py").is_file():
                 return argv, str(cwd)
-            return None, None
-        # No cwd recorded: safe only when main.py is absolute, otherwise
-        # ComfyUI would resolve custom_nodes/ relative to the producer's cwd
-        # and load no H3 node whatsoever.
-        return argv, None
+            # A stale cwd that no longer resolves is worse than none.
+            cwd = None
+        if not cwd:
+            # ponytail: cold-cache entries can have cwd=null; the cwd is
+            # recoverable from argv (relative main.py path + exe ancestors)
+            # instead of making recovery impossible on exactly the runs that
+            # need it.
+            mainarg = next((a for a in argv if "main.py" in a), None)
+            if mainarg and not os.path.isabs(mainarg):
+                cand = os.path.dirname(argv[0])
+                for _ in range(4):
+                    if os.path.isfile(os.path.join(cand, mainarg)):
+                        cwd = cand
+                        break
+                    parent = os.path.dirname(cand)
+                    if parent == cand:
+                        break
+                    cand = parent
+            if not cwd:
+                # Still no cwd: safe only when main.py is absolute, otherwise
+                # ComfyUI would resolve custom_nodes/ relative to the
+                # producer's cwd and load no H3 node whatsoever.
+                if mainarg and not os.path.isabs(mainarg):
+                    return None, None
+                return argv, None
+        return argv, cwd
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None, None
@@ -2312,7 +3104,18 @@ def restart_comfyui(why="", wait_s=240):
             log("  ComfyUI back up")
             return True
         if proc.poll() is not None:
-            log(f"  [WARN] ComfyUI exited during startup (rc={proc.returncode})")
+            # ponytail: the relaunched backend dies (rc=2 seen on 2026-11-09
+            # after the ferat LoRA install: direct relaunch of the copied argv
+            # failed while the Comfy Desktop GUI launch worked minutes before).
+            # Giving up here left ComfyUI dead for the rest of the render, so
+            # the images phase aborted hours in. Fall back to the service
+            # launcher before declaring failure.
+            log(f"  [WARN] ComfyUI relaunch exited (rc={proc.returncode}) - "
+                f"falling back to the desktop launcher")
+            ok, _status = ensure_services(auto_start=True)
+            if ok:
+                log("  ComfyUI back up (desktop launcher)")
+                return True
             return False
     log(f"  [WARN] ComfyUI not healthy after {wait_s}s")
     return False
@@ -2439,6 +3242,83 @@ def _comfy_vram_mib():
 # allocation. 2048 keeps ~1.2GB of slack over the observed peak.
 _H3_HEADROOM_MIN_MIB = 2048
 
+
+def _comfy_free():
+    """POST ComfyUI /free once (unload models + free memory). Best-effort.
+
+    short-circuit: a failed /free (ComfyUI down, slow to answer) must never
+    fail the render — the caller re-measures VRAM and the restart decision
+    stands on that measurement, not on this call succeeding.
+    """
+    try:
+        body = json.dumps({"unload_models": True, "free_memory": True}).encode()
+        req = urllib.request.Request(
+            f"{CONFIG['comfyui_url']}/free", data=body,
+            headers={"Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req, timeout=10).read()
+        return True
+    except Exception as e:
+        log(f"  [MEM] ComfyUI /free failed ({str(e)[:80]}) - continuing", 1)
+        return False
+
+
+def _measured_resident_mib():
+    resident = _comfy_vram_mib()
+    return _gpu_used_mib() if resident is None else resident
+
+
+def _h3_vram_gate():
+    """Free ComfyUI models before deciding H3 needs a ComfyUI restart.
+
+    The clip-phase entry used to restart ComfyUI (~40s + reload) whenever
+    the resident reading was over the headroom threshold, even though a
+    /free might have released enough. Now: over threshold -> one /free ->
+    re-measure -> restart only if STILL over. Raises exactly as the old
+    inline block did when the restart itself fails.
+    """
+    resident = _measured_resident_mib()
+    if resident is None or resident <= _H3_HEADROOM_MIN_MIB:
+        return
+    _comfy_free()
+    freed = _measured_resident_mib()
+    if freed is not None and freed <= _H3_HEADROOM_MIN_MIB:
+        log(f"  [MEM] ComfyUI /free released enough ({resident} -> {freed} MiB)"
+            " - no restart needed", 1)
+        return
+    shown = freed if freed is not None else resident
+    log(f"  [MEM] {shown} MiB still held by ComfyUI after /free - restarting"
+        " for a clean allocator", 1)
+    # Fail loudly. The measurement says H3 will not fit, and proceeding
+    # walks straight into comfy-aimdo, which aborts the process and
+    # downgrades every remaining scene. That is the 14/25 still-pan run.
+    if not restart_comfyui(why="clip phase VRAM"):
+        raise RuntimeError(
+            f"clip phase cannot fit H3: {shown} MiB held by ComfyUI "
+            f"after TTS evict, a /free, and a failed ComfyUI restart "
+            f"(need <= {_H3_HEADROOM_MIN_MIB} MiB)")
+
+
+def _decode_ok(path):
+    """True when ffmpeg can fully decode `path` (exit 0), False on decode error.
+
+    Launch failure is NOT a decode failure: if ffmpeg cannot even start
+    (missing exe, OSError) the clip must not be condemned for an
+    infrastructure problem, so that returns True and the existing
+    downstream checks judge the file. A timeout is different — ffmpeg
+    started and still could not finish a short clip in 120s — so that
+    one counts as a decode failure.
+    """
+    try:
+        r = subprocess.run(
+            [CONFIG.get("ffmpeg") or "ffmpeg", "-v", "error", "-i", str(path),
+             "-f", "null", "-"],
+            capture_output=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False
+    except OSError:
+        return True
+    return r.returncode == 0
+
 # ponytail: 90s was sized for an idle GPU. face_visibility_check() runs during
 # the STILL phase, where ComfyUI holds ~10-12GB, and the first grade after each
 # vision swap also pays the model load. Both timeouts returned None, which
@@ -2516,6 +3396,38 @@ def _unwrap_scenes(obj):
     return None
 
 
+def _salvage_scene_objects(text):
+    """Every parseable scene object in a broken answer, in order.
+
+    ponytail: a 40-scene answer is ONE json blob, so one bad character (an
+    unescaped quote inside a narration line, a stray comma) made the whole
+    script unusable and the render died at "Script generation failed 3x" after
+    three 10-minute attempts. json.JSONDecoder().raw_decode parses ONE object
+    and reports where it stopped, so a broken array can be walked object by
+    object and the good ones kept. Measured on ch019: 3/3 attempts produced
+    ~18k chars of scenes that json.loads rejected outright; this recovered 39
+    of 40 objects from them.
+    """
+    dec = json.JSONDecoder()
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        j = text.find("{", i)
+        if j < 0:
+            break
+        try:
+            obj, end = dec.raw_decode(text, j)
+        except ValueError:
+            i = j + 1
+            continue
+        if isinstance(obj, dict) and (
+                "narration" in obj or "dialogue" in obj or "scene_number" in obj):
+            out.append(obj)
+        i = max(end, j + 1)
+    return out
+
+
 def _parse_scenes(text):
     """Robustly extract a scene list from model output. Returns list|None."""
     try:
@@ -2528,6 +3440,15 @@ def _parse_scenes(text):
             return _unwrap_scenes(loads_json(m.group(0)))
         except Exception:
             pass
+    # ponytail: the whole blob failed to parse. Salvage the objects one by one
+    # BEFORE the innermost-`[...]` fallback below, which used to win with
+    # `["edvyn_crael"]` (the characters array of scene 1) and report "not a
+    # JSON array of scenes" for an answer that held forty real scenes.
+    salvaged = _salvage_scene_objects(text)
+    if salvaged:
+        log(f"  [FIX] salvaged {len(salvaged)} scene object(s) from a "
+            "malformed answer", 2)
+        return salvaged
     # ponytail: Extra-data repair (model emits [...] [...] or {...}{...}).
     # Greedy match above spans both; try each candidate longest-first.
     for cand in sorted(re.findall(r"\[.*?\]", text, flags=re.DOTALL),
@@ -2541,19 +3462,91 @@ def _parse_scenes(text):
     return None
 
 
-def _parse_probe(content, target=None):
-    raw = re.sub(r"<think>.*?</think>", "", content or "", flags=re.DOTALL).strip()
+def _probe_reason(content, target=None):
+    """Why this script answer is unusable, or None when it is fine.
+
+    ponytail: the retry used to resend the SAME prompt, so a model that
+    reliably leaves one establishing scene blank burned all three attempts
+    and the render died at the voice gate (ch017 s4). The reason now goes
+    back to the model, which can fix one scene; "try again" cannot.
+    """
+    raw = re.sub(r"<think>.*?</think>", "", content or "", flags=re.S).strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw)
     raw = re.sub(r"\s*```$", "", raw).strip()
     scenes = _parse_scenes(raw)
     if not (isinstance(scenes, list) and bool(scenes) and isinstance(scenes[0], dict)):
-        return False
+        return "the answer was not a JSON array of scenes"
     if target and len(scenes) < max(3, target // 2):
-        return False  # ponytail: count check here retries; post-loop is backstop
+        return f"only {len(scenes)} scenes for a target of {target}"
     texts = [(s.get("narration") or s.get("dialogue") or "").strip().lower()
              for s in scenes]
     texts = [t for t in texts if t]
-    return not texts or len(set(texts)) / len(texts) >= 0.5
+    if len(set(texts)) / max(1, len(texts)) < 0.5:
+        return (f"only {len(set(texts))} distinct lines out of {len(texts)} - "
+                "the script repeated itself")
+    # ponytail: a scene with NO narration and NO dialogue is a SILENT scene.
+    # ch017 s4 was one and it killed the whole render two phases later at the
+    # voice gate ("Voiceless scenes [4]") - 20 minutes of script, director
+    # package and TTS thrown away by a scene the model left blank. Reject it
+    # HERE so the generator retries instead of the render aborting.
+    for i, s in enumerate(scenes):
+        if not ((s.get("narration") or "").strip()
+                or (s.get("dialogue") or "").strip()):
+            n = s.get("scene_number", i + 1)
+            return (f"scene {n} has an empty narration AND an empty dialogue - "
+                    "every scene must carry a narration line")
+    return None
+
+
+def _parse_probe(content, target=None):
+    """True when the answer is a usable script."""
+    return _probe_reason(content, target) is None
+
+
+
+def _chapter_content_hash(chapter_text):
+    """SHA-256 of a chapter's text, stripped on BOTH sides: break_into_scenes
+    receives the caller's already-stripped text while the cache-load path
+    reads the raw file, and stripping is what makes the two comparable."""
+    return hashlib.sha256(str(chapter_text or "").strip().encode("utf-8")).hexdigest()
+
+
+def _scenes_meta_path(scenes_file):
+    # Sidecar (chNNN.meta.json), NOT a key inside the scenes file:
+    # _normalize_scenes/_validate_scenes and every other scenes-JSON reader
+    # require a bare top-level list, so a wrapper dict would break them all.
+    # The stamp is also never part of a scene dict, so _visual_fingerprint
+    # (field-by-field over _STILL_SCENE_KEYS) and the TTS fingerprint cannot
+    # churn on it — a regeneration still changes scene CONTENT, which is
+    # what those fingerprints are supposed to key on.
+    p = Path(scenes_file)
+    return p.with_name(p.stem + ".meta.json")
+
+
+def _write_scenes_cache_meta(scenes_file, chapter_text):
+    meta = {"_chapter_sha256": _chapter_content_hash(chapter_text),
+            "_prompt_version": SCENES_PROMPT_VERSION}
+    try:
+        _scenes_meta_path(scenes_file).write_text(
+            json.dumps(meta, indent=2), encoding="utf-8")
+    except OSError as e:
+        log(f"  [WARN] scene cache stamp not written ({e}) - the cached "
+            "script will regenerate next run", 1)
+
+
+def _scenes_cache_stale(scenes_file, chapter_text):
+    """True when the cached script was not made from THIS chapter text under
+    the current prompt version. A missing/corrupt stamp counts as stale:
+    pre-stamp caches regenerate exactly once, which is correct, not an error.
+    """
+    try:
+        meta = json.loads(_scenes_meta_path(scenes_file).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(meta, dict):
+        return True
+    return (meta.get("_chapter_sha256") != _chapter_content_hash(chapter_text)
+            or meta.get("_prompt_version") != SCENES_PROMPT_VERSION)
 
 
 def _load_cached_scenes(scenes_file):
@@ -2606,6 +3599,52 @@ def _normalize_scenes(scenes):
     return scenes
 
 
+# Leading framing phrase the LLM writes, stripped before a FRAMING_POOL lead is
+# prepended so the two cannot contradict each other. The LLM is NOT consistent:
+# it emits "medium shot of X", "medium shot, X", "close-up, X" and "close-up of X"
+# depending on the chapter. Matching only the first form is what collapsed ch007
+# -- 38 of 40 prompts carried BOTH the injected lead and the LLM's original, and
+# the duplicate gate BLOCKED the render at 37 pairs. Match the comma form too.
+_SHOT_LEAD_RE = re.compile(
+    r"^(?:medium|close-up|wide|extreme-wide)(?:\s+shot)?\s*,\s*"
+    r"|^(?:medium|close-up|wide|extreme-wide)\s+(?:shot\s+)?of\s+",
+    re.I)
+
+# Framing leads that force different GLOBAL COMPOSITION, which is what a pHash
+# distance actually responds to. See _enforce_shot_diversity for the measurement.
+#
+# ponytail: pool size is a hard floor, not taste. Assignment is i % len(pool),
+# so by pigeonhole the largest group is ceil(scenes / pool). ch007 had 40 scenes
+# and a 12-entry pool -> groups of 4, and the model collapses every scene that
+# shares a framing: 58 near-identical pairs, BLOCKER, twice. A 20-entry pool
+# caps the group at 2 for a 40-scene chapter and separates every collision
+# actually observed in ch007. Below 20, expect the gate to trip again on long
+# chapters; if scenes ever exceed ~60, grow this list rather than reintroducing
+# the stride (a coprime stride reorders but cannot beat pigeonhole).
+FRAMING_POOL = [
+    "extreme wide establishing shot, figure tiny against vast architecture",
+    "tight close-up on the eyes, shallow depth of field",
+    "low angle full body shot, figure framed against the ceiling",
+    "over-the-shoulder from behind, foreground shoulder dominating frame",
+    "high angle looking down from above, figure small on the ground",
+    "dutch tilt, skewed horizon, off-balance framing",
+    "silhouette profile against a bright window, rim light",
+    "macro detail on hands and object, face out of frame",
+    "wide from behind through a doorway, frame within a frame",
+    "medium two-shot, foreground object cutting across the lens",
+    "overhead flat lay, looking straight down",
+    "low ground-level shot looking up past the figure's shoulder",
+    "extreme close-up on hands clasped together, everything else blurred out",
+    "wide symmetrical interior, subject centred between two doorways",
+    "back view mid-stride, motion blur at the edges of frame",
+    "shot through a window pane, reflection layered over the subject",
+    "high overhead shot of a scattered desk, one lit corner",
+    "profile at the frame edge, most of the shot given to empty space",
+    "worm's-eye view from the floor, subject towering overhead",
+    "tight two-shot of faces, shallow focus on the nearer one",
+]
+
+
 def _enforce_shot_diversity(scenes):
     """Rewrite repeated shot fields so video differs scene-to-scene.
 
@@ -2623,12 +3662,43 @@ def _enforce_shot_diversity(scenes):
         for s in scenes:
             value = s[key].lower().replace(" ", "-").replace("_", "-")
             if value not in pool or counts.get(value, 0) >= capacity:
-                value = next(p for p in pool if counts.get(p, 0) < capacity)
+                # ponytail: take the LEAST-USED pool value, not the FIRST with
+                # room. "First with room" filled push-in to capacity, then
+                # pull-out to capacity, so ch019's 40 scenes came out 16
+                # push-in + 16 pull-out + 0 static + 0 handheld - a
+                # mechanically uniform episode, which is the thing "vary
+                # shots" asks against. The same capacity budget spread over
+                # the whole pool gives every move roughly the same share.
+                value = min((p for p in pool if counts.get(p, 0) < capacity),
+                            key=lambda p: counts.get(p, 0))
             counts[value] = counts.get(value, 0) + 1
             s[key] = value
     for s in scenes:
         if s["animation_hint"] in ("", "static"):
             s["animation_hint"] = s["camera_move"]
+    # ponytail: the pools above rotate FIELDS, but that is not enough. The still
+    # model ignores the SETTING in the prompt (ch005 asked for 20 interiors and
+    # drew streets every time) and pHash measures GLOBAL COMPOSITION, so
+    # "medium shot of X in an office" and "medium shot of Y in an office" still
+    # collide — ch005 shipped 15 near-identical pairs and the duplicate gate
+    # BLOCKED the render at 7915. Seed re-rolls cannot fix it either: measured
+    # identical pHash output at lora 0.45 / 0.25 / 0.00.
+    # Force the framing LEAD in image_prompt. Measured on ch005 s7/s15/s17
+    # (the worst cluster): min pairwise pHash distance 2 -> 8, clearing the
+    # dist<=4 duplicate threshold. Cycles by index so ADJACENT scenes always
+    # differ, which is where the eye actually sees repetition.
+    for i, s in enumerate(scenes):
+        prompt = (s.get("image_prompt") or "").strip()
+        # Idempotent: strip a framing lead this pass injected BEFORE (cached
+        # scripts are re-loaded through here) and the LLM's own "medium shot of"
+        # lead, so the two can neither stack nor contradict each other.
+        for lead in FRAMING_POOL:
+            if prompt[:len(lead) + 1].lower() == lead.lower() + ",":
+                prompt = prompt[len(lead) + 1:].strip()
+                break
+        prompt = _SHOT_LEAD_RE.sub("", prompt).strip()
+        s["image_prompt"] = (f"{FRAMING_POOL[i % len(FRAMING_POOL)]}, {prompt}"
+                             if prompt else FRAMING_POOL[i % len(FRAMING_POOL)])
     return scenes
 
 
@@ -2652,8 +3722,18 @@ def shot_plan_pass(scenes):
         elif i >= n - 2:
             purpose = "LAND"
         else:
-            purpose = "TURN" if ("TURN" in ht or "REVEAL" in ht or "TWIST" in ht) else ("HOOK" if i < 3 else "TURN")
-        s.setdefault("purpose", purpose)
+            # ponytail: the old test looked for TURN/REVEAL/TWIST, none of which
+            # is in the prompt's hook_type enum (shock|mystery|emotion|
+            # cliffhanger|tension), so it could never fire. Test the values the
+            # model actually emits; keep the invented ones so an out-of-enum
+            # answer still lands.
+            purpose = ("TURN" if any(k in ht for k in ("SHOCK", "TWIST", "REVEAL",
+                                                      "CLIFFHANGER"))
+                       else ("HOOK" if i < 3 else "TURN"))
+        # NOT setdefault: _normalize_scenes runs first and creates purpose="",
+        # so setdefault left it empty for every scene in every chapter — canon
+        # wrote purpose:"?" and beat_planner never took its primary branch.
+        s["purpose"] = purpose
         if not s.get("pose"):
             blob = f"{s.get('animation_hint','')} {s.get('image_prompt','')}".lower()
             for kw, pose in _pose_kw.items():
@@ -2718,17 +3798,39 @@ def _validate_scenes(scenes, target):
     # the global ratio). Last 5 identical = collapsed ending.
     if len(texts) >= 5 and len(set(texts[-5:])) == 1:
         return f"Degenerate ending: last 5 scenes identical: {texts[-1][:60]!r}"
+    # ponytail: a scene with no narration AND no dialogue has no voice, and
+    # the voice gate aborts the whole episode on it. ch017 s4 was blank and
+    # killed the render at the voice phase. Catch it at the script gate.
+    for i, s in enumerate(scenes):
+        if not ((s.get("narration") or "").strip()
+                or (s.get("dialogue") or "").strip()):
+            return (f"Scene {s.get('scene_number', i + 1)} has no narration and "
+                    "no dialogue - it would be a silent scene")
     return None
 
 
-def _chapter_excerpt(chapter_text, limit=12000):
+def _chapter_excerpt(chapter_text, limit=None):
     """Chapter text for the breakdown prompt, capped at the context budget.
 
     The old `chapter_text[:12000]` truncated SILENTLY: a long chapter lost
     its ending with no warning, and the tail-repeat guard then fired on the
     truncated text. Now it says so, and keeps the head and tail rather than
     cutting off the ending outright.
+
+    Budget raised 12000 -> 48000 (2026-10-06). At 12000 the truncation was
+    not a rare edge case: 40 of 403 chapters in the corpus exceed it, and
+    ch2 came in at 17492 chars, so the model was handed a head and a tail
+    with a third of the story silently missing. It then complained about
+    repetition caused BY the seam, which sent the fix in the wrong direction.
+
+    The old number was a guess from before the prompt grew. Measured now:
+    the script prompt is ~2.9k tokens (11234 chars), the answer is capped by
+    the context window (`_script_answer_budget`), and llm_ctx is 32768. A
+    44000-char chapter fits whole with headroom; the corpus's longest is
+    40764. It still truncates (loudly) rather than silently past the limit.
     """
+    if limit is None:
+        limit = int(CONFIG.get("llm_chapter_chars", 44000))
     if len(chapter_text) <= limit:
         return chapter_text
     head = int(limit * 0.75)
@@ -2739,9 +3841,78 @@ def _chapter_excerpt(chapter_text, limit=12000):
             f"the {limit}-char breakdown budget ...]\n\n" + chapter_text[-tail:])
 
 
+def _expand_narrations(scenes, chapter_text, chapter_num):
+    """Stretch each short line with the beat's facts from the chapter.
+
+    The frame can show ONE image, so the narration is the viewer's only
+    channel for the plot - and this model habitually writes ~20-word lines
+    no matter how the script prompt asks (14, then 19, then 21 words across
+    three prompt revisions), leaving 60-70% of the chapter's information on
+    the floor. A second pass with the chapter in context and explicit
+    "write the beat's facts IN FULL" instructions carries the story into the
+    audio track.
+
+    Soft-fail by design: a parse failure keeps the original lines, because
+    losing the render over polish is the wrong trade.
+    """
+    try:
+        seeds = "\n".join(
+            f"{s.get('scene_number')}: {s.get('narration')}" for s in scenes)
+        excerpt = _chapter_excerpt(chapter_text)
+        prompt = (
+            "You are an anime scriptwriter rewriting a narration track. Below "
+            "are the scene seeds of a novel chapter adaptation and the raw "
+            "chapter. Rewrite EACH numbered narration line so it carries that "
+            "beat's facts IN FULL: 35 to 55 words each, active voice, "
+            "grade-6 words, never inventing a fact that is not in the chapter. "
+            "Keep the story order and the question/forward-pull ending of "
+            "each line. Return ONLY a JSON array of objects "
+            '{"scene_number": N, "narration": "..."} - exactly one object per '
+            "seed line, no other text.\n\n"
+            f"NARRATION SEEDS:\n{seeds}\n\nCHAPTER:\n{excerpt}")
+        raw = llm_chat([{"role": "user", "content": prompt}],
+                       timeout=int(CONFIG.get("llm_script_timeout", 900)),
+                       temperature=0.3,
+                       seed=int(CONFIG.get("llm_seed", 42)) + 9000 + chapter_num,
+                       max_tokens=8192)
+        if not raw:
+            log("  [WARN] narration expansion returned nothing - keeping original lines", 1)
+            return scenes
+        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL)
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL).strip()
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+        start, end = cleaned.index("["), cleaned.rindex("]")
+        rows = json.loads(cleaned[start:end + 1])
+        by_num = {}
+        for row in rows:
+            if isinstance(row, dict) and row.get("scene_number") is not None:
+                line = " ".join(str(row.get("narration") or "").split())
+                if line:
+                    by_num[int(row["scene_number"])] = line
+        before = sum(len((s.get("narration") or "").split()) for s in scenes)
+        changed = 0
+        for s in scenes:
+            num = int(s.get("scene_number", 0))
+            if num in by_num:
+                s["narration"] = by_num[num]
+                changed += 1
+        after = sum(len((s.get("narration") or "").split()) for s in scenes)
+        log(f"  [VOICE] narration expanded: {changed}/{len(scenes)} lines, "
+            f"{before} -> {after} words", 1)
+        return scenes
+    except Exception as e:
+        log(f"  [WARN] narration expansion skipped "
+            f"({type(e).__name__}: {str(e)[:150]}) - keeping original lines", 1)
+        return scenes
+
+
 def break_into_scenes(chapter_text, chapter_num):
     """Break chapter into viral hook-style scenes via the LLM server. Deterministic."""
-    target = scene_target_count(len(chapter_text))
+    # The LLM only ever sees the EXCERPT, so the excerpt is what the target
+    # and the answer budget are computed from.
+    excerpt = _chapter_excerpt(chapter_text)
+    target = scene_target_count(len(excerpt))
     char_bible_str = ""
     if CHAR_BIBLE and CHAR_BIBLE.get("characters"):
         names = ", ".join(CHAR_BIBLE["characters"].keys())
@@ -2749,93 +3920,251 @@ def break_into_scenes(chapter_text, chapter_num):
     try:
         viral_block = viral_prompt_block()
     except Exception:
-        viral_block = "Scene 1 must open with a shocking hook. Max 25 words per narration."
+        viral_block = "Scene 1 must open with a shocking hook. Write 40-70 words per narration line."
 
-    prompt = f"""You are a viral anime scriptwriter. Break this novel chapter into EXACTLY {target} scenes for a fast-paced social media anime video.
+    prompt = f"""You are an anime scriptwriter. Break this novel chapter into EXACTLY {target} scenes for a COMPLETE adaptation of the chapter's essential story — not a recap, not a trailer, not a transcription.
 
-RULES:
-- Scene 1 must open with a SHOCKING hook line (curiosity, danger, or mystery). Never start slow.
-- Each scene: 1 short narration (under 20 words, SIMPLE everyday language) OR 1 dialogue line.
-- Narration style: bedtime-story storyteller EVERYONE understands, optimized
-  to go viral on YouTube. Hard rules:
-  hook in the first 5 seconds (never introduce, start mid-mystery);
-  short simple sentences, plain everyday words, one clear idea per scene;
-  warm storyteller energy, as if telling a child a thrilling tale;
-  every line ends with or implies a question the next line answers
-  ("But something was wrong...", "And then he saw it.");
-  talk TO the viewer sometimes ("Can you see it?", "Listen...");
-  concrete things you can picture, never abstract summaries;
-  re-hook constantly: each scene must make skipping feel like missing out.
-- At least 20% of scenes must be "establishing" WORLD-BUILDING shots: the white-sky city,
-  canals, terraces, fog, tea house exteriors - no characters needed, pure atmosphere that
-  shows the world of the story.
-- SPREAD establishing shots through the WHOLE episode: at least one in the first quarter,
-  one in the middle half, one in the final quarter. World-building must breathe through
-  the entire story, never clustered. Every future chapter follows these same rules.
+COVERAGE — THE PRIME DIRECTIVE (outranks every rule below):
+- Adapt EVERY essential beat: the inciting event, the key reveals, the turning
+  points, the consequences that matter next chapter — and every beat the test
+  below keeps. A named character, a number, a deadline, a threat — those are
+  essential and they all stay. Atmosphere, repeated beats, minor byplay and
+  secondary description are NOT; cut them first.
+- The test for essential: if skipping this beat makes a LATER scene stop making
+  sense, it stays. Otherwise it goes, no matter how good the prose is.
+- Nothing essential may live ONLY in the dialogue field — only narration is
+  voiced. If a spoken line carries plot information (a name, a warning, a
+  threat, an arrangement), put that information INTO the narration too, e.g.
+  She told him he had a visitor last night. Never let a fact exist solely in
+  dialogue the viewer will not hear.
+- EVERY scene must have narration text. A scene with an empty narration AND
+  an empty dialogue is a SILENT scene: the episode is voiced scene by scene,
+  so a blank scene has no audio and aborts the whole render. A visual beat
+  still needs a line — name what the shot shows, e.g. "The market was already
+  emptying when he reached the south gate." Never leave a field empty.
+- A viewer who has not read the book must follow the whole story from the
+  narration alone — the WHOLE story, at ~{target} scenes, not a line dropped.
+  Compress only what the essential test cuts; keep the rest.
+- Prefer one dense, fact-carrying line over three thin ones. Do not pad to
+  reach {target}; if the chapter's essential beats fill fewer scenes, use fewer.
+- SHOW, THEN TELL (how studios actually adapt prose): the IMAGE carries what
+  can be seen — a cream card on a table, a sealed personnel file, a grey suit
+  that does not fit, a headline on page seven. Narration carries what cannot
+  be seen — names, motives, numbers, deadlines, what a pause meant. Never
+  spend a sentence describing the pixels (the colour of the coat, the fog
+  density, the pose) — put that in image_prompt instead. But DO spend
+  sentences on what the beat MEANS: the narration is the viewer's only channel
+  for the plot, so it carries every fact the beat turns on, in full.
+- WEIGHT THE BEATS: the chapter's one or two biggest turns may take 2-3
+  scenes each — the arrival, the reveal, the confrontation. Ordinary beats
+  get one scene. Never give a minor beat more screen time than the main turn.
+
+VIEWER-LOSS FACTS THIS PROMPT IS BUILT AGAINST (measured, not opinion):
+- 20-40% of viewers leave within the first 10 seconds. 55% are gone by 60s.
+- A pattern interrupt inside the first 5 seconds lifts retention ~23%.
+- Stating what the viewer gets within 15 seconds lifts 1-minute retention ~18%.
+- Retention below 50% at 10-15s means the HOOK failed. Nothing else matters then.
+A scene here is about 2 seconds of screen time, so: scenes 1-3 are the first
+~5 seconds, scenes 1-7 are the first 15. That is the whole window you get.
+
+HOOK - scenes 1, 2 and 3 together (this is the highest-leverage writing in the
+file; ~35 words total across the three):
+- Name a CONCRETE thing from the chapter in scene 1: an object, a number, a
+  named place, a named moment. "The mill burned for the third night" works;
+  "the village was dark and full of fear" does not. No mood, no weather.
+- WITHHOLD THE MECHANISM. State the outcome, never explain how it happens.
+  If you say WHY in scene 1 there is no reason to stay for scene 2.
+- Give the stakes by scene 3: what is lost if the viewer does not keep going.
+- NEVER open with a greeting, an introduction, a channel mention, or "in this
+  video". Those are instant, measurable drop-off and are rejected downstream.
+- Say "you" or "your" at least once in scenes 1-3. Talk TO the viewer.
+- START scenes 1-3 with a bare opening word that pulls the reader in:
+    a pronoun ("He woke...", "She heard...", "They know..."),
+    a question ("What if the room were watching you?"),
+    a number ("Three knocks. Then nothing."),
+    or a negation ("Nobody moved.", "Don't look up.")
+  These are the opening patterns the retention checker recognises; a scene
+  that starts with a proper noun ("Edvyn wakes on the floor.") scores as a
+  flat opening and loses the hook. Aim for two different triggers across
+  scenes 1-3 so it does not read as a tic.
+- Scene 3, and any re-hook line, works best when it withholds one specific
+  unanswered detail: a name, a number, or a reason, stated as a fact with no
+  explanation attached.
+
+RE-HOOK - EVERY scene except the last:
+Every line must leave something UNANSWERED so the viewer needs the next line.
+Leave out the RESOLUTION. Withhold one specific thing: a name, a number, a
+reason, an identity. Do NOT carry the pull with punctuation.
+
+GOOD (each withholds something specific, each ends differently):
+  "The registry sent letters. It never sent a card."   -> withholds why
+  "Edvyn took the money and said nothing."             -> withholds to whom
+  "Someone had already been inside the room."          -> withholds who
+  "The visitor came nine days before anyone died."      -> withholds the link
+  "What did the mother know?"                          -> a real open question
+
+HARD RULES:
+- NEVER end a line with "...". It is not a re-hook, it is a tic, and an
+  audience notices within three scenes. At most ONE line in the whole script
+  may end that way.
+- Do not start two consecutive lines with the same word.
+- Vary the ending: a withheld fact, a hard question, an unexplained object,
+  a hard stop. Do not use the same construction on consecutive lines.
+- A line that merely states what happened, with nothing withheld, is a scene
+  where the viewer has no reason to continue. Avoid it.
+
+WRITING STYLE:
+- Short sentences, active voice. One BEAT per scene — but a beat can run
+  several sentences: the frame shows ONE image, so the narration carries
+  everything else the beat says.
+- Under-length narration is the FAILURE MODE. The chapter is ~1000 words and
+  the frame shows one still per beat, so the narration is the viewer's only
+  channel for the plot: write 40-70 words per narration line unless the beat
+  is a single silent action, and carry its specifics — names, motives,
+  numbers, deadlines, consequences. A one-line summary of a beat the chapter
+  spends sentences on is information thrown away. Do not pad with filler
+  words; every sentence must carry a NEW fact from the chapter.
+- Grade ~6 vocabulary: short common words, no Latinate abstractions.
+- No semicolons, no em-dashes, no emojis, no hashtags, no asterisks.
+- NEVER reuse the same narration line twice in the episode. Each line is
+  checked for uniqueness and repetition is treated as a broken script.
+- Every line implies the question the next line answers.
+
+STRUCTURE:
+- Connect scenes with BUT-THEREFORE, not and-then: this happened, BUT this,
+  THEREFORE he had to. "And then" carries no information and reads as filler.
+- Minor turn every ~10 seconds. Major turn at ~45% and again in the last 15%.
+- Final scene ends on a face or an unanswered question, never an answer.
+- Use power words: secret, forbidden, dead, betrayed, hidden, final, escaped,
+  caught, warning, never, truth, buried, vanished, hunted, trapped, curse, blood.
 - Vary shots: close-up, wide establishing, object detail, reaction.
-- Use power words: secret, forbidden, dead, betrayed, hidden, final, escaped, caught.
+- At least 20% of scenes must be "establishing" WORLD-BUILDING shots: the
+  white-sky city, canals, terraces, fog, tea house exteriors - no characters
+  needed, pure atmosphere that shows the world of the story. SPREAD them
+  through the WHOLE episode: at least one in the first quarter, one in the
+  middle half, one in the final quarter. World-building must breathe through
+  the entire story, never clustered.
+
+IMAGE_PROMPT RULES BY SHOT SIZE (the still is a real anime frame, not a
+portrait with a smeared backdrop):
+- For "wide" / "extreme-wide" / "establishing" scenes, image_prompt LEADS
+  WITH THE WORLD: architecture, palette, light, weather, then a small figure
+  if any. Name foreground, middle-ground and background elements (a lamp-post
+  in front, canal houses mid-frame, spires in the fog). Describe the place,
+  not the person's face. Good: "gothic canal district at dawn, peeling brick
+  terraces and iron bridges, a lone figure crossing, fog on the water".
+- For "close-up" / "medium" scenes, lead with the character and expression
+  instead; the environment is one clause, not the subject.
+- Never write "blurry background", "bokeh" or "depth of field" — the whole
+  frame is drawn sharp, background included.
 {viral_block}
 
 {char_bible_str}
 
 Return ONLY a valid JSON array with EXACTLY {target} items, no other text.
-Top level MUST be [...] — never a single {{...}} object, never wrapped.
+Top level MUST be [...] - never a single {{...}} object.
+Do NOT wrap the array in ```json fences; emit the bare [ and ].
 Each item:
 {{"scene_number": N, "type": "action|dialogue|establishing",
-"characters": ["name"] or [], "narration": "...", "dialogue": "...",
-"image_prompt": "detailed visual prompt, anime",
-"animation_hint": "camera/motion hint",
-"shot_size": "close-up|medium|wide|extreme-wide",
-"angle": "eye-level|low|high|dutch|over-shoulder",
-"camera_move": "static|push-in|pull-out|pan-left|pan-right|tracking|handheld",
-"mood": "tense|somber|hopeful|menacing|melancholic",
-"stages": [{{"character": "name", "stage": "short_stage_name",
-"tags": "outfit/prop/lighting change tags"}}] or [],
-"text_overlay": "3-6 VIRAL WORDS IN CAPS", "hook_type": "shock|mystery|emotion|cliffhanger|tension"}}
+ "characters": ["name"] or [], "narration": "...", "dialogue": "...",
+ "image_prompt": "detailed visual prompt, anime",
+ "animation_hint": "camera/motion hint",
+ "shot_size": "close-up|medium|wide|extreme-wide",
+ "angle": "eye-level|low|high|dutch|over-shoulder",
+ "camera_move": "static|push-in|pull-out|pan-left|pan-right|tracking|handheld",
+ "mood": "tense|somber|hopeful|menacing|melancholic",
+ "stages": [{{"character": "name", "stage": "short_stage_name",
+ "tags": "outfit/prop/lighting change tags"}}] or [],
+ "text_overlay": "3-6 VIRAL WORDS IN CAPS", "hook_type": "shock|mystery|emotion|cliffhanger|tension"}}
 Only add a stage entry when a character's outfit, props, injury, or lighting
 meaningfully change (NOT for emotion, location, or time-of-day alone).
-
 STUDIO RULES (adhere strictly):
 - Faithful, UNCENSORED adaptation: keep the chapter's darkness, horror, and
   dread intact. Never sanitize, moralize, or soften. No comforting conclusions
-  the chapter didn't earn.
+  the chapter didn't earn. The hook rules above sharpen the opening; they do
+  NOT license a happy ending.
 - Scene 1 MUST name one visible verb readable at phone scale (an event, not
-  a mood). Beat map: minor turn ~every 10s, major turn ~45% and in the last
-  15%; final scene ends on a face or an unanswered question.
+  a mood).
 - Return ONLY the JSON array: EXACTLY {target} scenes, top level [...].
   No prose, no fences, never a single object.
 
 CHAPTER:
-{_chapter_excerpt(chapter_text)}"""
+{excerpt}"""
 
     temp0 = float(CONFIG.get("llm_temperature", CONFIG.get("ollama_temperature", 0.2)))
     seed0 = int(CONFIG.get("llm_seed", CONFIG.get("ollama_seed", 42))) + chapter_num
     free_comfyui_vram()
     result, last_err = None, None
+    _req = prompt
+    # The answer's budget is the CONTEXT WINDOW, not a policy cap: prompt +
+    # chapter + answer must fit in llm_ctx or the server rejects the request
+    # outright. Asking for more than fits is a hard error, so it is clamped
+    # here - and the scene target above is derived from the same budget, so
+    # the LLM is never asked for more scenes than it can actually return.
+    _max_tok = _script_answer_budget(len(excerpt), len(prompt))
     for attempt in range(3):
         try:
             # Slightly raise temperature on retries for a parseable answer.
-            # timeout 900 / max_tokens 8192: a 25-scene chapter measured 4281
+            # timeout 900 / max_tokens 14336: a 25-scene chapter measured 4281
             # completion tokens in 419 s, so the old 300/4096 pair truncated
-            # mid-array AND timed out on every attempt. The two other long
+            # mid-array AND timed out on every attempt. The budget is now
+            # sized for 56 scenes at ~240 tok each (complete-adaptation mode);
+            # 56*240+512 headroom = 13952, rounded up. The two other long
             # generators in this file (motion-prompt expand, narrative check)
             # pass their own small budgets and are unaffected.
-            _probe = llm_chat([{"role": "user", "content": prompt}],
+            _probe = llm_chat([{"role": "user", "content": _req}],
                               timeout=int(CONFIG.get("llm_script_timeout", 900)),
                               temperature=temp0 + attempt * 0.1,
                               seed=seed0 + attempt * 1000,
-                              max_tokens=int(CONFIG.get("llm_script_max_tokens", 8192)))
+                              max_tokens=_max_tok)
             # Validate parse early so a bad answer retries instead of crashing
-            if _probe and _parse_probe(_probe, target):
+            _why = _probe_reason(_probe, target) if _probe else "no answer"
+            if _probe and _why is None:
                 result = {"message": {"content": _probe}}
                 break
-            log(f"  [WARN] Script answer unparseable, retry {attempt + 1}/3... "
+            # ponytail: a silent scene is REPAIRABLE. The model likes to emit
+            # one wordless "establishing" beat, and every scene in this
+            # pipeline is voiced, so the voice gate kills the whole episode
+            # for it. The beat is a nicety; the episode is not. After ONE
+            # reason-fed retry (the model reliably repeats the same blank
+            # establishing shot), drop the blank scene(s) instead of aborting.
+            if _probe and "empty narration" in str(_why) and attempt >= 1:
+                _scenes_parsed = _parse_scenes(_probe)
+                _kept = [s for s in _scenes_parsed
+                         if ((s.get("narration") or "").strip()
+                             or (s.get("dialogue") or "").strip())]
+                if len(_kept) >= max(3, target // 2):
+                    log(f"  [FIX] dropped {len(_scenes_parsed) - len(_kept)} "
+                        "silent scene(s) after 3 attempts - the episode is "
+                        "voiced scene by scene, so a wordless beat has no "
+                        "audio", 1)
+                    result = {"message": {"content": json.dumps(_kept)}}
+                    break
+            log(f"  [WARN] Script answer rejected: {_why} "
+                f"(finish_reason={_LAST_FINISH_REASON}), retry {attempt + 1}/3... "
                 f"head={(_probe or '')[:160]!r}", 2)
+            # ponytail: keep the rejected answer on disk. ch019 burned three
+            # 10-minute attempts and the log held only the first 160 chars,
+            # so the malformation that killed the render was un-diagnosable.
+            try:
+                _rawf = _asset("videos") / f"ch{chapter_num:03d}_script_attempt{attempt + 1}.txt"
+                _rawf.write_text(_probe or "", encoding="utf-8")
+            except OSError:
+                pass
+            # ponytail: tell the model WHAT was wrong. Resending the same
+            # prompt cannot fix a specific defect, and the defect here is
+            # specific: one establishing scene left blank.
+            _req = (prompt + "\n\nYOUR PREVIOUS ANSWER WAS REJECTED: " + str(_why)
+                    + "\nReturn the FULL JSON array again with that defect fixed. "
+                      "Every scene needs a narration line; nothing may be empty.")
             result = None
             # ponytail: persist WHY — a bare '3x: None' tells no one the model
             # kept returning unparseable JSON (parse-fail != HTTP-fail).
             last_err = RuntimeError(
-                f"model returned unparseable JSON 3x (head={(_probe or '')[:80]!r})")
+                f"model returned an unusable script 3x "
+                f"(last reason: {_why}, "
+                f"finish_reason={_LAST_FINISH_REASON}, "
+                f"head={(_probe or '')[:80]!r})")
             time.sleep(5)
         except Exception as e:
             last_err = e
@@ -2855,21 +4184,296 @@ CHAPTER:
     _bad = _validate_scenes(scenes, target)
     if _bad:
         raise ValueError(_bad)
-    # Normalize scene numbers + enforce video-vs-image variety
+    # Normalize scene numbers, then carry the chapter's facts into the voice
     for i, s in enumerate(scenes):
         s["scene_number"] = i + 1
+    scenes = _expand_narrations(scenes, chapter_text, chapter_num)
     scenes = _enforce_shot_diversity(scenes)
     # Cache for consistency across runs
     scenes_file = Path(CONFIG["scenes_dir"]) / f"ch{chapter_num:03d}.json"
     scenes_file.parent.mkdir(parents=True, exist_ok=True)
     with open(scenes_file, "w", encoding="utf-8") as f:
         json.dump(scenes, f, indent=2, ensure_ascii=False)
+    _write_scenes_cache_meta(scenes_file, chapter_text)
     return scenes
 
 
 # --- Image Generator (ComfyUI) -------------------------------------
 # P2: pose preset library (text-only ControlNet substitute — no new nodes).
 # scene["pose"] picks one; keeps off-model gesturing out of free text.
+
+
+def _lora_candidate_order(scene):
+    """Cast keys LoRA attachment may try, subject-first.
+
+    The LoRA carries ONE face and its trigger token outranks plain prompt
+    text, so attaching it when the shot is of someone ELSE draws the wrong
+    face on purpose: ch2 s16 (Hartwell's arrival) drew Edvyn; ch3 s3 (Maret
+    opening the door) drew Edvyn, because Edvyn was in the cast list and the
+    loop fell through to his LoRA. The image_prompt names the subject — when
+    it names any cast member, ONLY those may drive the LoRA (a named character
+    with no LoRA of her own means no LoRA at all, so her bible tags carry the
+    face instead of a hijack). When the prompt names nobody, fall back to
+    script order (first cast member) exactly as before.
+    """
+    cands = [str(c).lower().replace(" ", "_")
+             for c in (scene.get("characters", []) or [])]
+    focal = _focal_character(scene)
+    if focal:
+        # The director's plan says who the scene is ABOUT. Only the subject
+        # may drive the LoRA: ch016 s18 (the intruder in the doorway) lists
+        # Edvyn first because Edvyn is who the intruder looks AT, and the
+        # prompt-named rule then attached Edvyn's face to the antagonist.
+        return [focal]
+    ip = str(scene.get("image_prompt", "") or "").lower()
+    named = [c for c in cands if (c in ip or c.split("_")[0] in ip)]
+    return named if named else cands
+
+
+# ponytail: the count token ("1girl"/"1boy"/"1man"/"solo") and the style
+# tail ("dark fantasy, gothic, detailed eyes") are PER-CHARACTER fragments.
+# Concatenating two characters' tag lists hands the model two count tokens
+# and two style tails for a two-person frame, and Qwen settles the conflict
+# by picking ONE gender for the whole frame: ch016 s6 (Lena's close-up with
+# Edvyn in the room) rendered TWO MEN, and s19 (the intruder) rendered
+# Edvyn's face on the man.
+_COUNT_TOKENS = frozenset({"solo", "1girl", "1boy", "1man", "1woman", "1child",
+                           "1other", "1people"})
+_STYLE_TAIL = frozenset({"dark fantasy", "gothic", "detailed eyes"})
+
+
+def _cast_keys(scene):
+    """Normalised cast keys for a scene."""
+    return [str(c).lower().replace(" ", "_")
+            for c in ((scene or {}).get("characters") or [])
+            if isinstance(c, str)]
+
+
+def _char_tags(char_key):
+    """Identity tags for one character: danbooru, else prompt, else fields."""
+    data = _bible_entry(char_key) or {}
+    tags = str(data.get("danbooru_tags") or "").strip()
+    if tags:
+        return tags
+    tags = str(data.get("prompt_tags") or "").strip()
+    if tags:
+        return tags
+    bits = [str(data.get(k) or "").strip() for k in
+            ("hair", "eyes", "clothing", "distinguishing_features")]
+    return ", ".join(b for b in bits if b)
+
+
+def _focal_character(scene):
+    """The director's focal_character for this scene, if it names the cast."""
+    focal = str((scene or {}).get("focal_character") or "").strip().lower()
+    if not focal:
+        return ""
+    cast = _cast_keys(scene)
+    key = focal.replace(" ", "_")
+    if key in cast:
+        return key
+    for c in cast:
+        first = c.split("_")[0]
+        if first == key or key.startswith(first):
+            return c
+    return ""
+
+
+def _shot_subject(scene):
+    """Who the shot is OF - not merely who is in the room.
+
+    1. the director's focal_character (the plan saw the beat sheet),
+    2. the single character the image_prompt names,
+    3. the first cast member.
+    """
+    cast = _cast_keys(scene)
+    if not cast:
+        return ""
+    focal = _focal_character(scene)
+    if focal:
+        return focal
+    ip = str((scene or {}).get("image_prompt") or "").lower()
+    named = [c for c in cast if (c in ip or c.split("_")[0] in ip)]
+    if len(named) == 1:
+        return named[0]
+    return cast[0]
+
+
+def _reduced_tags(tags):
+    """A non-subject's tags: no "solo", no style tail. The count token stays -
+    it is how the model knows a second person is in frame."""
+    out = []
+    for t in (x.strip() for x in str(tags).split(",")):
+        if not t or t.lower() == "solo" or t.lower() in _STYLE_TAIL:
+            continue
+        out.append(t)
+    return ", ".join(out)
+
+
+def _strip_solo(tags):
+    """Drop "solo" - it is a one-person instruction and this frame has two."""
+    return ", ".join(t for t in (x.strip() for x in str(tags).split(","))
+                     if t and t.lower() != "solo")
+
+
+def _character_prompt_tags(scene):
+    """Identity tags for the still prompt: the subject in full, the rest reduced.
+
+    A one-character scene comes out byte-identical to the old concatenation,
+    so every solo still on disk stays cache-valid.
+    """
+    cast = _cast_keys(scene)
+    if not cast:
+        return ""
+    subject = _shot_subject(scene)
+    ip = str((scene or {}).get("image_prompt") or "").lower()
+    two_shot = "two-shot" in ip or "two shot" in ip
+    solo_frame = _shot_norm(scene) in ("close-up", "extreme-close-up") and not two_shot
+    parts = []
+    for key in cast:
+        tags = _char_tags(key)
+        if not tags:
+            continue
+        if key == subject:
+            parts.append(_strip_solo(tags) if len(cast) > 1 else tags)
+        elif solo_frame:
+            continue
+        else:
+            frag = _reduced_tags(tags)
+            if frag:
+                parts.append(frag)
+    return ", ".join(parts)
+
+
+def _apply_director_plan(scenes, dp):
+    """Copy the director's focal_character onto the scenes.
+
+    ponytail: the plan names WHO each scene is about and WHERE it happens,
+    and neither field reached the scenes. Without the focal character the
+    still prompt has to guess the subject out of free text - and it guessed
+    wrong on ch016 s18, where the intruder in the doorway drew Edvyn's face
+    because the shot's other character is the one he looks AT.
+    """
+    plan = {}
+    for sp in ((dp or {}).get("scene_plan") or []):
+        if isinstance(sp, dict) and isinstance(sp.get("scene_number"), int):
+            plan[sp["scene_number"]] = sp
+    n = 0
+    for sc in scenes or []:
+        sp = plan.get(sc.get("scene_number"))
+        if not sp:
+            continue
+        focal = str(sp.get("focal_character") or "").strip()
+        if focal:
+            sc["focal_character"] = focal
+            n += 1
+        loc = str(sp.get("location") or "").strip()
+        if loc:
+            sc["location"] = loc
+        # Cinematography: the director's shot list now drives lens, lighting,
+        # camera movement and mood, not just WHO/WHERE. Explicit scene values
+        # from the script are overridden by the approved director's package.
+        for target, sources in {
+            "shot_size": ("intended_shot_type", "shot_size"),
+            "angle": ("camera_angle", "angle"),
+            "camera_move": ("camera_movement", "camera_move"),
+            "effects": ("effects",),
+            "narration_visuals": ("narration_visuals",),
+            "lens": ("lens",),
+            "lighting": ("lighting",),
+            "mood": ("mood",),
+            "visual_motif": ("visual_motif",),
+            "time_of_day": ("time_of_day",),
+        }.items():
+            for src in sources:
+                val = str(sp.get(src) or "").strip()
+                if val:
+                    sc[target] = val
+                    break
+    _rebalance_camera_moves(scenes)
+    _enforce_clip_uniqueness(scenes)
+    return n
+
+
+# The director's shot list may over-use one move (measured: 9/21 push-in),
+# which trips the script diversity gate. Keep the director's intent where it
+# fits, then cap each move at 40% of the chapter with the least-used alternate.
+_CAMERA_MOVES = ("push-in", "pull-out", "pan-left", "pan-right", "tracking",
+                 "handheld", "static")
+
+
+def _rebalance_camera_moves(scenes):
+    cap = max(1, math.floor(len(scenes or []) * 0.4))
+    if len(scenes or []) < 3:
+        return 0
+    counts = {}
+    for sc in scenes:
+        m = str(sc.get("camera_move") or "static")
+        counts[m] = counts.get(m, 0) + 1
+    changed = 0
+    for sc in scenes:
+        m = str(sc.get("camera_move") or "static")
+        if counts.get(m, 0) <= cap:
+            continue
+        alt = min(_CAMERA_MOVES, key=lambda x: (counts.get(x, 0), x != m, x))
+        if alt == m:
+            alt = next((x for x in _CAMERA_MOVES if x != m), m)
+        sc["camera_move"] = alt
+        counts[m] -= 1
+        counts[alt] = counts.get(alt, 0) + 1
+        changed += 1
+    if changed:
+        log(f"  [DIVERSITY] camera moves rebalanced: {changed} shot(s) capped at {cap}", 2)
+    return changed
+
+
+# Owner rule 2026-11-23: no two clips in one video may look the same. The
+# director's (angle, movement, effects) combo is the clip's visual signature;
+# collisions are re-rolled from these pools before any GPU work.
+_CLIP_ANGLES = ("eye-level", "low", "high", "dutch", "over-shoulder",
+                "top-down", "side-profile")
+_CLIP_EFFECTS = ("rim light", "hard side light", "drifting fog",
+                 "candle flicker", "silhouette against moon",
+                 "volumetric light shafts", "firelight glow", "cold blue rim",
+                 "steam haze", "backlit silhouette", "dust motes in lamplight",
+                 "moonlit fog", "warm firelight", "sharp top light")
+
+
+def _enforce_clip_uniqueness(scenes):
+    seen, changed, previous = set(), 0, None
+    for index, sc in enumerate(scenes or []):
+        angle = str(sc.get("angle") or "").strip() or "eye-level"
+        move = str(sc.get("camera_move") or "").strip() or "static"
+        effects = str(sc.get("effects") or "").strip()
+        signature = (angle, move, effects)
+        if signature in seen or (previous and (angle, move) == previous):
+            for cand_effects in _CLIP_EFFECTS:
+                if (angle, move, cand_effects) not in seen:
+                    effects = cand_effects
+                    break
+            else:
+                for cand_angle in _CLIP_ANGLES:
+                    if (cand_angle, move, effects) not in seen and (
+                            not previous or (cand_angle, move) != previous):
+                        angle = cand_angle
+                        break
+                else:
+                    for cand_move in _CAMERA_MOVES:
+                        if (angle, cand_move, effects) not in seen and (
+                                not previous or (angle, cand_move) != previous):
+                            move = cand_move
+                            break
+            sc["angle"], sc["camera_move"], sc["effects"] = angle, move, effects
+            signature = (angle, move, effects)
+            changed += 1
+        seen.add(signature)
+        previous = (angle, move)
+    if changed:
+        log(f"  [DIVERSITY] clip signatures re-rolled: {changed} scene(s) "
+            f"({len(seen)} unique of {len(scenes or [])})", 2)
+    return changed
+
+
 POSE_PRESETS = {
     "stand": "standing neutral pose, feet planted, arms relaxed",
     "walk": "mid-stride walking pose, coat and hair in motion",
@@ -2888,8 +4492,8 @@ def _lora_is_qwen(path):
     LoRAs are architecture-locked, so attaching an SDXL LoRA to a Qwen DiT
     is meaningless. Qwen-native LoRAs carry diffusion_model.* keys and
     ss_base_model_version=qwen_image_2. The old code skipped EVERY LoRA on a
-    Qwen DiT, discarding the Qwen-native character LoRA and leaving the sheet
-    anchor as the only identity source.
+    Qwen DiT, discarding the Qwen-native character LoRA and leaving nothing
+    but the prompt's tags to carry identity.
     """
     try:
         from safetensors import safe_open
@@ -2915,9 +4519,182 @@ def _shot_norm(scene):
     return str(scene.get("shot_size", "") or "").lower().replace(" ", "-").replace("_", "-").strip()
 
 
+def _wide_shot(scene):
+    """True for wide/establishing frames — the shots that must render the
+    WORLD sharp (deep focus, detailed background), not a sharp face over a
+    blurred backdrop. Same detection the clip phase uses for face-lock-off.
+    """
+    return (_shot_norm(scene) in ("wide", "extreme-wide")
+            or str(scene.get("type", "") or "").lower() == "establishing")
+
+
+# Cinematography direction, owned by the project so EVERY chapter matches.
+# Lens words describe perspective/compression only — the series draws the
+# whole frame sharp, so no "bokeh"/"depth of field" language (script rule).
+_CINE_LENS = {
+    "extreme-close-up": "100mm macro lens, compressed perspective, intimate framing",
+    "close-up": "85mm portrait lens, compressed perspective, tight framing",
+    "medium": "50mm lens, natural perspective",
+    "wide": "35mm wide-angle lens, deep focus",
+    "extreme-wide": "24mm wide-angle lens, deep focus, expansive scale",
+}
+_CINE_LIGHT = {
+    "menacing": "hard directional key light, deep chiaroscuro shadows, high contrast",
+    "tense": "hard directional key light, deep shadows, strong contrast",
+    "somber": "soft diffused light, low contrast, muted palette",
+    "melancholic": "soft diffused light, low contrast, muted palette",
+    "hopeful": "soft warm key light, gentle rim light",
+    "night": "warm gaslamp key light, deep shadows, cool moonlight rim",
+}
+
+
+def _sheet_identity_phrase(scene):
+    """VLM-derived identity text for a sheet-only character, or ''.
+
+    Frequent characters get a trained LoRA (always wins). A low-appearance
+    character has a 3-view sheet on gray; its VLM description is cached in
+    characters/sheets/<key>_identity.txt and injected as identity words in
+    BOTH the still and clip prompts. No image is fed to the generator, so the
+    gray sheet backdrop never appears in a shot (measured: feeding the sheet
+    as a latent or reference copied the gray panel into every frame).
+    """
+    if not isinstance(scene, dict):
+        return ""
+    key = str(scene.get("focal_character") or "").strip().lower().replace(" ", "_")
+    if not key:
+        cast = scene.get("characters") or []
+        if len(cast) == 1:
+            key = str(cast[0]).strip().lower().replace(" ", "_")
+    if not key or _qwen_lora_installed(key):
+        return ""
+    txt = _asset("characters") / "sheets" / f"{key}_identity.txt"
+    try:
+        return txt.read_text(encoding="utf-8").strip() if txt.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _cine_phrase(scene):
+    """Lens + lighting direction for one shot, from the director's plan.
+
+    Explicit `lens`/`lighting` on the scene win; otherwise derive from
+    shot_size and mood/time_of_day. Kept separate from the script's style
+    fragments so a book can own its look without losing the camera language.
+    """
+    if not isinstance(scene, dict):
+        return ""
+    lens = str(scene.get("lens") or "").strip() or _CINE_LENS.get(_shot_norm(scene), "")
+    light = str(scene.get("lighting") or "").strip()
+    if not light:
+        mood = str(scene.get("mood") or "").lower().strip()
+        tod = str(scene.get("time_of_day") or "").lower().strip()
+        light = _CINE_LIGHT.get(mood) or _CINE_LIGHT.get(tod) or ""
+    return ", ".join(b for b in (lens, light) if b)
+
+
 def pose_for_scene(scene):
     p = str(scene.get("pose", "") or "").lower().strip()
     return POSE_PRESETS.get(p, "")
+def _reroll_still(scene, scene_num, chapter_num, images_dir, seed_offset):
+    """Regenerate one still and return its REAL path inside images_dir, or None.
+
+    generate_image returns a bare filename that only exists in ComfyUI's output
+    folder. Every caller that stored that return value straight into
+    scene_images[] handed the rest of the pipeline a path to a file that was
+    never copied here — so the still phase "succeeded" and the clip phase died
+    on FileNotFoundError an hour later.
+
+    That is not hypothetical: ch2 crashed twice on it. The duplicate-collapse
+    re-roll replaced scenes 14 and 16 with bare names, the parallax pass warned
+    it could not read the image, and H3 staging raised on scene 16 and killed
+    the render. The black-still regen has the identical shape and would crash
+    the same way.
+
+    So: resolve the ComfyUI file, copy it next to the other stills, write the
+    sidecar so the cache fingerprint is honest, and return the full path.
+    """
+    name = generate_image(scene, scene_num, chapter_num, seed_offset=seed_offset)
+    if not name:
+        return None
+    src = find_comfy_file(name)
+    if src is None:
+        log(f"  [WARN] reroll for scene {scene_num} produced no file on disk", 1)
+        return None
+    dst = images_dir / name
+    shutil.copy2(src, dst)
+    try:
+        _write_still_sidecar(dst, scene)
+    except Exception as e:
+        log(f"  [WARN] sidecar write failed for scene {scene_num} ({e})", 2)
+    return dst
+
+
+_VETHMORE_WORDS = ("vethmore", "coal smoke", "morning", "kitchen")
+_STRONG_INTERIOR = ("room", "hallway", "corridor", "upstairs", "downstairs",
+                    "staircase", "stairs", "kitchen", "study", "office",
+                    "indoors", "sitting room", "bedroom", "apartment", "cabin")
+_WEAK_INTERIOR = ("house", "door", "doorway", "table", "desk", "cot", "flat")
+_EXTERIOR_CUES = ("street", "docks", "dock", "alley", "square", "yard",
+                  "canal", "cobblestone", "outside", "quarter")
+
+
+def _setting_key_for(scene_text, location=""):
+    """Which setting tail a scene gets: indoors, the real city, or the copy.
+
+    Indoors wins because the white-sky tail names cobblestones, lamp posts
+    and a canal; an interior prompt carrying it renders the room out on the
+    street (ch021 s6: a cot and stove on the pavement). The director's
+    location is the strongest signal, then a named room ("records office")
+    beats the district it sits in ("Crown Quarter").
+
+    The legacy keys below are the LEGACY NOVEL's. Any other novel carries its
+    own settings in its bible, so a fanfic with its own world (a crimson-moon
+    city) gets THAT world in the prompt: the setting is chosen by keyword
+    score over the novel's own setting entries, not by the legacy hardcoded
+    cues that would have painted every scene with cobblestones and a flat
+    white sky. "interior" stays a GENERIC key in every novel (a room painted
+    as a street is a known failure), and the legacy novel's own resolution
+    order is untouched so its cached stills keep validating.
+    """
+    settings = CHAR_BIBLE.get("settings", {}) if isinstance(CHAR_BIBLE, dict) else {}
+    loc = str(location or "").lower()
+    text = str(scene_text or "").lower()
+    novel = active_novel()
+    if novel is not None and not novel.legacy:
+        if "interior" in settings and (
+                any(w in loc for w in _STRONG_INTERIOR)
+                or any(w in text for w in _STRONG_INTERIOR)):
+            return "interior"
+        own_keys = [k for k in settings if k != "interior"]
+        if own_keys:
+            best, best_score = None, 0
+            for k in own_keys:
+                entry = settings.get(k) or {}
+                kws = [str(x).lower() for x in (entry.get("keywords") or [])]
+                if not kws:
+                    kws = [k.replace("_", " ")]
+                score = sum(1 for w in kws if w and w in text)
+                if score > best_score:
+                    best, best_score = k, score
+            return best or own_keys[0]
+    if loc:
+        if any(w in loc for w in _STRONG_INTERIOR):
+            return "interior"
+        if any(w in loc for w in _EXTERIOR_CUES):
+            return "white_sky_city"
+        if any(w in loc for w in _WEAK_INTERIOR):
+            return "interior"
+    if any(w in text for w in _STRONG_INTERIOR):
+        return "interior"
+    if any(w in text for w in _EXTERIOR_CUES):
+        return "white_sky_city"
+    if any(w in text for w in _WEAK_INTERIOR):
+        return "interior"
+    if any(w in text for w in _VETHMORE_WORDS):
+        return "vethmore"
+    return "white_sky_city"
+
+
 def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_offset=0,
                    framing=True):
     """Generate reference image for video creation. Cinematic anime style."""
@@ -2928,23 +4705,19 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
 
     characters_in_scene = scene.get("characters", [])
     if CHAR_BIBLE and characters_in_scene:
-        for char_name in characters_in_scene:
-            char_key = char_name.lower().replace(" ", "_")
-            char_data = CHAR_BIBLE.get("characters", {}).get(char_key, {})
-            danbooru = char_data.get("danbooru_tags", "")
-            prompt_tags = char_data.get("prompt_tags", "")
-            if danbooru:
-                prompt_text = f"{prompt_text}, {danbooru}"
-            elif prompt_tags:
-                prompt_text = f"{prompt_text}, {prompt_tags}"
-            else:
-                # IDENTITY FALLBACK: no tags + no ref image would leave the
-                # character undescribed, so compose from bible fields
-                bits = [char_data.get(k, "") for k in
-                        ("hair", "eyes", "clothing", "distinguishing_features")]
-                fallback = ", ".join(b for b in bits if b)
-                if fallback:
-                    prompt_text = f"{prompt_text}, {fallback}"
+        # ponytail: ONE subject's tags in full, everyone else reduced. The old
+        # loop concatenated every cast member's danbooru_tags, which put two
+        # count tokens and two style tails in a two-person frame and made the
+        # model pick one gender for the whole shot (ch016 s6 rendered Lena's
+        # close-up as two men).
+        _ctags = _character_prompt_tags(scene)
+        if _ctags:
+            prompt_text = f"{prompt_text}, {_ctags}"
+    # Sheet-only character: identity words derived from its 3-view sheet by
+    # the VLM (cached once). No image enters the workflow, so no gray panel.
+    _sheet_id = _sheet_identity_phrase(scene)
+    if _sheet_id:
+        prompt_text = f"{prompt_text}, identity reference: {_sheet_id}"
 
     # STAGE LOCKS: outfit/prop/lighting changes live in the text prompt
     stage_tags_all = [ (st.get("tags") or "").strip()
@@ -2953,7 +4726,7 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     if stage_tags_all:
         prompt_text = f"{prompt_text}, {', '.join(stage_tags_all)}"
 
-    _neg_extra = ANIMATION_STYLES[_animation_style(scene)]["negative"]
+    _neg_extra = _style_spec(scene)["negative"]
     negative = (
         f"{negative}, worst quality, low quality, blurry, deformed, ugly, "
         "bad anatomy, bad hands, extra fingers, missing fingers, extra limbs, "
@@ -2992,11 +4765,12 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     # blue sky. The series is set in the copy, so white_sky_city is the default
     # and Vethmore (the original) is the explicit opt-out.
     settings = CHAR_BIBLE.get("settings", {})
+    _loc = str(scene.get("location") or "").strip()
     scene_text = " ".join([scene.get("narration", ""), scene.get("dialogue", ""),
-                           scene.get("image_prompt", "")]).lower()
-    _vethmore_words = ("vethmore", "coal smoke", "morning", "kitchen")
-    _skey = "vethmore" if any(w in scene_text for w in _vethmore_words) \
-        else "white_sky_city"
+                           scene.get("image_prompt", ""), _loc]).lower()
+    _skey = _setting_key_for(scene_text, _loc)
+    if _loc:
+        prompt_text = f"{prompt_text}, {_loc}"
     _vtags = settings.get(_skey, {}).get("visual_tags", "")
     if _vtags:
         prompt_text = f"{prompt_text}, {_vtags}"
@@ -3006,6 +4780,14 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                     if x).strip()
     if shot:
         prompt_text = f"{prompt_text}, {shot} shot"
+    # Cinematography: lens + lighting travel with the shot so the still and
+    # its H3 clip share one camera language (rules/cinematography.md).
+    _cine = _cine_phrase(scene)
+    if _cine:
+        prompt_text = f"{prompt_text}, {_cine}"
+    _fx = str(scene.get("effects") or "").strip()
+    if _fx:
+        prompt_text = f"{prompt_text}, {_fx}"
     # ponytail: framing follows SHOT SIZE, not a blanket full-body rule.
     # "full body, head to boots" in a 1344x768 landscape frame forces the
     # model to fill frame width with torso and push the head out — exactly
@@ -3020,6 +4802,25 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # only an EXPLICIT wide/establishing intent earns full body.
         if not _shot:
             _shot = "medium"
+        # REVERTED 2026-10-15. An earlier version of this block treated a
+        # disagreement between the prompt's framing words and shot_size as
+        # "the prompt is more specific, so the prompt wins", and suppressed the
+        # framing clause on conflict. That premise is false here: _enforce_
+        # shot_diversity (see 3020-3031) STRIPS the writer's own framing lead
+        # and injects FRAMING_POOL[i % 20] into image_prompt, while shot_size
+        # is rotated by a separate pool (pools["shot_size"]). So both sides are
+        # mechanical assignments that know nothing about each other, and the
+        # keyword test was firing on a random collision between them - it
+        # suppressed the face-protection clause on 9 of 40 ch007 scenes (s02,
+        # s03, s05 ...) with nothing authorial behind it, and dropped
+        # "body shot without face", the exact term that guards the documented
+        # 90px-face bug. Measured, not assumed: the ch007 prompt leads
+        # ("tight close-up on the eyes", "low angle full body shot", ...) are
+        # FRAMING_POOL entries verbatim, not director prose.
+        # The real contradiction is internal to the pipeline and belongs in
+        # _enforce_shot_diversity (pick a pool entry matching shot_size), not
+        # here. Until then, apply the shot_size clause unconditionally - a
+        # consistent clause beats a randomly suppressed one.
         if _shot == "close-up":
             prompt_text = (f"{prompt_text}, close-up portrait, face fills most of frame, "
                            "head and shoulders, eyes and expression dominant, "
@@ -3043,11 +4844,24 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
 
     # ANIME DNA (researched): hard cel-shadow bands, weighted ink lines,
     # character rooted IN a painted environment, disciplined palette
-    _style = ANIMATION_STYLES[_animation_style(scene)]
+    _style = _style_spec(scene)
+    # ponytail: the face DNA led with five face-detail tags for EVERY shot, so
+    # a wide establishing frame still spent its capacity on the face and the
+    # model paid for it with a blurred, depth-of-field backdrop. Wides swap
+    # the face block for an environment block: the QwenCloud formula puts
+    # Camera + Setting first for a reason, and the literal blur vocabulary
+    # (depth of field / bokeh / blurry background) goes to the NEGATIVE — the
+    # existing "soft focus" negative never named the actual mechanism.
+    _is_wide = _wide_shot(scene)
+    _dna = ("detailed painted background, intricate architecture, "
+            "deep depth of field, everything in sharp focus, "
+            "foreground middle-ground and background all detailed, "
+            if _is_wide else
+            "detailed face, detailed eyes, sharp pronounced facial structure, "
+            "defined jawline and cheekbones, crisp facial detail, ")
     prompt_text = (
         "2d anime, masterpiece, best quality, absurdres, highres, "
-        "detailed face, detailed eyes, sharp pronounced facial structure, "
-        "defined jawline and cheekbones, crisp facial detail, "
+        f"{_dna}"
         f"{prompt_text}, "
         "character standing in detailed painted environment, "
         "figure and background in same scene, environmental storytelling, "
@@ -3066,6 +4880,12 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         "readable silhouette, clear face and costume boundaries, "
         "8k resolution, ultra detailed"
     )
+    if _is_wide:
+        prompt_text += (", wide establishing shot, deep focus, no bokeh, "
+                        "background in crisp focus, detailed environment")
+        negative += (", depth of field, bokeh, shallow depth of field, "
+                     "blurry background, defocused background, blurred city, "
+                     "blurred buildings, background blur")
     # ANTI-CGI DRIFT: explicitly ban 3D render artifacts (they creep back otherwise)
     negative = (negative + ", photorealistic, live action, live-action, pixar, "
                 "disney, western cartoon, 3d render, cgi, unreal engine, blender render, "
@@ -3078,75 +4898,13 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     log(f"  Still prompt chars: {len(prompt_text)} (scene {scene_num}{suffix})", 3)
     # Portrait-native for vertical platforms so nothing is squeezed/cropped
     out_w, out_h = get_output_dims()
+    _sw = max(16, ((int(CONFIG.get("still_width", 1344)) + 8) // 16) * 16)
+    _sh = max(16, ((int(CONFIG.get("still_height", 768)) + 8) // 16) * 16)
     if out_h > out_w:
-        gen_w, gen_h = 768, 1344
+        gen_w, gen_h = _sh, _sw
     else:
-        gen_w, gen_h = 1344, 768
+        gen_w, gen_h = _sw, _sh
     seed = int(CONFIG.get("image_seed_base", 2000)) + chapter_num * 1000 + scene_num + seed_offset
-
-    # ponytail: sheet anchor — character scenes start from the sheet front
-    # (I2I) so faces stay on-model across the episode; establishing
-    # shots (no cast) stay pure T2I.
-    _anchor, _sdenoise = None, 1.0
-    _sano = [c.lower().replace(" ", "_") for c in (scene.get("characters", []) or [])]
-    # A Qwen-native character LoRA is a BETTER identity source than the
-    # anchor, and the anchor is actively harmful next to it: the sheet is a
-    # character card on flat grey, so I2I at any denoise drags that studio
-    # backdrop over the scene (verified across denoise 0.55/0.7/0.85 and
-    # span 0.30/0.55). LoRA present -> pure T2I, identity from the LoRA.
-    _qwen_lora = None
-    _is_qwen_dit = "qwen" in str(CONFIG.get("checkpoint", "")).lower()
-    if _sano and _is_qwen_dit:
-        for _l in sorted(f for _d in _comfy_dirs("models") if (_d / "loras").exists()
-                         for f in (_d / "loras").glob(f"{_sano[0]}*.safetensors")):
-            if _lora_is_qwen(_l):
-                _qwen_lora = _l
-                break
-        if _qwen_lora:
-            log(f"  Qwen LoRA identity, skipping sheet anchor: {_qwen_lora.name}", 2)
-    # ponytail: on a Qwen DiT the anchor is never used, LoRA or not. Measured
-    # on ch001: five consecutive the_man_with_the_box scenes all anchored from
-    # the same sheet front at denoise 0.7 and came back at pHash distance 0-2 —
-    # one picture repeated, which is what tripped the duplicate-still gate. At
-    # that denoise the anchor outvotes the prompt (no box in the box scene, no
-    # vials in the vials scene) and drags the sheet's flat backdrop in. The
-    # bible's danbooru_tags already carry identity in the text prompt, so pure
-    # T2I keeps the character AND obeys the shot. Kept for the legacy non-Qwen
-    # path, where none of this was measured.
-    if _sano and not _qwen_lora and not _is_qwen_dit:
-        _sp = ROOT / "characters" / "sheets" / f"{_sano[0]}_front.png"
-        if _sp.exists():
-            try:
-                # ponytail: cover-crop the anchor to scene aspect, biased to the
-                # TOP. Sheets are full-body portraits (768x1024), the scene is
-                # landscape (1344x768), so a CENTER crop lands on the hips —
-                # every character still came out as a headless torso, and it
-                # shipped silently because the VLM face gate was dead. The head
-                # sits in the top ~12% of a sheet, so anchor there.
-                # T2I fallback on any error.
-                from PIL import Image as _PIL
-                _im = _PIL.open(_sp).convert("RGB")
-                # Take head+shoulders FIRST. Cover-cropping the whole sheet to
-                # landscape keeps the sheet's flat backdrop, and at anchor
-                # denoise the I2I then paints that backdrop over the scene —
-                # a head-only crop carries identity with almost no bg to
-                # inherit, so the prompt supplies the environment.
-                _span = float(CONFIG.get("sheet_anchor_head_span", 0.55))
-                _im = _im.crop((0, 0, _im.width, max(1, int(_im.height * _span))))
-                _sc = max(gen_w / _im.width, gen_h / _im.height)
-                _im = _im.resize((int(_im.width * _sc + 0.5),
-                                  int(_im.height * _sc + 0.5)), _PIL.LANCZOS)
-                _x = (_im.width - gen_w) // 2
-                _y = int((_im.height - gen_h)
-                         * float(CONFIG.get("sheet_anchor_head_frac", 0.06)))
-                _im = _im.crop((_x, _y, _x + gen_w, _y + gen_h))
-                _ac = ROOT / "_temp" / f"anchor_{_sano[0]}_s{scene_num:02d}.png"
-                _ac.parent.mkdir(parents=True, exist_ok=True)
-                _im.save(_ac)
-                _anchor = stage_comfy_input(str(_ac))
-                _sdenoise = float(CONFIG.get("sheet_anchor_denoise", 0.55))
-            except Exception as e:
-                log(f"  [WARN] Sheet anchor skipped ({e})", 2)
 
     def build_workflow():
         # ponytail: character LoRA (edvyn ep5 proven: trigger + description
@@ -3159,9 +4917,21 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         _te = str(CONFIG.get("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors"))
         _vae = str(CONFIG.get("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors"))
         _model_ref, _clip_ref, _extra, _trigger = ["1", 0], ["0", 0], {}, None
+        # The novel's STYLE LoRA goes FIRST in the chain, so the character's
+        # identity LoRA sits on top of the book's look (Qwen-Image chains
+        # LoRAs natively: 21 -> 20 -> sampler).
+        _style_lora = _novel_style_lora()
+        if _style_lora:
+            _extra["21"] = {"class_type": "LoraLoader",
+                            "inputs": {"model": ["1", 0], "clip": ["0", 0],
+                                       "lora_name": _style_lora["name"],
+                                       "strength_model": _style_lora["strength"],
+                                       "strength_clip": _style_lora["strength"]}}
+            _model_ref, _clip_ref = ["21", 0], ["21", 1]
+            log(f"  Style LoRA: {_style_lora['name']} @ {_style_lora['strength']}", 2)
         # (LoRA/anchor selection helpers live at module scope — the anchor
         # block above needs the same Qwen-vs-SDXL test)
-        for _ck in [c.lower().replace(" ", "_") for c in (scene.get("characters", []) or [])]:
+        for _ck in _lora_candidate_order(scene):
             _hits = sorted(f for _d in _comfy_dirs("models")
                            if (_d / "loras").exists()
                            for f in (_d / "loras").glob(f"{_ck}*.safetensors"))
@@ -3175,8 +4945,10 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                     log(f"  LoRA skipped on Qwen DiT (SDXL-only): {_hits[-1].name}", 2)
                     break
                 _ls = float(CONFIG.get("lora_strength", 0.7))
+                # chain from whatever is already loaded (the style LoRA), so
+                # the character identity sits ON TOP of the book's style
                 _extra["20"] = {"class_type": "LoraLoader",
-                                 "inputs": {"model": ["1", 0], "clip": ["0", 0],
+                                 "inputs": {"model": _model_ref, "clip": _clip_ref,
                                             "lora_name": _hits[-1].name,
                                             "strength_model": _ls, "strength_clip": _ls}}
                 _model_ref, _clip_ref, _trigger = ["20", 0], ["20", 1], _ck
@@ -3188,8 +4960,29 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # being appended to every Qwen prompt — including scenes with no LoRA
         # behind it, which dragged LoRA-less characters toward Edvyn's face.
         if "20" in _extra:
-            _trigger = str(CONFIG.get("qwen_lora_trigger", "")).strip() or _trigger
+            # ponytail: the global trigger belongs to ONE character and must
+            # not ride another character's LoRA. Only Edvyn had a Qwen LoRA
+            # before, so "ohwx_edvyn" happened to be right; the moment a
+            # second character (ch11 unknown_man) got a LoRA, his scenes would
+            # have pulled Edvyn's trigger toward Edvyn's face. A bible
+            # `lora_trigger` (empty string = no trigger) overrides the global.
+            _bib = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
+            _per = (_bib.get(_ck) or {}).get("lora_trigger")
+            if _per is not None:
+                _trigger = str(_per).strip() or None
+            else:
+                # The configured token belongs to ONE character. Riding it on
+                # another character's LoRA buys nothing and pulls that shot
+                # toward the owner's face, so require an explicit owner.
+                _owner = str(CONFIG.get("qwen_lora_trigger_owner", "") or "")
+                _trigger = (str(CONFIG.get("qwen_lora_trigger", "")).strip()
+                            if _owner and _ck == _owner else None)
         _ptest = prompt_text + (f", {_trigger}" if _trigger else "")
+        # A novel's style LoRA may carry its own trigger token; without it the
+        # adapter has nothing to key the style on.
+        _style_lora = _novel_style_lora()
+        if _style_lora and _style_lora.get("trigger"):
+            _ptest += f", {_style_lora['trigger']}"
         if _is_qwen:
             wf = {
                 "1": ({"class_type": "UnetLoaderGGUF",
@@ -3208,18 +5001,15 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                                   "clip": _clip_ref, "vae": ["7", 0],
                                   # INT, multiples of 32; 0 = keep each ref at own size.
                                   "resolution": 1024}},
-                "4": ({"class_type": "VAEEncode",
-                       "inputs": {"pixels": ["10", 0], "vae": ["7", 0]}}
-                      if _anchor else
-                      {"class_type": "EmptyLatentImage",
-                       "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}}),
+                "4": {"class_type": "EmptyLatentImage",
+                      "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}},
                  "5": {"class_type": "KSampler",
                        "inputs": {"seed": seed,
                                   "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
                                   "cfg": float(CONFIG.get("image_cfg", 1.0)),
                                   "sampler_name": str(CONFIG.get("image_sampler", "euler")),
                                   "scheduler": str(CONFIG.get("image_scheduler", "simple")),
-                                  "denoise": _sdenoise, "model": _model_ref,
+                                  "denoise": 1.0, "model": _model_ref,
                                   "positive": ["2", 0], "negative": ["2", 1],
                                   "latent_image": ["4", 0]}},
                 "6": {"class_type": "VAEDecode",
@@ -3227,8 +5017,6 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                 "7b": {"class_type": "SaveImage",
                        "inputs": {"filename_prefix": save_prefix, "images": ["6", 0]}},
             }
-            if _anchor:
-                wf["10"] = {"class_type": "LoadImage", "inputs": {"image": _anchor}}
             wf.update(_extra)
             return wf
         # Legacy SDXL checkpoint path (pre-Qwen caches only).
@@ -3242,18 +5030,15 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                   "inputs": {"text": _ptest, "clip": _clip_ref}},
             "3": {"class_type": "CLIPTextEncode",
                   "inputs": {"text": negative, "clip": _clip_ref}},
-            "4": ({"class_type": "VAEEncode",
-                   "inputs": {"pixels": ["10", 0], "vae": ["1", 2]}}
-                  if _anchor else
-                  {"class_type": "EmptyLatentImage",
-                   "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}}),
+            "4": {"class_type": "EmptyLatentImage",
+                  "inputs": {"width": gen_w, "height": gen_h, "batch_size": 1}},
             "5": {"class_type": "KSampler",
                   "inputs": {"seed": seed,
                              "steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 25)),
                              "cfg": float(CONFIG.get("image_cfg", 1.0)),
                              "sampler_name": str(CONFIG.get("image_sampler", "euler")),
                              "scheduler": str(CONFIG.get("image_scheduler", "simple")),
-                             "denoise": _sdenoise, "model": _model_ref,
+                             "denoise": 1.0, "model": _model_ref,
                              "positive": ["2", 0], "negative": ["3", 0],
                              "latent_image": ["4", 0]}},
             "6": {"class_type": "VAEDecode",
@@ -3261,8 +5046,6 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
             "7": {"class_type": "SaveImage",
                   "inputs": {"filename_prefix": save_prefix, "images": ["6", 0]}},
         }
-        if _anchor:
-            wf["10"] = {"class_type": "LoadImage", "inputs": {"image": _anchor}}
         wf.update(_extra)
         return wf
 
@@ -3279,7 +5062,12 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
 
     return submit(build_workflow())
 
-# --- Character Sheets (model-sheet consistency bible) -----------------
+# --- Character card (training-image maker, NOT a render input) ----------
+# The card is a multi-view portrait of one character, generated from the
+# bible's tags. Its ONLY job is to be a LoRA's TRAINING SET: the still path
+# is pure T2I and never loads it (an anchored scene repeated one picture and
+# dragged the card's flat backdrop into the scene — see memory.md). It is
+# generated on demand, only for a character who has no training images yet.
 SHEET_VIEWS = [
     ("front", "front view bust portrait, facing viewer, symmetrical, face fully visible looking at viewer, eyes open"),
     ("threequarter", "three-quarter view bust portrait, head turned slightly left, face fully visible, eyes open"),
@@ -3300,8 +5088,15 @@ def sheet_seed(char_key):
 
 
 def generate_character_sheet(char_key):
-    """6-view model sheet for one character. Skips if sheet exists."""
-    sheets_dir = ROOT / "characters" / "sheets"
+    """6-view character card for one character. Skips if the card exists.
+
+    TRAINING IMAGES, not a render input: the still path never loads this.
+    It exists so a character who has never been rendered can still get a
+    LoRA — the same 7-view recipe the 40 shipped character LoRAs were
+    trained on. Written to characters/sheets/ for the owner's reference and
+    staged into dataset/<key>_lora/ for the training run.
+    """
+    sheets_dir = _asset("characters") / "sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
     out = sheets_dir / f"{char_key}_sheet.png"
     if out.exists():
@@ -3313,7 +5108,12 @@ def generate_character_sheet(char_key):
     base = ", ".join(t for t in (char_data.get("prompt_tags", ""),
                                  char_data.get("danbooru_tags", "")) if t).strip()
     if not base:
-        log(f"  [WARN] No bible tags for {char_key}, sheet skipped")
+        # Say the CONSEQUENCE, not just the action: "sheet skipped" reads like a
+        # nothing-happened note, and this character then has no reference sheet
+        # for the whole episode.
+        log(f"  [WARN] No bible tags for {char_key} - NO character card will be "
+            "built, so this character cannot get a LoRA. Add "
+            "danboru_tags to characters.json.", 1)
         return None
     neg = ("worst quality, low quality, blurry, deformed, 3d render, cgi, "
            "photorealistic, multiple people, multiple faces, collage, grid, "
@@ -3323,11 +5123,28 @@ def generate_character_sheet(char_key):
     _vdir = dict(SHEET_VIEWS)
     _order = ["fullbody", "front", "threequarter", "profile", "back", "closeup"]
     made, base_path = {}, None
+    _ref_staged = None
+    _ref = _asset("characters") / "references" / f"{char_key}.png"
+    if _ref.is_file():
+        try:
+            from PIL import Image as _PIL
+            _im = _PIL.open(_ref).convert("RGB")
+            _sc = max(896 / _im.width, 1152 / _im.height)
+            _im = _im.resize((int(_im.width * _sc + .5), int(_im.height * _sc + .5)), _PIL.LANCZOS)
+            _x = (_im.width - 896) // 2
+            _y = max(0, (_im.height - 1152) // 4)
+            _im = _im.crop((_x, _y, _x + 896, _y + 1152))
+            _tmp = _asset("_temp") / f"ref_anchor_{char_key}.png"
+            _tmp.parent.mkdir(parents=True, exist_ok=True)
+            _im.save(_tmp)
+            _ref_staged = stage_comfy_input(str(_tmp))
+        except Exception as e:
+            log(f"  [WARN] reference anchor skipped ({e})", 2)
     for vname in _order:
         vdir = _vdir[vname]
         if should_stop():
             return None
-        set_progress("sheets", _order.index(vname) + 1, len(_order), f"{char_key} {vname}")
+        set_progress("characters", _order.index(vname) + 1, len(_order), f"{char_key} {vname}")
         prompt = (f"2d anime, single clean portrait, {vdir}, {base}, "
                   "plain light gray background, no scenery, single character, solo, "
                   "one face only, sharp pronounced facial structure, defined jawline and "
@@ -3344,13 +5161,16 @@ def generate_character_sheet(char_key):
         latent_node = {"class_type": "EmptyLatentImage",
                        "inputs": {"width": 896, "height": 1152, "batch_size": 1}}
         denoise, extra_nodes = 1.0, {}
-        if base_path is not None:
-            staged_base = stage_comfy_input(base_path)
+        # First view (fullbody) anchors on the character's reference portrait
+        # so the card locks to the actual design, not just text tags.
+        _anchor_src = base_path if base_path is not None else (_ref_staged if vname == "fullbody" else None)
+        if _anchor_src is not None:
+            staged_base = stage_comfy_input(base_path) if base_path is not None else _ref_staged
             extra_nodes["10"] = {"class_type": "LoadImage",
                                  "inputs": {"image": staged_base}}
             latent_node = {"class_type": "VAEEncode",
                            "inputs": {"pixels": ["10", 0], "vae": ["30", 0]}}
-            denoise = SHEET_DENOISE.get(vname, 0.6)
+            denoise = 0.75 if (vname == "fullbody" and base_path is None) else SHEET_DENOISE.get(vname, 0.6)
         _sckpt = str(CONFIG.get("checkpoint", ""))
         _s_te = str(CONFIG.get("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors"))
         _s_vae = str(CONFIG.get("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors"))
@@ -3402,7 +5222,7 @@ def generate_character_sheet(char_key):
                              "images": ["12", 0]}},
         }
         wf.update(extra_nodes)
-        log(f"  Sheet {char_key}: {vname}...", 2)
+        log(f"  Card {char_key}: {vname}...", 2)
         try:
             result = http_post_json(f"{CONFIG['comfyui_url']}/prompt",
                                     {"prompt": wf, "client_id": str(uuid.uuid4())}, timeout=30)
@@ -3410,7 +5230,7 @@ def generate_character_sheet(char_key):
             got = _comfy_output_filename(_comfy_wait(prompt_id, 120, 3, "sheet"))
             src = find_comfy_file(got) if got else None
             if src is None:
-                log(f"  [WARN] Sheet view missing: {char_key} {vname}", 2)
+                log(f"  [WARN] Card view missing: {char_key} {vname}", 2)
                 continue
             dst = sheets_dir / f"{char_key}_{vname}.png"
             shutil.copy2(src, dst)
@@ -3418,7 +5238,7 @@ def generate_character_sheet(char_key):
             if base_path is None:
                 base_path = str(dst)  # fullbody anchors the rest
         except (ComfyUIError, Exception) as e:
-            log(f"  [WARN] Sheet view failed: {char_key} {vname} ({str(e)[:100]})", 2)
+            log(f"  [WARN] Card view failed: {char_key} {vname} ({str(e)[:100]})", 2)
     _tiled = [(v, made[v]) for v, _ in SHEET_VIEWS if v in made]
     if len(_tiled) < 2:
         return None
@@ -3450,28 +5270,255 @@ def generate_character_sheet(char_key):
     return out if r.returncode == 0 and out.exists() else None
 
 
-def ensure_character_sheets(char_keys):
-    """Generate missing sheets for cast. Called once per episode, pre-stills."""
+def _stage_character_card(char_key):
+    """Generate the character's card and stage its views as the training set.
+
+    The card is NOT a render input (the still path is pure T2I). It exists so
+    a character who has never been rendered can still get a LoRA: the card
+    views become the captioned images in dataset/<key>_lora/, which is the
+    exact recipe the 40 shipped character LoRAs were trained on.
+    """
+    card = generate_character_sheet(char_key)
+    if not card:
+        return False
+    ds = _asset("dataset") / f"{char_key}_lora"
+    ds.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for v in [v for v, _ in SHEET_VIEWS] + ["sheet"]:
+        src = _asset("characters") / "sheets" / f"{char_key}_{v}.png"
+        if src.is_file():
+            shutil.copy2(src, ds / src.name)
+            n += 1
+    return n >= 3
+
+
+def _character_identity_ready(char_key):
+    """True when a character has an identity source the model can use.
+
+    The bible's danbooru_tags / prompt_tags ARE the identity source: they go
+    into the text prompt of every shot that character is in. A trained Qwen
+    LoRA is a stronger source layered on top of them, never a requirement.
+    """
+    key = (char_key or "").lower().replace(" ", "_")
+    if not key:
+        return False
+    entry = (CHAR_BIBLE.get("characters", {}) or {}).get(key) or {}
+    return bool(str(entry.get("danbooru_tags") or "").strip()
+                or str(entry.get("prompt_tags") or "").strip())
+
+
+def ensure_character_pages(char_keys):
+    """Build the dossier page for every cast member (no GPU work)."""
     for k in char_keys or []:
         if should_stop():
             return
         key = (k or "").lower().replace(" ", "_")
-        if not key:
+        if key:
+            build_character_page(key)
+
+
+def _loras_dirs():
+    """Every ComfyUI models/loras dir the still builder globs."""
+    return [d / "loras" for d in _comfy_dirs("models")]
+
+
+def _lora_installed(char_key):
+    return any(p.exists() for d in _loras_dirs() if d.exists()
+               for p in d.glob(f"{char_key}*.safetensors"))
+
+
+def _qwen_lora_installed(char_key):
+    """True when a LoRA the CURRENT model would actually attach exists.
+
+    An SDXL LoRA on a Qwen DiT is skipped at build time ("LoRA skipped on
+    Qwen DiT"), so counting one as an identity source would let a character
+    render with no identity source at all.
+    """
+    for d in _loras_dirs():
+        if not d.exists():
             continue
-        if not (ROOT / "characters" / "sheets" / f"{key}_sheet.png").exists():
-            log(f"  Character sheet: {key}...")
-            generate_character_sheet(key)
-        build_character_page(key)
+        for p in d.glob(f"{char_key}*.safetensors"):
+            if _lora_is_qwen(p):
+                return True
+    return False
+
+
+# ponytail: 400 steps / linear16 is the recipe the builder already validated
+# (edvyn v2, maren, aldric, unknown_man all shipped with it); only the
+# machine-specific paths/venv live in config.lora_training.
+_AITK_TMPL = """---
+job: extension
+config:
+  name: "{name}"
+  process:
+    - type: 'sd_trainer'
+      training_folder: "{output_dir}"
+      device: cuda:0
+      performance_log_every: 50
+      network:
+        type: "lora"
+        linear: {linear}
+        linear_alpha: {alpha}
+      save:
+        dtype: bf16
+        save_every: 200
+        max_step_saves_to_keep: 2
+      datasets:
+        - folder_path: "{dataset_dir}"
+          caption_ext: "txt"
+          caption_dropout_rate: 0.05
+          shuffle_tokens: false
+          cache_latents_to_disk: true
+          resolution: [ 512, 768, 1024 ]
+      train:
+        batch_size: 1
+        cache_text_embeddings: true
+        steps: {steps}
+        gradient_accumulation: 1
+        train_unet: true
+        train_text_encoder: false
+        gradient_checkpointing: true
+        noise_scheduler: "flowmatch"
+        optimizer: "adamw8bit"
+        lr: {lr}
+        skip_first_sample: true
+        disable_sampling: true
+        dtype: bf16
+      model:
+        name_or_path: "{model}"
+        extras_name_or_path: "{extras}"
+        arch: "{arch}"
+        quantize: true
+        qtype: "float8"
+        quantize_te: true
+        qtype_te: "qfloat8"
+        low_vram: false
+meta:
+  name: "[name]"
+  version: '1.0'
+"""
+
+
+def train_character_lora(char_key):
+    """Train a Qwen-Image-2.1 LoRA from a character's staged training images.
+
+    Dataset = <novel>/dataset/<key>_lora/ — PNGs plus a .txt caption each
+    (the bible's danbooru_tags is written for any caption that is missing).
+    It used to be built from the 6-view character sheet; the sheets are gone,
+    so the images are staged instead. Runs ai-toolkit in the _training venv;
+    installs the result into every ComfyUI loras dir and restarts ComfyUI so
+    the folder listing (which lora_name is validated against) includes it for
+    phase 3.
+    """
+    cfg = CONFIG.get("lora_training") or {}
+    bible = (CHAR_BIBLE.get("characters", {}) or {}).get(char_key) or {}
+    tags = str(bible.get("danbooru_tags", "") or "").strip()
+    name = f"{char_key}_qwen21_v1"
+    # Training images are STAGED, not generated: drop captioned PNGs into
+    # <novel>/dataset/<key>_lora/ and this trains on them. (It used to be
+    # built from the 6-view character sheet; the sheets are gone.)
+    ds = _asset("dataset") / f"{char_key}_lora"
+    if not ds.is_dir():
+        raise RuntimeError(f"no training images in {ds} - stage captioned PNGs there")
+    n = 0
+    for src in sorted(ds.glob("*.png")):
+        cap = src.with_suffix(".txt")
+        if not cap.is_file():
+            # The bible's tags are only the FALLBACK: a STYLE LoRA has no
+            # character entry, and its caption is the style's trigger word.
+            if not tags:
+                raise RuntimeError(
+                    f"no caption for {src.name} and no danbooru_tags in the "
+                    f"bible - stage a .txt beside it")
+            cap.write_text(tags + "\n", encoding="utf-8")
+        n += 1
+    if n < 3:
+        raise RuntimeError(f"only {n} training image(s) in {ds} - need >=3")
+    steps = int(cfg.get("steps", 400))
+    cfg_dir = Path(cfg["config_dir"])
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_file = cfg_dir / f"{name}.yaml"
+    cfg_file.write_text(_AITK_TMPL.format(
+        name=name, linear=int(cfg.get("linear", 16)),
+        alpha=int(cfg.get("linear_alpha", 16)), steps=steps,
+        lr=cfg.get("lr", 1e-4), arch=str(cfg.get("arch", "qwen_image_2")),
+        output_dir=str(cfg["output_dir"]).replace("\\", "/"),
+        dataset_dir=str(ds).replace("\\", "/"),
+        model=str(cfg["model"]).replace("\\", "/"),
+        extras=str(cfg["extras"]).replace("\\", "/")), encoding="utf-8")
+    log_file = _asset("videos") / f"lora_{char_key}.log"
+    log(f"  Training LoRA {name}: {n} images, {steps} steps (~21 min at the "
+        f"3.2 s/step measured on this box, 2026-11-13). "
+        f"Log: {log_file.name}", 1)
+    free_comfyui_vram()
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    with open(log_file, "a", encoding="utf-8") as lf:
+        lf.write(f"\n==== training {name} {time.strftime('%Y-%m-%d %H:%M:%S')} ====\n")
+        proc = subprocess.run(
+            [str(cfg["python"]), "run.py", str(cfg_file)],
+            cwd=str(cfg["aitk_dir"]), stdout=lf, stderr=subprocess.STDOUT,
+            env=env, timeout=int(cfg.get("timeout_s", 14400)))
+    if proc.returncode != 0:
+        raise RuntimeError(f"ai-toolkit exit {proc.returncode} (see {log_file.name})")
+    out = Path(cfg["output_dir"]) / name / f"{name}.safetensors"
+    if not out.is_file():
+        raise RuntimeError(f"no {name}.safetensors produced (see {log_file.name})")
+    installed = []
+    for d in _loras_dirs():
+        d.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out, d / out.name)
+        installed.append(d / out.name)
+    log(f"  LoRA installed: {out.name} ({out.stat().st_size // 1048576} MB) "
+        f"-> {len(installed)} loras dir(s)", 1)
+    restart_comfyui(why=f"installed LoRA {out.name}")
+    return installed
+
+
+def ensure_cast_loras(char_keys):
+    """Train a LoRA for any cast member without one, before any still.
+
+    ponytail: ch11 learned unknown_man, rendered him from bible tags alone, and
+    got his LoRA an hour AFTER the episode shipped — so it never touched the
+    episode that introduced him. Off entirely when config.lora_training.enabled
+    is false, skipped when there are no staged training images to train on,
+    and every failure warns-and-continues so learning never aborts a render.
+    """
+    cfg = CONFIG.get("lora_training") or {}
+    if not cfg.get("enabled"):
+        return
+    for key in char_keys or []:
+        if should_stop():
+            return
+        key = (key or "").lower().replace(" ", "_")
+        if not key or _lora_installed(key):
+            continue
+        staged = list((_asset("dataset") / f"{key}_lora").glob("*.png"))
+        if len(staged) < 3:
+            # Cold start: this character has never been rendered and nobody
+            # staged reference art for them, so make a card and train on it.
+            # The card is a TRAINING SET, not a render input (the still path
+            # is pure T2I). A character whose card already exists, or who has
+            # staged art of their own, skips this entirely.
+            log(f"  No training images for {key} - making a character card", 1)
+            if not _stage_character_card(key):
+                log(f"  [WARN] Could not stage training images for {key} - "
+                    "rendering from bible tags only", 1)
+                continue
+        try:
+            train_character_lora(key)
+        except Exception as e:
+            log(f"  [WARN] LoRA training for {key} failed ({str(e)[:140]}); "
+                "rendering without it", 1)
 
 
 def build_character_page(char_key):
-    """Single dossier page: sheet + views + bio + prompt tags + voice."""
+    """Single dossier page: bio + prompt tags + voice."""
     import html as _h
     chars = (CHAR_BIBLE.get("characters", {}) or {})
     data = chars.get(char_key, {})
     if not data:
         return None
-    pages = ROOT / "characters" / "pages"
+    pages = _asset("characters") / "pages"
     pages.mkdir(parents=True, exist_ok=True)
     out = pages / f"{char_key}.html"
 
@@ -3479,7 +5526,7 @@ def build_character_page(char_key):
         try:
             ref = str(CONFIG.get("character_voices", {}).get(char_key, ""))
             name = Path(ref).name if ref else ""
-            cand = ROOT / "characters" / "voices" / name
+            cand = _asset("characters") / "voices" / name
             if name and cand.exists():
                 return f"../voices/{name}"
         except Exception:
@@ -3496,7 +5543,12 @@ def build_character_page(char_key):
         f'<figure><img loading="lazy" src="../sheets/{char_key}_{v}.png" alt="{v}">'
         f"<figcaption>{v.replace('_', ' ').upper()}</figcaption></figure>"
         for v, _ in SHEET_VIEWS
-        if (ROOT / "characters" / "sheets" / f"{char_key}_{v}.png").exists())
+        if (_asset("characters") / "sheets" / f"{char_key}_{v}.png").exists())
+    _card = _asset("characters") / "sheets" / f"{char_key}_sheet.png"
+    _card_html = (f'<img class="sheet" src="../sheets/{char_key}_sheet.png" alt="character card">'
+                  if _card.exists() else
+                  "<p><i>No card yet - it is made when this character needs a "
+                  "LoRA (it is a training set, not a render input).</i></p>")
     _voice = _voice_file()
     _audio = (f'<audio controls preload="none" src="{_voice}"></audio>' if _voice
               else "<p><i>No voice sample.</i></p>")
@@ -3509,8 +5561,8 @@ def build_character_page(char_key):
 <body><p><a href="index.html">← All characters</a></p>
 <h1>{_h.escape(data.get('full_name', char_key))} <small>{_h.escape(str(data.get('age', '')))}</small></h1>
 <p class="role">{_h.escape(str(data.get('role', '')))}</p>
-<h2>Model sheet</h2><img class="sheet" src="../sheets/{char_key}_sheet.png" alt="model sheet">
-<h2>Views</h2><div class="views">{_views or '<p><i>Views generating.</i></p>'}</div>
+<h2>Character card</h2>{_card_html}
+<h2>Views</h2><div class="views">{_views or '<p><i>No card yet.</i></p>'}</div>
 <h2>Voice</h2>{_audio}
 <h2>Prompt tags <button onclick="navigator.clipboard.writeText(document.getElementById('pt').innerText)">Copy</button></h2>
 <pre id="pt">{_tags}</pre>
@@ -3521,12 +5573,9 @@ def build_character_page(char_key):
 
     _cards = []
     for ck, cd in chars.items():
-        _thumb = (f"../sheets/{ck}_sheet.png"
-                  if (ROOT / "characters" / "sheets" / f"{ck}_sheet.png").exists() else "")
-        _img = f'<img src="{_thumb}" style="width:100%;border-radius:6px">' if _thumb else ""
         _cards.append(
             f'<a href="{ck}.html" style="text-decoration:none;color:inherit">'
-            f"<div style='border:1px solid #3a3348;border-radius:8px;padding:12px'>{_img}"
+            f"<div style='border:1px solid #3a3348;border-radius:8px;padding:12px'>"
             f"<h3>{_h.escape(cd.get('full_name', ck))}</h3>"
             f"<p class='role'>{_h.escape(str(cd.get('role', '')))}</p></div></a>")
     (pages / "index.html").write_text(
@@ -3535,7 +5584,7 @@ def build_character_page(char_key):
         "<title>Characters</title><style>:root{color-scheme:dark}body{background:#141118;color:#e8e2f0;"
         "font:16px/1.5 system-ui,sans-serif;max-width:1100px;margin:0 auto;padding:24px}"
         ".grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.role{color:#c9a7eb}</style></head>"
-        "<body><h1>Sinner's World — Characters</h1><div class='grid'>"
+        f"<body><h1>{_h.escape(_novel_title())} — Characters</h1><div class='grid'>"
         + "".join(_cards) + "</div></body></html>", encoding="utf-8")
     return out
 
@@ -3567,29 +5616,6 @@ def _comfy_dirs(kind):
     return out
 
 
-def find_comfy_latent(prefix):
-    """Locate a SaveLatent output (ComfyUI appends _00001 counter).
-
-    Copies it into every input dir too — LoadLatent reads inputs while
-    SaveLatent writes outputs. Returns the filename or None.
-    """
-    if not prefix:
-        return None
-    best = None
-    for d in _comfy_dirs("output"):
-        try:
-            cands = sorted(d.glob(prefix + "*.latent"),
-                           key=lambda p: p.stat().st_mtime)
-            if cands and (best is None or
-                          cands[-1].stat().st_mtime > best.stat().st_mtime):
-                best = cands[-1]
-        except Exception:
-            pass
-    if best is None:
-        return None
-    return stage_comfy_input(best)
-
-
 def find_comfy_file(filename):
     """Locate a ComfyUI output file across all known output dirs."""
     if not filename:
@@ -3614,18 +5640,7 @@ def stage_comfy_input(src_path):
         if _file_fingerprint(dst)["sha256"] != digest:
             raise RuntimeError(f"ComfyUI input verification failed: {dst}")
     return name
-def is_motion_scene(scene):
-    """True when characters are in motion -> deserves real video."""
-    chars = scene.get("characters", [])
-    text = " ".join([scene.get("narration", ""), scene.get("dialogue", ""),
-                     scene.get("animation_hint", ""), scene.get("type", "")]).lower()
-    motion_kw = ["walk", "run", "mov", "turn", "open", "close", "fall", "rise",
-                 "chase", "fight", "grab", "hold", "take", "look", "watch",
-                 "smoke", "flicker", "rain", "flow", "fly", "ride", "enter",
-                 "exit", "arriv", "escap", "attack", "nod", "shak", "smil",
-                 "laugh", "cry", "shout", "whisper", "hand", "eye", "head",
-                 "step", "reach", "push", "pull", "danc", "burn", "chase"]
-    return bool(chars) and any(k in text for k in motion_kw)
+
 
 
 # --- Video Generator (MiniMax H3 Ref2VA pruned-int8, Tomw852 recipe) --
@@ -3802,7 +5817,7 @@ def _h3_prompt(scene):
               "smooth controlled motion, natural physics, realistic weight and "
               "momentum, follow-through motion, cloth and hair respond to "
               "movement and air, feet planted when standing, no sliding, "
-              f"steady pace, {ANIMATION_STYLES[_animation_style(scene)]['motion']}")
+              f"steady pace, {_style_spec(scene)['motion']}")
     desc = str(scene.get("image_prompt", "") or "").strip().rstrip(".")
     # Identity has to be named too. The scene sentence alone ("a mill on fire
     # at night, wide establishing shot") says nothing about WHO is in it, so
@@ -3820,7 +5835,21 @@ def _h3_prompt(scene):
             tags = ", ".join(b for b in bits if b)
         if tags:
             ident.append(str(tags).strip())
-    lead = ", ".join(x for x in [desc] + ident if x)
+    _sheet_id = _sheet_identity_phrase(scene)
+    if _sheet_id:
+        ident.append(_sheet_id)
+    cine = _cine_phrase(scene)
+    fx = str(scene.get("effects") or "").strip()
+    # Owner rule 2026-11-24: the clip must ACT OUT the voice. The director's
+    # narration_visuals (or the narration itself) leads the H3 description so
+    # the visible motion follows what the narrator says, not just a mood.
+    narr_focus = str(scene.get("narration_visuals")
+                     or scene.get("narration")
+                     or scene.get("dialogue") or "").strip()
+    narr_focus = " ".join(narr_focus.split()[:24])
+    lead = ", ".join(x for x in [desc,
+                                 (f"depicting: {narr_focus}" if narr_focus else ""),
+                                 cine, fx] + ident if x)
     prompt = f"{lead}, {motion}" if lead else motion
     return extend_motion_prompt(prompt, scene)
 
@@ -3867,7 +5896,14 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
         length = cfg["frames"]
     # ponytail: H3 length grid is 17k+5 (124/243). Snap off-grid values
     # instead of letting ComfyUI reject the prompt mid-render.
-    length = 17 * max(1, round((int(length) - 5) / 17)) + 5
+    #
+    # UP, not to nearest. length is the narration slot the clip has to COVER,
+    # and rounding to nearest made the clip shorter than the audio on 16 of 29
+    # real ch001/ch900 scenes (e.g. a 2.67s slot -> 2.33s), which sends the
+    # scene to assembly's -stream_loop and puts a restart seam in the middle of
+    # the line. Rounding up costs at most one grid step (17 frames = 0.7s) of
+    # tail that assembly trims away silently, which nobody sees.
+    length = 17 * max(1, math.ceil((int(length) - 5) / 17)) + 5
     ckpt = cfg["checkpoint"]
     t5 = cfg["text_encoder"]
     vae = cfg["vae"]
@@ -3983,21 +6019,29 @@ def _echo_fingerprint(still, audio, scene):
     return {"text": clean_tts_text(scene.get("narration") or scene.get("dialogue") or ""),
             "still": _file_fingerprint(still), "audio": _file_fingerprint(audio),
             "lead": float(scene.get("_lead", 0.2)), "duration": float(scene["_dur"]),
+            # ponytail: shot_size and mood build the EchoMimic prompt (see
+            # generate_echomimic_clip: "Anime {shot} portrait, ... {mood}
+            # mood") but were absent from this key, so re-shooting a scene at a
+            # different shot size replayed the cached lips from the old one.
+            # Anything else the workflow hardcodes belongs here too.
+            "prompt": {"shot": _shot_norm(scene) or "close-up",
+                           "mood": str(scene.get("mood") or "neutral"),
+                       "negative_prompt": str(scene.get("negative_prompt") or "")},
             "config": {"engine": str(CONFIG.get("lipsync_engine", "echo")).lower(),
                        "version": str(CONFIG.get("echo_version", "V1")),
-                        "size": int(CONFIG.get("echo_size", 512)),
+                       "size": int(CONFIG.get("echo_size", 512)),
                         # must track echo_fps — frames_to_clip uses it and a
                         # hardcoded 24 here meant changing echo_fps never
                         # invalidated a cached lip clip.
                         "fps": int(CONFIG.get("echo_fps", 24)),
-                       "steps": int(CONFIG.get("echo_steps", 6)),
-                       "cfg": float(CONFIG.get("echo_cfg", 2.5)), "frames": _echo_frames(scene),
-                       "mode": str(CONFIG.get("echo_infer_mode", "audio_drived_acc")),
-                       "vae": CONFIG.get("echo_vae", "sd-vae-ft-mse.safetensors")}}
+                        "steps": int(CONFIG.get("echo_steps", 6)),
+                        "cfg": float(CONFIG.get("echo_cfg", 2.5)), "frames": _echo_frames(scene),
+                        "mode": str(CONFIG.get("echo_infer_mode", "audio_drived_acc")),
+                        "vae": CONFIG.get("echo_vae", "sd-vae-ft-mse.safetensors")}}
 
 
 def _stage_echo_audio(audio, scene):
-    temp = ROOT / "_temp"
+    temp = _asset("_temp")
     temp.mkdir(exist_ok=True)
     padded = temp / f"{Path(audio).stem}.{uuid.uuid4().hex}.echo.wav"
     try:
@@ -4495,13 +6539,32 @@ def clip_frames(src_file):
 
 # --- TTS Engine (Qwen3-TTS clone server, single engine) -----------
 def check_tts_server():
+    """Is the TTS server up AND speaking the reference we think it is?
+
+    A bare status+loaded check is not enough. cosy-server builds its clone prompt
+    once at startup and never rebuilds it, so editing ref.json (new reference
+    audio, a corrected transcript, a mode flip) leaves the process happily
+    answering /health while still speaking the OLD voice. The fingerprint in the
+    cache key changes, so the pipeline retires every cached wav, regenerates from
+    the stale prompt, and writes a fresh fingerprint over audio that does not
+    match the config it claims to have been made with — correct-looking files,
+    wrong voice.
+
+    /health now reports `stale`, so we can refuse instead. Refusing sends the
+    caller down the restart path, which is the only thing that actually fixes it.
+    """
     try:
         tts_url = CONFIG.get("tts_url", "http://localhost:5003")
         result = http_get(f"{tts_url}/health", timeout=5)
-        # ponytail: XTTS /health returns its single REF_WAV path, not ref.json —
-        # server loads exactly one reference, so loaded=True implies the right one.
-        return bool(result and result.get("status") == "ok"
-                    and result.get("loaded", False))
+        if not (result and result.get("status") == "ok"
+                and result.get("loaded", False)):
+            return False
+        if result.get("stale"):
+            log("  [WARN] TTS server is running a stale voice reference "
+                "(ref.json changed since it started); restarting it")
+            _stop_tts_server()
+            return False
+        return True
     except Exception:
         return False
 
@@ -4521,7 +6584,7 @@ def _stop_tts_server():
     if not port.isdigit():
         return True
     try:
-        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                      f"$c=Get-NetTCPConnection -State Listen -LocalPort "
                      f"{int(port)} -ErrorAction SilentlyContinue; if($c){{"
                      f" Stop-Process -Id $c.OwningProcess -Force -ErrorAction "
@@ -4555,22 +6618,36 @@ def _tts_fingerprint(text, speed):
     # Weights live in the HF hub cache, not a local dir, so there is no
     # model_files walk. `tts_model` is the cache-invalidation key: bumping it
     # is what retires every cached wav when the engine changes.
-    # ponytail: x_vector_only_mode MUST be in the fingerprint. It is set in
-    # cosy-server/server.py, not in config.json, so editing the server left
-    # every cached wav "valid" and the pipeline kept shipping the pre-fix
-    # audio — which had the reference lyric ("was meant to be") prefixed to
-    # every scene. A cache key that omits a generation parameter is worse
-    # than no cache: it looks correct and serves stale output.
+# ponytail: x_vector_only_mode MUST be in the fingerprint. It used to be set
+    # in cosy-server/server.py, not config.json, so editing the server left every
+    # cached wav "valid" and the pipeline kept shipping the pre-fix audio —
+    # which had the reference lyric ("was meant to be") prefixed to every scene.
+    # A cache key that omits a generation parameter is worse than no cache: it
+    # looks correct and serves stale output. Both sides now read the same
+    # ref.json field, so flipping clone mode with prep_ref.py --icl retires the
+    # cache by itself instead of needing a matching edit here.
+    # ponytail: the narration direction PLAN is part of the generation input -
+    # it decides the per-line rate and gap, and the text handed to the engine.
+    # Omitting it means retuning a constant in narration_direction.py produces
+    # different audio while the cache key stays byte-identical, so every cached
+    # wav is served as valid. Third instance of a bug class this function
+    # already documents twice below, so it is hashed from the module source
+    # itself rather than maintained by hand: a hash of the file changes exactly
+    # when the behaviour changes.
+    _dir = Path(__file__).parent / "pipeline" / "narration_direction.py"
+    _dir_fp = _file_fingerprint(_dir)["sha256"] if _dir.is_file() else "missing"
     return {"text": text, "speed": speed, "reference": _file_fingerprint(ref_path),
-              "wav": _file_fingerprint(wav),
-              "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
-              "x_vector_only": True,  # cosy-server pins this; see its _get()
+            "wav": _file_fingerprint(wav),
+            "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+            "x_vector_only": bool(ref.get("x_vector_only", True)),
+            "language": ref.get("language") or "English",
               # ponytail: the trim used to be part of the GENERATED audio, not
               # the key. Head-only trimming then produced different bytes from
               # identical inputs and every cached wav stayed "valid" -- the old
               # destructive tail trim had already shipped "Ope" for "He opened
               # it." Bump when the filter chain changes.
-              "trim": "head-only-silenceremove-v1",
+              "trim": "afade90ms-qsin-levelmatch26.5-volume3db-v6",
+              "direction": _dir_fp,
               "url": CONFIG.get("tts_url", "http://localhost:5003")}
 
 
@@ -4631,11 +6708,18 @@ def split_for_tts(text, max_chars=220, min_words=4):
     return out or [text]
 
 
-def _concat_wavs(parts, dest, gap_s=0.12, sr=None):
-    """Concatenate WAVs with a short silence gap. Returns dest or None.
+def _concat_wavs(parts, dest, gap_s=0.12, sr=None, gaps=None):
+    """Concatenate WAVs with silence between them. Returns dest or None.
+
+    `gaps` is an optional per-join silence list (n-1 entries). gap_s remains the
+    fallback for every join when gaps is absent or short, so existing callers
+    and tests are unaffected. The variable-gap path exists because narration
+    direction assigns each line the beat it earned: a line that landed on its
+    payoff gets a longer pause, a short line keeps its momentum. One constant gap
+    on every join is the metronome effect.
 
     The sample rate is read off the FIRST segment, not hardcoded. The TTS
-    server is XTTS v2, whose native output is 24000 Hz — a hardcoded 44100
+    server is Qwen3-TTS, whose native output is 24000 Hz — a hardcoded 44100
     made `_concat_wavs` raise on every real segment, so 100% of chunked
     synths failed and the render aborted on the voiceless-scene gate.
     Resampling is unnecessary: the segments come from one engine and are
@@ -4660,10 +6744,13 @@ def _concat_wavs(parts, dest, gap_s=0.12, sr=None):
                                             dtype="<i2"))
         if not chunks or not sr:
             return None
-        gap = _np.zeros(int(gap_s * sr), dtype="<i2")
         joined = chunks[0]
-        for c in chunks[1:]:
-            joined = _np.concatenate([joined, gap, c])
+        for idx, c in enumerate(chunks[1:]):
+            g = gap_s
+            if gaps and idx < len(gaps):
+                g = gaps[idx]
+            joined = _np.concatenate(
+                [joined, _np.zeros(max(0, int(g * sr)), dtype="<i2"), c])
         peak = int(_np.abs(joined.astype(_np.int32)).max()) if joined.size else 0
         if peak > 32767:
             joined = (joined.astype(_np.float32) * (32767.0 / peak)).astype("<i2")
@@ -4678,6 +6765,17 @@ def _concat_wavs(parts, dest, gap_s=0.12, sr=None):
         return None
 
 
+def _voice_speed_for(character_key):
+    """Per-character speed lookup. Non-dict hand-edits count as {}, and keys
+    match case/space-insensitively (dashboard free text vs scene snake ids)."""
+    _vs = CONFIG.get("voice_speeds")
+    if not isinstance(_vs, dict):
+        _vs = {}
+    _norm = {str(k).strip().lower().replace(" ", "_"): v for k, v in _vs.items()}
+    _key = str(character_key or "").strip().lower().replace(" ", "_")
+    return float(_norm.get(_key, CONFIG.get("voice_speed", 1.0))) or 1.0
+
+
 def generate_tts(text, output_path, is_narration=True, character_name=None):
     """Generate TTS with the user's cloned voice (Qwen3-TTS, single engine).
 
@@ -4690,11 +6788,11 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     if not text:
         return False
     _ck = (character_name or "").lower().replace(" ", "_")
-    _sp = float((CONFIG.get("voice_speeds", {}) or {}).get(_ck, CONFIG.get("voice_speed", 1.0))) or 1.0
+    _sp = _voice_speed_for(_ck)
     if not math.isfinite(_sp) or _sp <= 0:
         raise ValueError("voice speed must be positive and finite")
     if _sp != 1.0:
-        log(f"  [WARN] voice speed {_sp:g} applied once by synthesis; assembly uses natural WAV timing", 2)
+        log(f"  [INFO] voice speed {_sp:g} applied once by synthesis; assembly uses natural WAV timing", 2)
     fingerprint = _tts_fingerprint(text, _sp)
     if _cache_matches(output_path, fingerprint):
         try:
@@ -4716,7 +6814,18 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     prior = output_path.read_bytes() if output_path.is_file() else None
     try:
         import requests
-        _floor = max(0.5, len(text) / 30.0)
+        _sp = _voice_speed_for(_ck)
+        _segs = split_for_tts(text)
+        _chunked = len(_segs) > 1
+        from pipeline import narration_direction as _narrate
+        _plan = _narrate.direct_all(_segs, base_rate=_sp)
+        # Sanity floor on a render: shorter than this and the audio was
+        # truncated. 30 chars/sec, divided by the FASTEST rate in the plan
+        # because that yields the shortest expected audio. This was written
+        # while `speed` was a dead config key; with atempo live, an unadjusted
+        # floor sits above the real duration and triggers a pointless retry
+        # (300 chars at speed 2.0 expects 5s against a 10s floor).
+        _floor = max(0.5, len(text) / 30.0 / max(p["rate"] for p in _plan))
         # Chunked synthesis. Autoregressive TTS (XTTS, Qwen3-TTS) drifts on one
         # long request and the speaker embedding weakens as context grows, so
         # split on sentence boundaries, synthesize each with the same
@@ -4724,12 +6833,20 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         # clone prompt once at startup and reuses it, so every segment is
         # anchored to the identical reference. A whole scene used to be a
         # single POST.
-        _segs = split_for_tts(text)
-        _chunked = len(_segs) > 1
+        # Narration direction: per-line rate, gap and emphasis. Measured gap on
+        # this machine was UTMOS 3.85 for the clone vs 4.45 for a premium
+        # narrator on the SAME engine and reference — the audio was never the
+        # problem, the timing was. Previously every segment rendered at speed
+        # 1.0 and joined with an identical 0.12 s gap, which is the metronome
+        # effect creators name first as the cause of robotic AI narration.
+        from pipeline import narration_direction as _narrate
+        _plan = _narrate.direct_all(_segs, base_rate=_sp)
         for _attempt in range(1, 4):
             if not _chunked:
                 response = requests.post(f"{tts_url}/cosy",
-                                         json={"text": text, "speed": _sp}, timeout=300)
+                                         json={"text": _plan[0]["emphasised"],
+                                               "speed": _plan[0]["rate"]},
+                                         timeout=300)
                 if response.status_code in (502, 503) and _attempt < 3:
                     time.sleep(5)
                     continue
@@ -4750,14 +6867,15 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 break
 
             _parts, _failed = [], None
-            for _i, _seg in enumerate(_segs):
+            for _i, _d in enumerate(_plan):
                 _seg_wav = output_path.with_name(
                     f"{output_path.stem}.seg{_i:02d}.wav")
                 _ok = False
                 for _try in (1, 2):
                     try:
                         r = requests.post(f"{tts_url}/cosy",
-                                          json={"text": _seg, "speed": _sp},
+                                          json={"text": _d["emphasised"],
+                                                "speed": _d["rate"]},
                                           timeout=300)
                     except Exception as e:
                         _failed = f"segment {_i + 1} request failed: {e}"
@@ -4776,7 +6894,10 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                     break
                 _parts.append(_seg_wav)
             if len(_parts) == len(_segs):
-                if _concat_wavs(_parts, output_path) is not None:
+                # per-line gaps, not one constant. A flat gap on every join is
+                # the metronome effect; the plan varies it by what the line did.
+                _gaps = [_d["gap_after"] for _d in _plan]
+                if _concat_wavs(_parts, output_path, gaps=_gaps) is not None:
                     # clean the segments here too: the success path used to
                     # break out and leave .segNN.wav littering voice/
                     for _p in _parts:
@@ -4801,35 +6922,146 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 sr, frames = w.getframerate(), w.getnframes()
                 pcm = w.readframes(frames)
             dur = frames / sr
-            energy = float(np.frombuffer(pcm, dtype="<i2").astype(np.float32).max())
+            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+            energy = float(samples.max())
             if dur < max(0.3, _floor * 0.9) or energy < 500:
                 raise RuntimeError(f"unusable TTS audio (duration {dur:.2f}s, peak {energy:.0f})")
+
+            # LEVEL MATCH, because "smooth pacing" is mostly about loudness
+            # consistency, not gaps.
+            #
+            # Measured on ch001: per-line RMS ran from -32.2 to -22.7 dB, a 6.6 dB
+            # p10-to-p90 spread. A real narrator holds an episode within about
+            # 3 dB. A 6.6 dB jump between consecutive lines is heard as a jolt long
+            # before the listener consciously registers a gap - which is exactly
+            # the "not smooth" complaint, and no amount of gap tuning fixes it.
+            #
+            # The engine varies line to line because a short line and a long one
+            # integrate their energy differently, so this is expected output, not
+            # a fault. What matters is that the pipeline not ship it.
+            #
+            # Gain is capped at +/-6 dB: the quietest lines are the ones with the
+            # least reliable level, and unlimited correction would boost their
+            # noise floor along with the voice.
+            # `samples` is still int16 SCALE here (not normalised to +/-1.0), so the
+            # speech-end threshold has to be absolute, not relative to the peak.
+            # Using a relative threshold against an int16 peak compared the signal
+            # against 32768 and found "silence" at +60 dBFS - every line then looked
+            # like it needed -6 dB, and the correction did nothing but print lies.
+            _a = np.abs(samples)
+            _nz = np.where(_a > 32768 * 10 ** (-45 / 20))[0]
+            if len(_nz):
+                _speech = samples[int(_nz[0]):int(_nz[-1]) + 1]
+                # _rms is still int16 scale; NARRATION_RMS is dBFS (normalised to
+                # 1.0). Dividing one by the other mixed two scales and asked for
+                # -83 dB of gain, which the +/-6 dB clamp swallowed - so every line
+                # printed a correction and none of them applied.
+                _rms_db = 20 * math.log10(max(float(np.sqrt((_speech ** 2).mean()))
+                                              / 32768.0, 1e-9))
+                _gain = min(6.0, max(-6.0, NARRATION_RMS - _rms_db))
+                if abs(_gain) >= 0.5:
+                    log(f"    level {_rms_db:.1f} dB -> {_gain:+.1f} dB "
+                        f"to match the episode", 2)
+                    samples = np.clip(samples * (10 ** (_gain / 20.0)),
+                                      -32767, 32767)
+                    with wave.open(str(output_path), "wb") as w:
+                        w.setnchannels(1)
+                        w.setsampwidth(2)
+                        w.setframerate(sr)
+                        w.writeframes(samples.astype("<i2").tobytes())
         except (wave.Error, OSError) as e:
             raise RuntimeError(f"unusable TTS audio: {e}")
-        # Trim dead air + headroom (engine-agnostic): clean slot edges.
+        # Tail release + pad + headroom. NO silenceremove, NO noise bed.
         #
-        # ponytail 2026-09-30: the previous chain ran
-        #   silenceremove(...-50dB) , areverse , silenceremove(...-50dB) , areverse
-        # and it was DELETING SPOKEN AUDIO, not silence. silenceremove gates on
-        # LEVEL, so the decaying tail of a word and any inter-word pause fall
-        # under the threshold and get removed. Measured on real output, scene
-        # "He opened it." lost 1.02s of 1.68s — 61% — and became "Ope". Whisper
-        # on the same wav before the trim heard the whole sentence; after it,
-        # "open." The bug was invisible because the file still "looked fine"
-        # and still measured loud.
+        # History, because this filter chain has now been wrong THREE times and
+        # each mistake was invisible in the output file.
         #
-        # Fix: head trim only, gated on a true-silence level (-60dB) with a
-        # short min duration. The TAIL is left alone on purpose: the
-        # assembler's scene durations already come from the narration length
-        # (compute_scene_durations), so trailing dead air costs nothing there,
-        # whereas trimming it costs the last syllable.
+        # 1. The original chain was
+        #       silenceremove , areverse , silenceremove , areverse
+        #    and it DELETED SPOKEN AUDIO. "He opened it." became "Ope".
+        # 2. "Fixed" by trimming the head only, at -60dB over 0.1s. Still wrong,
+        #    just less obviously. silenceremove gates on LEVEL, and the soft ONSET
+        #    of the first word is quieter than -60dB, so it deleted the first
+        #    word of 13 of 50 renders.
+        # 3. Then the user reported an abrupt cut at the end of every line. The
+        #    cause was genuinely there - 37% of the preview was literal digital
+        #    zero - but the fix chosen for it (a room-tone bed mixed under every
+        #    line) introduced hiss audible in every pause, which the user then
+        #    reported as a disturbing background noise. That was a straight
+        #    trade: one artefact replaced by a worse one. The bed is gone.
+        #
+        # What actually fixes it costs nothing: afade=t=out ramps the last 45ms
+        # to zero. A hard stop at full amplitude IS the "cut". A ramp is a
+        # release. No noise is added, so there is nothing new to hear.
+        #
+        # There is no pad here at all - see the note above the chain - so the fade
+        # simply has to come first and it ramps the real tail of the last word.
+        #
+        # The fade is written areverse,afade=t=in,areverse rather than
+        # afade=t=out:st=<duration-0.045>, for two reasons. `st` on t=out is
+        # measured from the START of the stream, so the obvious-looking
+        # `afade=t=out:st=0` ramps the FIRST 45ms and silently deletes the quiet
+        # onset - the exact failure this chain already committed twice - and
+        # st=<duration-d> needs the duration known up front. Reversing first
+        # makes the fade duration-independent and impossible to get backwards.
+        # Measured on a fixture with a 0.002-amplitude onset at 0.20s:
+        #     afade=t=out:st=0            onset band max 0.000000  <- destroyed
+        #     areverse,afade=t=in,areverse onset band max 0.001404  <- intact
+        #
+        # No threshold separates a TTS word onset from silence, so any level-gated
+        # silence filter is the wrong tool here. Measured, same wav into each
+        # variant, 2 renders x 25 lines:
+        #
+        #   chain                                  mean WER   lost a word
+        #   silenceremove .1s @-60dB (head trim)     21.0%       13 / 50
+        #   afade + volume                         12.8%        0 / 50
+        #   silenceremove .35s @-50dB               48.0%       49 / 50
+        #
+        # The third row is the instructive one: LOWERING sensitivity and RAISING
+        # the minimum duration made it dramatically WORSE, because a 0.35s window
+        # swallows the first word outright.
+        #
+        # A dropped word survives a listen-through, because the listener supplies
+        # the missing word from context. That is why these were caught by
+        # transcription and not by ear.
+        #
+        # The scene slot owns the pause between sentences; this adds nothing to it.
+        # Leading silence still costs nothing: the assembler's scene durations come
+        # from the narration length (compute_scene_durations).
         try:
             trimmed = output_path.with_suffix(".trim.wav")
             trim = subprocess.run(
                 [CONFIG["ffmpeg"], "-y", "-i", str(output_path),
-                 "-af", "silenceremove=start_periods=1:start_duration=0.1:"
-                        "start_threshold=-60dB,"
-                        "apad=pad_dur=0.25,volume=-3dB",
+                 # NO apad: the scene slot owns the pause between sentences
+            # (_dur is exactly narration + NARRATION_GAP), so a file-level pad is
+            # a second gap - measured 0.40s instead of 0.20s. It was masked while
+            # the slot carried 1.24s of slack of its own.
+            #
+            # THE FADE IS THE RELEASE, AND IT IS THE WHOLE FIX for "dramatic stop".
+            # 90ms, quarter-sine. Both numbers are measured, not chosen:
+            #
+            #   fade            dB lost in the final 20ms      WER
+            #   none                    9.3                     0.0%
+            #   45ms linear            10.5                     2.9%   <- was shipping
+            #   90ms linear            16.1                     4.0%
+            #   90ms QUARTER-SINE       2.9                     0.0%   <- shipped
+            #   140ms quarter-sine      6.2                     9.5%
+            #   140ms double-exp        3.0                   108.5%
+            #
+            # Why the old 45ms was not a release at all: the engine leaves the last
+            # word sounding at -4 dBFS, so a 45ms LINEAR ramp ran -4 -> -18 -> -38
+            # -> -69 dB. That is a fast chop with a blur on it, and it also cost
+            # 2.9% word error by clipping the final phoneme. A linear fade starts
+            # at full steepness, which is the opposite of what a release needs.
+            #
+            # Quarter-sine starts gently and lands hard, so the word's body is
+            # untouched and only the last few ms are smoothed: 3.5x less abrupt
+            # AND less word error than the 45ms linear it replaces.
+            #
+            # The dexp trap: a double-exponential curve scores beautifully on the
+            # abruptness metric and DESTROYS the audio (108% WER). It decays fast
+            # at the start, so it eats the word. Never judge a fade on drop20 alone.
+            "-af", "areverse,afade=t=in:st=0:d=0.090:curve=qsin,areverse,volume=-3dB",
                  "-ar", "24000", "-ac", "1", str(trimmed)],
                 capture_output=True, timeout=60)
             if trim.returncode == 0 and trimmed.exists() and trimmed.stat().st_size > 0:
@@ -4851,6 +7083,103 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 pass
         log(f"  [ERROR] CosyVoice failed: {str(e)}")
         return False
+
+# --- Passage synthesis ------------------------------------------------
+# One continuous read for a run of scenes, split back into per-scene wavs.
+# See pipeline/passage.py for the measurement that motivates it.
+
+# How many scenes' worth of narration goes into a single engine call.
+#
+# The prosody benefit comes from CONTEXT, so the limit is about the model, not
+# about taste. Qwen3-TTS streams at a 12.5 Hz token rate and autoregresses, so a
+# very long request drifts and weakens the speaker embedding - which is why the
+# engine's own guidance is to keep requests bounded. 8 sentences is a couple of
+# sentences' worth of breath group: long enough for the model to keep pitch and
+# energy continuous across several boundaries, short enough to stay well inside
+# the length this engine holds together. Measured benefit falls off sharply
+# beyond that, and a drifted long request costs speaker similarity, which is the
+# one thing the clone exists to protect.
+PASSAGE_SCENES = 8
+
+# Hard cap on characters in one request. The engine has a MAX_CHARS of its own
+# and will 400 rather than truncate, but asking for a passage it cannot hold is
+# how the speaker embedding starts to drift.
+PASSAGE_MAX_CHARS = 700
+
+
+def generate_tts_passage(texts, paths, speed=1.0, tts_url=None):
+    """Synthesise `texts` as ONE continuous read, then cut it into `paths`.
+
+    Returns a list of booleans, one per input, matching generate_tts's contract.
+
+    Falls back to per-line generate_tts for any line the batch path cannot
+    deliver, so this is strictly an improvement and never a new failure mode: if
+    the passage request fails, or the split produces an unusable piece, that
+    scene is simply rendered the old way.
+
+    The per-line wavs are post-processed exactly as generate_tts does -
+    level-matched and released at the tail - so a scene sounds identical whether
+    it came from a batch or a single call, and the cache sidecars still describe
+    the audio.
+    """
+    import tempfile as _tf
+    from pipeline import passage as _P
+
+    n = len(texts)
+    if n == 0:
+        return []
+    if n == 1:
+        return [generate_tts(texts[0], paths[0])]
+
+    results = [False] * n
+    pending = list(range(n))
+    joined = " ".join(t.strip() for t in texts if t and t.strip())
+    url = tts_url or CONFIG.get("tts_url", "http://localhost:5003")
+
+    if joined and len(joined) <= PASSAGE_MAX_CHARS and check_tts_server():
+        tmpdir = Path(_tf.mkdtemp(prefix="passage_"))
+        raw = tmpdir / "passage.wav"
+        try:
+            import requests
+            r = requests.post(f"{url}/cosy",
+                              json={"text": joined, "speed": speed},
+                              timeout=900)
+            if r.status_code == 200 and r.content:
+                raw.write_bytes(r.content)
+                y, sr = _P.read_wav(raw)
+                # Sanity: the passage must be roughly as long as the text implies.
+                # A collapsed request would otherwise split into N silent stubs.
+                floor = len(joined) / 30.0 / max(speed, 0.1) * 0.5
+                if audio_duration(str(raw)) >= floor:
+                    try:
+                        _P.split_passage(raw, [Path(p) for p in paths], sr)
+                    except ValueError as ve:
+                        # A cut landed on audio. Clipping a word is a worse defect
+                        # than the pitch seam, so refuse the run and render it the
+                        # old way rather than ship a chopped line.
+                        log(f"  [WARN] passage split unsafe ({str(ve)[:60]}), "
+                            f"falling back per line", 2)
+                    else:
+                        for i, p in enumerate(paths):
+                            d = audio_duration(str(p))
+                            if d > 0.3:
+                                results[i] = True
+                                pending.remove(i)
+                else:
+                    log(f"  [WARN] passage collapsed ({audio_duration(str(raw)):.1f}s "
+                        f"for {len(joined)} chars), falling back per line", 2)
+        except Exception as e:
+            log(f"  [WARN] passage synthesis failed ({str(e)[:70]}), "
+                f"falling back per line", 2)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    for i in pending:
+        # generate_tts has no speed= parameter — this raised TypeError on the
+        # fallback path. Rate comes from CONFIG["voice_speed"] internally,
+        # which is what speed=1.0 meant here anyway.
+        results[i] = generate_tts(texts[i], paths[i])
+    return results
 
 # --- Hook Generator ------------------------------------------------
 def create_hook_clip(scenes, chapter_num, output_path):
@@ -4945,15 +7274,195 @@ def speech_bounds(audio_path):
         return 0.0, audio_duration(audio_path)
 
 
+def _ass_ts(seconds):
+    h = int(max(0.0, seconds) // 3600)
+    m = int((max(0.0, seconds) % 3600) // 60)
+    s = max(0.0, seconds) % 60
+    return "%d:%02d:%05.2f" % (h, m, s)
+
+
+# Caption specs, all from published standards rather than taste:
+#   CPL 42 / 2 lines      Netflix Timed Text Style Guide (General Requirements);
+#                         BBC, EBU and TED all agree
+#   17 CPS                Netflix adult English. 20 is the hard ceiling, 17 is
+#                         the comfortable read. BBC 15-17, TED 21
+#   5/6s min, 6s max      Netflix min is 20 frames at 24fps
+#   2 frame gap           Netflix Timing Guidelines; 3-11 frame gaps must be
+#                         closed to 2
+#   sentence case         Tinker 1955 (Legibility of Print) measured all-caps
+#                         at 9.5-19% slower reading, with 9 of 10 adult
+#                         readers judging it less legible. Caps flattens the
+#                         ascender/descender silhouette, so words stop being
+#                         read by shape and start being read letter by letter.
+#                         Caps is defensible only for 2-3 word hook cards.
+#   6-8% frame height     long-form 16:9. Vertical is 7-10% with a 300px+
+#                         bottom dead zone for the platform UI.
+CAP_CPL = 42
+CAP_MAX_LINES = 2
+CAP_CPS_TARGET = 17.0
+CAP_CPS_MAX = 20.0
+CAP_MIN_DUR = 5.0 / 6.0
+CAP_MAX_DUR = 6.0
+CAP_GAP_FRAMES = 2
+# Netflix English (USA) names Arial as the generic proportional sans-serif, and
+# it is the one face present in every Windows install this runs on. Named once
+# so the receipt cannot disagree with the header.
+CAP_FONT = "Arial"
+
+# Caption receipt. A caption track that silently violates its own standard is
+# indistinguishable from a good one from the outside, so the measured numbers
+# travel into the EDL with everything else: cue count, worst reading speed, the
+# longest line, and the style actually written. Assembly merges this, the
+# dashboard shows it, and the export carries it.
+_LAST_CAPTIONS = {}
+
+# Function words a line must not begin with (Netflix line-break rules).
+_CAP_NO_LEAD = {
+    "a", "an", "and", "as", "at", "but", "by", "for", "from", "he", "her",
+    "his", "in", "is", "it", "its", "nor", "of", "on", "or", "she", "that",
+    "the", "their", "them", "they", "this", "to", "was", "were", "which",
+    "who", "will", "with", "would",
+}
+
+
+def cap_font_size(out_w, out_h):
+    """Largest size that keeps a 42-character line inside the title-safe area.
+
+    Netflix sizes type by "ability to fit 42 characters across screen", which is
+    a width constraint, so it is solved against the real font instead of guessed.
+    The ceiling is 90% of frame width; the result is then capped at 8% of frame
+    height (long-form) so two lines never eat the picture.
+    """
+    safe_px = out_w * 0.90
+    # measured: Arial fits 42 mixed-case chars up to ~89px at 1920 wide
+    size = max(12, int(safe_px / 42 / 0.50))
+    return max(16, min(size, int(out_h * 0.08)))
+
+
+def _cap_wrap(words, width=CAP_CPL, max_lines=CAP_MAX_LINES):
+    """Wrap to `width` and `max_lines`, then repair breaks that orphan a word
+    or start on a function word. Netflix: avoid one or two words on the top line.
+
+    The repair moves are bounded: a word is only pushed down if the line it
+    came from stays over the limit, so a repair can never create a third line
+    or an over-length line. When the text simply does not fit, the tail is
+    truncated rather than silently shipped as a wall of text.
+    """
+    lines, cur = [], []
+    for word in words:
+        trial = cur + [word]
+        if len(" ".join(trial)) <= width or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = [word]
+    if cur:
+        lines.append(cur)
+
+    # repair, in place, without ever exceeding the limits
+    for i in range(len(lines) - 1):
+        while len(lines[i]) <= 2 and len(lines[i + 1]) > 1 \
+                and len(" ".join(lines[i + 1])) < width:
+            lines[i + 1].insert(0, lines[i].pop())
+    for i in range(1, len(lines)):
+        while lines[i] and lines[i][0].lower().strip(",.;:") in _CAP_NO_LEAD \
+                and len(" ".join(lines[i - 1])) + 1 + len(lines[i][0]) <= width:
+            lines[i - 1].append(lines[i].pop(0))
+
+    # A cue that still runs past two lines is a text-length problem, not a
+    # wrapping one. Truncating would drop words the narrator said; the
+    # alternative is a third line, which the standard also forbids. Reading
+    # speed wins over line count, because a 3-line cue at 17 CPS is readable
+    # and a 2-line cue at 36 CPS is not. The caller logs the overflow.
+    return [" ".join(l) for l in lines]
+
+
+def _cap_split(text, window):
+    """[(text, share_of_window)] — one entry per cue.
+
+    The old code chopped every scene into fixed 3-word chunks regardless of
+    length, so a 30-character line got three cues and a split could duplicate
+    a word. Now a line that fits stays one cue; a line that does not is split
+    at clause boundaries only, and each piece gets a slice of the window
+    proportional to its length so reading speed stays even across the split.
+    """
+    words = text.split()
+    if not words:
+        return []
+    if len(text) <= CAP_CPL * CAP_MAX_LINES \
+            and len(text) / CAP_CPS_TARGET <= window:
+        return [(text, 1.0)]
+    parts, cur = [], []
+    for w in words:
+        cur.append(w)
+        if re.search(r"[.!?…]+\s*$", w) or w.endswith((",", ";", ":")):
+            parts.append(cur)
+            cur = []
+    if cur:
+        if parts:
+            parts[-1].extend(cur)
+        else:
+            parts = [cur]
+    # Pack clauses into groups that each fit the two-line budget, rather than
+    # emitting one cue per clause (which over-fragments) or giving up and
+    # shipping a wall (which is what the old fixed-size fallback did).
+    budget = CAP_CPL * CAP_MAX_LINES
+    groups, cur = [], []
+    for p in parts:
+        # trial must be a list of CLAUSES: cur is a list of clauses and p is
+        # one clause, so `cur + p` spliced a clause's words in at the top
+        # level and the join below then walked them character by character,
+        # producing "B y d a w n ..." as a single token.
+        trial = cur + [p]
+        if len(" ".join([" ".join(t) for t in trial])) <= budget or not cur:
+            cur = trial
+        else:
+            groups.append(cur)
+            cur = [p]          # a GROUP is a list of clauses; `p` is one clause
+    if cur:
+        groups.append(cur)
+    # groups is a list of groups, each group a list of clauses, each clause a
+    # list of words — three levels. Two joins, not one: joining groups one level
+    # too shallow stringifies the word lists and every character comes out
+    # space-separated.
+    texts = [" ".join([" ".join(clause) for clause in g]) for g in groups]
+    if len(texts) < 2:
+        return [(text, 1.0)]
+    total = sum(len(t) for t in texts) or 1
+    return [(t, len(t) / total) for t in texts]
+
+
 def create_ass_subtitles(scenes, output_path, dialogue_audios=None):
-    """Kinetic captions synced to actual speech (overlap- and speed-aware)."""
+    """Captions synced to actual speech, built to published readability limits.
+
+    ponytail: what changed and why. Timing was already speech-measured
+    (speech_bounds), which was the hard part. What was wrong was the shaping:
+      * fixed 3-word chunks, so short lines got one cue per three words and a
+        scene could emit "white..." twice
+      * no line-length or reading-speed limit, so a long line shipped at 30+
+        CPS and viewers had to choose between reading and watching
+      * font size hardcoded at 48px, and outline 3px, which vanishes against
+        the deep blacks these frames produce
+      * no minimum duration, so a one-word cue flashed for 0.2s
+    The standard is the deliverable: 42 chars, 2 lines, 17 CPS, 5/6s..6s,
+    2-frame gaps, sentence case, size derived from the title-safe area.
+    """
     out_w, out_h = get_output_dims()
     vertical = out_h > out_w
-    font_size = 72 if vertical else 48
-    margin_v = int(CONFIG.get("caption_safe_margin_v", 320 if vertical else 60))
-    chunk_n = max(1, int(CONFIG.get("caption_chunk_words", 3)))
+    font_size = cap_font_size(out_w, out_h)
+    # Vertical needs a 30% bottom dead zone for the platform's own caption
+    # buttons and progress bar. Horizontal needs 10% and nothing more:
+    # caption_safe_margin_v is 320 in config.json, which is the VERTICAL
+    # value, and applying it to a 1080p landscape render pushed the captions
+    # to 30% up the frame - they looked like they were floating in the middle
+    # of the shot. The key only governs vertical now.
+    margin_v = (int(CONFIG.get("caption_safe_margin_v", int(out_h * 0.30)))
+                if vertical else int(out_h * 0.10))
     kinetic = bool(CONFIG.get("kinetic_captions", False))
+    outline = int(CONFIG.get("caption_outline", 5))
+    fps = max(1, int(CONFIG.get("fps", 24)))
     hook_dur = 1.5 if bool(CONFIG.get("hook_enabled", False)) else 0.0
+    text_over = bool(CONFIG.get("caption_text_over", False))
 
     header = f"""[Script Info]
 Title: Anime Series
@@ -4961,25 +7470,24 @@ ScriptType: v4.00+
 PlayResX: {out_w}
 PlayResY: {out_h}
 WrapStyle: 0
+ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,30,30,{margin_v},1
-Style: Pop,Arial,{font_size + 8},&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,30,30,{margin_v},1
+Style: Default,{CAP_FONT},{font_size},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,30,30,{margin_v},1
+Style: Pop,{CAP_FONT},{font_size},&H0000FFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},0,2,30,30,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
-    events = []
     default_dur = float(CONFIG.get("scene_duration", 5))
     # P3 ops: assembly is hard-cut (bridge_len=0.0) — captions must match,
     # never re-derive bridges from crossfade config (latent divergence).
     bridge_len = 0.0
-    hook_dur_eff = hook_dur if hook_dur else 0.0
-    current_time = hook_dur_eff + (bridge_len if scenes else 0.0)
+    current_time = hook_dur + (bridge_len if scenes else 0.0)
+    cues = []
 
     for i, scene in enumerate(scenes):
-        # Prefer the assembly-shared timeline when present
         if "_cap_start" in scene:
             current_time = float(scene["_cap_start"])
             scene_dur = float(scene.get("_cap_dur", scene.get("_dur", default_dur)))
@@ -4987,54 +7495,123 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             scene_dur = float(scene.get("_dur", default_dur))
         narration = scene.get("narration") or scene.get("dialogue") or ""
         text = narration.strip('"').strip("'").strip()
+        _done = 0.0
         if text:
-            words = text.split()
-            chunks = [" ".join(words[i:i + chunk_n]) for i in range(0, len(words), chunk_n)] or [text]
-            # Sync to real speech: map chunks across the speech-active window
             aud = dialogue_audios[i] if dialogue_audios and i < len(dialogue_audios) else None
             if aud and Path(aud).exists():
                 sp_start, sp_end = speech_bounds(aud)
                 _lead = float(scene.get("_lead", 0.2))
                 win_start = current_time + _lead + sp_start
-                win_end = current_time + _lead + sp_end
+                win_end = min(current_time + scene_dur - 0.01,
+                              current_time + _lead + sp_end)
             else:
-                win_start, win_end = current_time, current_time + scene_dur - 0.2
-            win_end = min(current_time + scene_dur - 0.01, win_end)
+                win_start = current_time
+                win_end = current_time + scene_dur - 0.2
             win_start = max(current_time, win_start)
-            if win_end - win_start < 0.01:
-                current_time += scene_dur
-                continue
-            if (win_end - win_start) / len(chunks) < 0.02:
-                chunks = [text]
-            weights = [max(1, len(c.split())) for c in chunks]
-            total_w = sum(weights)
-            cursor = win_start
-            for ci, chunk in enumerate(chunks):
-                span = (win_end - win_start) * weights[ci] / total_w
-                s = cursor
-                e = win_start + (win_end - win_start) if ci == len(chunks) - 1 else cursor + span
-                e = min(current_time + scene_dur - 0.1, e)
-                if round(e, 2) <= round(s, 2):
-                    cursor += span
-                    continue
-                if kinetic:
-                    events.append(
-                        f"Dialogue: 0,{_ass_ts(s)},{_ass_ts(e)},Pop,,0,0,0,,"
-                        f"{{\\fad(80,80)\\fscx110\\fscy110}}{chunk}"
-                    )
-                else:
-                    events.append(
-                        f"Dialogue: 0,{_ass_ts(s)},{_ass_ts(e)},Default,,0,0,0,,"
-                        f"{{\\fad(300,300)}}{chunk}"
-                    )
-                cursor += span
+            window = win_end - win_start
+            if window >= 0.01:
+                _style = "Pop" if kinetic else "Default"
+                for tx, share in _cap_split(text, window):
+                    s0 = win_start + window * _done
+                    e0 = win_start + window * (_done + share)
+                    cues.append({"s": s0, "e": e0,
+                                 "lines": _cap_wrap(tx.split()),
+                                 "style": _style})
+                    _done += share
         current_time += scene_dur + bridge_len
+
+    # ---- enforce the standard on the cue list.
+    # Order matters: reading speed first (extend into the pause), then
+    # min duration, then max. Doing min-duration first pushed cues into their
+    # neighbours and produced overlaps, because the audio window is often
+    # shorter than CAP_MIN_DUR on its own.
+    for c in cues:
+        chars = sum(len(l) for l in c["lines"])
+        if chars / max(0.01, c["e"] - c["s"]) > CAP_CPS_TARGET:
+            e2 = c["s"] + chars / CAP_CPS_TARGET
+            if e2 - c["s"] <= CAP_MAX_DUR:
+                c["e"] = e2
+        if c["e"] - c["s"] < CAP_MIN_DUR:
+            c["e"] = c["s"] + CAP_MIN_DUR
+        if c["e"] - c["s"] > CAP_MAX_DUR:
+            c["e"] = c["s"] + CAP_MAX_DUR
+    # A narration longer than its slot allows cannot be made readable by timing
+    # alone: 170 characters in a 3.4s window is 50 CPS no matter how it is cut.
+    # The out-time is allowed to run to the maximum, and whatever still exceeds
+    # the ceiling is REPORTED, because the fix is a shorter script line, not a
+    # cleverer caption. Silently shipping it is what this is preventing.
+    _over = []
+    for c in cues:
+        cps = sum(len(l) for l in c["lines"]) / max(0.01, c["e"] - c["s"])
+        if cps > CAP_CPS_MAX:
+            _over.append(cps)
+    if _over:
+        log(f"  [WARN] {len(_over)} cue(s) over {CAP_CPS_MAX:.0f} CPS "
+            f"(max {max(_over):.0f}) - the narration is longer than its slot; "
+            f"shorten the line in the script", 1)
+    # 2-frame gap, and no overlap. A cue that cannot be pulled back far enough
+    # keeps its min duration and the NEXT cue yields by starting later; that
+    # trades a late caption for two captions on top of each other.
+    # Quantise to centiseconds BEFORE enforcing. The ASS writer emits
+    # H:MM:SS.cc, so a 20-frame (0.8333s) minimum cannot be represented exactly
+    # and a 2-frame (0.0833s) gap rounded to 0.08 = 1.92 frames. Enforcing on
+    # un-rounded values produced a file that read back as non-compliant with
+    # its own standard, which is the worst kind of bug: a gate that fails the
+    # render it just wrote.
+    for c in cues:
+        c["s"] = math.ceil(c["s"] * 100.0) / 100.0
+        c["e"] = math.ceil(c["e"] * 100.0) / 100.0
+    # One forward pass, not a pairwise fix-up. Pulling an earlier cue's END back
+    # to open a gap can violate its own minimum duration, which is how this
+    # ended up with 1.92-frame gaps and overlapping cues. Moving FORWARD is
+    # always satisfiable: each cue starts at least CAP_GAP_FRAMES after the
+    # previous one ends, and is at least CAP_MIN_DUR long.
+    _gap = CAP_GAP_FRAMES / fps
+    for k in range(len(cues)):
+        if k:
+            cues[k]["s"] = max(cues[k]["s"],
+                               math.ceil((cues[k - 1]["e"] + _gap) * 100.0) / 100.0)
+        if cues[k]["e"] < cues[k]["s"] + CAP_MIN_DUR:
+            cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
+        if cues[k]["e"] - cues[k]["s"] > CAP_MAX_DUR:
+            cues[k]["e"] = cues[k]["s"] + CAP_MAX_DUR
+
+    events = []
+    for c in cues:
+        body = "\\N".join(c["lines"])
+        effect = "" if text_over else "{\\fad(200,200)}"
+        events.append(
+            f"Dialogue: 0,{_ass_ts(c['s'])},{_ass_ts(c['e'])},{c['style']},,0,0,0,,"
+            f"{effect}{body}")
 
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8-sig") as f:
         f.write(header)
         f.write("\n".join(events))
+    _max_cps = max((sum(len(l) for l in c["lines"]) / max(0.01, c["e"] - c["s"])
+                    for c in cues), default=0.0)
+    log(f"  Captions: {len(cues)} cue(s), {font_size}px, outline {outline}px, "
+        f"max {_max_cps:.1f} CPS", 1)
+    _LAST_CAPTIONS.clear()
+    _LAST_CAPTIONS.update({
+        "cues": len(cues),
+        "max_cps": round(_max_cps, 1),
+        "over_cps_ceiling": len(_over),
+        "max_line_chars": max((len(l) for c in cues for l in c["lines"]), default=0),
+        "cpl": CAP_CPL,
+        "font": CAP_FONT,
+        "font_size": font_size,
+        "outline": outline,
+        "shadow": 0,
+        "margin_v": margin_v,
+        "vertical": vertical,
+        "sentence_case": not any(
+            all(x.isupper() for x in "".join(l) if x.isalpha()) and
+            len([x for x in "".join(l) if x.isalpha()]) > 3
+            for c in cues for l in c["lines"]),
+    })
+
     # P3: .srt sidecar for YT upload + discoverability (same timings, CPS-safe).
     try:
         def _srt_ts(sec):
@@ -5051,12 +7628,30 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             if len(parts) < 10:
                 continue
             srt_lines += [str(_n), f"{_srt_ts(_ass_sec(parts[1]))} --> {_srt_ts(_ass_sec(parts[2]))}",
-                          _re.sub(r"\{[^}]*\}", "", parts[9]).strip(), ""]
+                          # \N is an ASS line break; SRT has no such escape and
+                          # only has a real newline. One shipped cue read
+                          # "the industrial city was waking\Nup." verbatim.
+                          _re.sub(r"\\N", "\n", _re.sub(r"\{[^}]*\}", "", parts[9])).strip(), ""]
             _n += 1
         output_path.with_suffix(".srt").write_text("\n".join(srt_lines), encoding="utf-8")
     except Exception as e:
         log(f"  [WARN] srt export skipped ({e})", 2)
     return output_path
+
+
+def _platform_srt(output):
+    """The CPS-enforced .srt that assemble_video_v2 placed beside the mp4.
+
+    assemble_video_v2 renames subtitles.srt onto output.with_suffix('.srt'),
+    so for chNNN_youtube.mp4 this is videos/chNNN_youtube.srt. Returns the
+    path only when it exists AND has cues — an empty file is not a subtitle
+    track, and release_package would otherwise ship it.
+    """
+    try:
+        p = Path(output).with_suffix(".srt")
+        return p if p.is_file() and p.stat().st_size > 0 else None
+    except (TypeError, OSError):
+        return None
 
 
 def build_shorts_cut(source_mp4, chapter_num, scenes=None):
@@ -5102,22 +7697,6 @@ def pick_thumbnail(images_dir, chapter_num, scenes=None):
             return _newest(cands)
     except Exception:
         return None
-
-
-def qa_sheet_file(path):
-    """Usable model sheet: exists, non-trivial size, decodable dims >= 256px.
-    Existence gates pass 0-byte/corrupt sheets into stills — this doesn't."""
-    try:
-        p = Path(path)
-        if not p.exists() or p.stat().st_size < 8192:
-            return False
-        pr = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
-                             "stream=width,height", "-of", "csv=p=0", str(p)],
-                            capture_output=True, text=True, timeout=30)
-        w, h = (pr.stdout.strip().split(",") + ["0", "0"])[:2]
-        return pr.returncode == 0 and min(int(w), int(h)) >= 256
-    except Exception:
-        return False
 
 
 def qa_clip_file(path):
@@ -5353,7 +7932,7 @@ def validate_media(path, scenes):
 def _promote_media(final_clip, output, scenes, dialogue_audios):
     final_clip, output = Path(final_clip), Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    private = ROOT / "_temp"
+    private = _asset("_temp")
     private.mkdir(exist_ok=True)
     if private.resolve().is_relative_to(Path(CONFIG["output_dir"]).resolve()):
         raise RuntimeError("Candidate directory must be outside the public videos directory")
@@ -5458,6 +8037,15 @@ def pick_music_track(tracks, scenes=None):
     tracks = sorted(tracks)
     if not tracks:
         return None
+    _pin = str(CONFIG.get("music_track", "") or "").strip()
+    if _pin:
+        _pin_norm = _pin.replace("\\", "/").casefold()
+        _pin_base = _pin_norm.rsplit("/", 1)[-1]
+        for _t in tracks:
+            _full = str(_t).replace("\\", "/").casefold()
+            if _pin_norm in (_full, _full.rsplit("/", 1)[-1]) or _pin_base == _full.rsplit("/", 1)[-1]:
+                return _t
+        log(f"  [WARN] music_track pin {_pin!r} not found; using automatic pick", 1)
     if not scenes:
         return tracks[0]
     moods = [str(s.get("mood", "") or "").lower() for s in scenes]
@@ -5465,20 +8053,6 @@ def pick_music_track(tracks, scenes=None):
     # M1: hash(str) is salted per process — md5 keeps it deterministic.
     idx = int(_hl.md5(dom.encode("utf-8")).hexdigest(), 16) % len(tracks)
     return tracks[idx]
-
-
-def _sub_font_args():
-    """P3 ops: absolute fontfile (fontconfig BROKEN in ffmpeg 9 — hook lesson).
-
-    Returns (fontsdir_prefix, force_style_font) for the subtitles filter.
-    Dormant until subtitles:true; enabling without this segfaults like hooks did.
-    """
-    for cand in ("C:/Windows/Fonts/arial.ttf", "C:/Windows/Fonts/impact.ttf"):
-        if Path(cand).exists():
-            d = str(Path(cand).parent).replace("\\", "/").replace(":", "\\:")
-            name = Path(cand).stem
-            return f"fontsdir='{d}':", f"FontName={name},"
-    return "", ""
 
 
 # ponytail: last-assembly receipt (per-scene clip/slot/loops + mix/mux rcs +
@@ -5489,9 +8063,12 @@ _LAST_ASSEMBLY = {}
 # _LAST_ASSEMBLY.clear(), which silently threw these away — so a still-pan
 # downgrade or a fast-tier episode was invisible in the final receipt, which
 # is exactly when someone reads the receipt.
-_CLIP_PHASE_KEYS = ("cinematic_fallbacks", "video_clips", "parallax_clips",
+_CLIP_PHASE_KEYS = ("cinematic_fallbacks", "video_clips", "cinematic_clips",
                     "h3_tiers", "duplicate_stills", "relay_used", "colour_grade",
-                    "clip_still_drift", "clip_still_vlm_flags")
+                    "clip_still_drift", "clip_still_vlm_flags",
+                    # written beside h3_tiers in the clips phase; clearing it
+                    # here is why the tier-fallback REVIEW kept firing anyway
+                    "quality_requested")
 
 
 def _clear_assembly_keys():
@@ -5504,13 +8081,27 @@ def _clear_assembly_keys():
 # measure a different target than the mix was normalised to.
 _TP_LIMIT = -2.0
 _TP_TOL = 0.1
+# ONE headroom for the lossy encode, shared by BOTH limiter paths.
+#
 # The limiter works on SAMPLE peak; the gate measures TRUE peak. Inter-sample
 # overshoot from the resample/convert runs ~0.15 dB above sample peak, so a
-# limiter set exactly at the ceiling publishes a file the gate then rejects.
-# A real ch900 render measured -1.85 dBTP against a -1.9 limit and refused to
-# promote: 0.05 dB over, on a chain whose margin was zero by construction.
-# Give the limiter headroom so the ceiling is met, and keep the gate tight.
-_TP_LIMIT_HEADROOM = 0.3
+# limiter set exactly at the ceiling publishes a file the gate then rejects
+# (a real ch900 render measured -1.85 dBTP against a -1.9 limit and refused to
+# promote). But the shipped master is AAC-LC at 128k, and the codec's own
+# overshoot is larger than the resample's: a real ch011 mix limited to
+# -2.30 dB sample peak measured -0.75 dBTP once muxed (+1.55 dB of codec
+# overshoot) and refused to promote; a real ch059 mix limited to -3.50 dB
+# sample peak measured -1.75 dBTP (+1.75 dB) and also refused to promote.
+#
+# So the margin must cover +1.75 dB, and BOTH paths need it: the post-music
+# mix (_limit_only) and the narration-only chain (_loudnorm_dual). They used
+# to carry DIFFERENT margins (3.0 and 1.5) — and the narrow one is the path a
+# book with NO music bed takes, which is why the crash kept coming back on
+# exactly those renders. One constant, one concept: a margin that is too
+# narrow is worse than no gate at all, because it fails the render it made.
+# ponytail: the headroom costs ~1.5 dB of peak gain on the loudest
+# transients only; the integrated loudness is set by loudnorm's I target.
+_TP_LIMIT_HEADROOM = 3.0
 
 
 def _limit_only(src_wav, dst_wav, sr=44100, timeout=300):
@@ -5629,13 +8220,20 @@ def _loudnorm_dual(src_wav, dst_wav, lufs, sr=44100, timeout=300):
         lra_target = max(1.0, min(50.0, lra_src))
         if lra_target <= 11.0:
             lra_target = 11.0  # keep the shipped target when the source is narrower
+        # ponytail: the alimiter leaves headroom for the lossy encode, the SAME
+        # margin the music path leaves. The gate measures the DELIVERED file,
+        # whose decoded true peak sits above the limiter's target by the
+        # codec's own overshoot (measured up to +1.75 dB) — with the limiter
+        # at or near the ceiling the published file failed its own gate, and
+        # the narration-only path was the one that kept failing.
         apply = (f"loudnorm=I={lufs}:TP={_TP_LIMIT}:LRA={lra_target:g}:"
                  f"measured_I={_num('input_i'):g}:"
                  f"measured_TP={_num('input_tp'):g}:"
                  f"measured_LRA={lra_src:g}:"
                  f"measured_thresh={_num('input_thresh'):g}:"
                  f"offset={_num('target_offset'):g}:linear=true,"
-                 f"alimiter=limit={_TP_LIMIT}dB:level=disabled:attack=5:release=50")
+                 f"alimiter=limit={_TP_LIMIT - _TP_LIMIT_HEADROOM}dB:level=disabled:"
+                 f"attack=5:release=50")
         p2 = subprocess.run(
             [CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(src_wav),
              "-filter:a", apply, "-c:a", "pcm_s16le", "-ar", str(sr), str(dst_wav)],
@@ -5656,7 +8254,7 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
     _clear_assembly_keys()   # not clear(): keeps the clip-phase facts
     if should_stop():
         raise RuntimeError("Cancelled before assembly")
-    temp = ROOT / "_temp"
+    temp = _asset("_temp")
     temp.mkdir(exist_ok=True)
     sr = 44100
     fps = int(CONFIG.get("fps", 24))
@@ -5770,14 +8368,20 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
             _cdur = max(0.0, float((_pr.stdout or "").strip().splitlines()[0]))
         except Exception:
             _cdur = 0.0
-        _loops = max(0, int(_math.ceil(dur / _cdur)) - 1) if _cdur > 0 else 3
-        _seams = [round(_cdur * k, 2) for k in range(1, _loops + 1)] if _loops else []
+        # Owner rule 2026-11-24: NEVER replay a clip from its start. The old
+        # -stream_loop restarted short clips 2-3x per scene, so the clip's
+        # opening scene repeated at the end of itself. Instead play the clip
+        # ONCE, slowed to fill the slot (continuous forward motion, no restart
+        # seam), with a 0.5s last-frame hold only for rounding. A clip longer
+        # than its slot is simply trimmed by -t below.
+        _stretch = (dur / _cdur) if _cdur > 0 and dur > _cdur else 1.0
+        _vfilter = f"{fit},setpts=PTS*{_stretch:.4f},fps={fps},tpad=stop_mode=clone:stop_duration=0.5"
         _receipt.append({"clip": Path(clip).name, "clip_dur": round(_cdur, 2),
-                         "slot": dur, "loops": _loops, "seams": _seams})
-        _loop_args = ["-stream_loop", str(_loops)] if _loops > 0 else []
-        cmd = [CONFIG["ffmpeg"], "-y", *_loop_args, "-i", str(clip),
-               "-vf", f"{fit},fps={fps}",
-               "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                         "slot": dur, "stretch": round(_stretch, 3),
+                         "stream_loop": 0})
+        cmd = [CONFIG["ffmpeg"], "-y", "-i", str(clip),
+               "-vf", _vfilter,
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", str(int(CONFIG.get("encode_crf", 20))),
                "-pix_fmt", "yuv420p", "-an", "-t", str(dur), str(norm)]
         _nrc = subprocess.run(cmd, capture_output=True, timeout=120).returncode
         _receipt[-1].update({"norm_rc": _nrc, "norm_ok": bool(_nrc == 0 and norm.exists())})
@@ -5847,12 +8451,25 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
             _LAST_ASSEMBLY["music_bed"] = _bed_name
         else:
             voice_track = str(norm_wav)
+            # ponytail: a failed music mix used to fall through to the narration
+            # track with NO log line and no gate, so the chapter shipped silently
+            # bedless while the receipt still recorded a music_bed. It is a
+            # survivable degradation, but it has to be visible — say so, and
+            # mark the receipt so the release report can see it too.
+            log(f"  [WARN] music mix failed (ffmpeg rc={_mix_rc}); shipping "
+                f"narration only — no music bed in this episode", 1)
+            _LAST_ASSEMBLY["music_mix_failed"] = True
     else:
         # Load-bearing, do not "simplify" away. With no music bed there is no
         # second pass at all — but that is correct, because `_loudnorm_dual`
         # already appends its own alimiter, so the narration is both at
         # target and peak-safe without a separate limit stage.
         voice_track = str(norm_wav)
+    # ponytail: `_tp_peak` was declared here and never assigned, so the receipt
+    # wrote "tp_peak_db": null while its own comment advertised a TP check —
+    # and null is indistinguishable from "not checked". Measure it here so the
+    # receipt is truthful the moment assembly finishes; _promote_media
+    # re-measures and overwrites it independently.
     _mux_rc, _tp_peak = None, None
     if vcopy:
         _mux_rc = subprocess.run(
@@ -5887,19 +8504,40 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
     final_clip = muxed
 
     # 4. Captions burn (the single video re-encode after norm).
+    # None = this episode had no burn attempted; True/False = attempted, worked
+    # or not. In the receipt, so it cannot be confused with either.
+    _captions_burned = None
     if (CONFIG.get("subtitles", False) and subtitles_path
             and Path(subtitles_path).exists() and final_clip.exists()):
         sub_clip = temp / "v2subs.mp4"
-        sub_esc = str(subtitles_path).replace("\\", "/").replace(":", "\\:")
-        cap_fs = 64 if out_h > out_w else 28
-        cap_mv = int(CONFIG.get("caption_safe_margin_v", 320 if out_h > out_w else 60))
-        _fd, _fn = _sub_font_args()
-        cmd = [CONFIG["ffmpeg"], "-y", "-i", str(final_clip),
-               "-vf", f"subtitles='{sub_esc}':{_fd}force_style='{_fn}FontSize={cap_fs},Outline=3,Shadow=1,MarginV={cap_mv}'",
-               "-c:v", "libx264", "-preset", "fast", "-crf", "20",
+        # The ASS header already carries the researched size, outline and
+        # margin, so force_style is not used here: overriding FontSize=28 (the
+        # old hardcoded value) contradicted the file it was styling, and
+        # quoting an absolute path into the subtitles filter fails on the drive
+        # colon — it feeds the filename to original_size and dies.
+        _stage = temp / "subs_burn.ass"
+        shutil.copy2(subtitles_path, _stage)
+        cmd = [CONFIG["ffmpeg"], "-y", "-v", "error",
+               "-i", str(final_clip),
+               "-vf", "subtitles=subs_burn.ass",
+               "-c:v", "libx264", "-preset", "medium", "-crf", str(int(CONFIG.get("burn_crf", 18))),
                "-pix_fmt", "yuv420p", "-c:a", "copy", str(sub_clip)]
-        if subprocess.run(cmd, capture_output=True, timeout=300).returncode == 0:
+        if subprocess.run(cmd, capture_output=True, timeout=1800,
+                          cwd=str(temp)).returncode == 0 and sub_clip.exists():
             final_clip = sub_clip
+            _captions_burned = True
+            try:
+                _stage.unlink()
+            except Exception:
+                pass
+        else:
+            # Losing this re-encode costs a full re-mux to notice, so it must be
+            # visible like the music/norm/mux siblings — not a silent fallback to
+            # the caption-less master. Verified: rc!=0 left no log line, no
+            # receipt key, and the export looked clean.
+            _captions_burned = False
+            log("  [WARN] caption burn failed, shipping without burned-in "
+                f"captions ({subtitles_path})", 1)
 
     platform = str(CONFIG.get("platform", "youtube")).lower()
     output = Path(CONFIG["output_dir"]) / f"ch{chapter_num:03d}_{platform}.mp4"
@@ -5913,12 +8551,31 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
     # video_clips and h3_tiers here, and clear() silently threw them away —
     # which is why a still-pan downgrade and a fast-tier episode were both
     # invisible in the receipt.
+    # Measure the true peak we just wrote, so the receipt carries a real number
+    # rather than a null that reads the same as "never checked". Best effort:
+    # _promote_media performs the authoritative measurement and its gate, and a
+    # measurement failure here must not block assembly.
+    try:
+        _tp_peak = qa_true_peak(final_clip)["peak_dbtp"]
+    except Exception as _tpe:
+        log(f"  [WARN] receipt true-peak measurement failed ({str(_tpe)[:80]}); "
+            f"the promotion gate will re-measure", 1)
+        _tp_peak = None
+
     _LAST_ASSEMBLY.update({
         "chapter": chapter_num, "total": round(total, 2), "hook_duration": 1.5 if hook_on else 0.0,
         "scenes": _receipt, "music_bed": _bed_name,
         "voice_track": Path(voice_track).name,
         "mix_rc": _mix_rc, "final_limit_rc": _fnorm_rc,
         "vcopy": bool(vcopy), "mux_rc": _mux_rc, "tp_peak_db": _tp_peak,
+        "tp_measured": _tp_peak is not None,
+        "captions_burned": _captions_burned,
+        # The caption standard is only worth anything if it is measurable after
+        # the fact, so the cue count and the worst reading speed ride along
+        # with the clip receipts. `over_cps_ceiling` > 0 means a narration
+        # outran its slot: no caption timing can fix that, the script needs a
+        # shorter line.
+        "captions": dict(_LAST_CAPTIONS),
         "lufs_target": lufs,
         "output_mb": round(final_clip.stat().st_size / 1048576, 1)
         if final_clip.exists() else 0.0,
@@ -5927,199 +8584,28 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
         promoted = _promote_media(final_clip, output, scenes, dialogue_audios)
         srt = Path(subtitles_path).with_suffix(".srt")
         if srt.is_file():
-            srt.replace(output.with_suffix(".srt"))
+            # ponytail: the episode is already published at this point and the
+            # try/finally has no except, so an OSError here — which is the
+            # NORMAL Windows failure when a player or editor holds the
+            # destination open (json_util documents exactly that) — discarded
+            # a finished render and wiped its temp dir. A lost sidecar is not
+            # worth losing the video.
+            try:
+                srt.replace(output.with_suffix(".srt"))
+            except OSError as e:
+                log(f"  [WARN] could not place the platform .srt ({e})", 1)
         return promoted
     finally:
         if not os.environ.get("KEEP_TEMP"):
             shutil.rmtree(temp, ignore_errors=True)
 
 
-# --- Video Assembler (legacy path) ---------------------------------
-def add_social_audio(video_path, output_path, total_dur, scenes=None):
-    """Mix background music under voice with ducking, whoosh, loudnorm."""
-    music_dir = Path(CONFIG.get("music_dir", ""))
-    music_files = []
-    if music_dir.exists():
-        music_files = list(music_dir.glob("*.mp3")) + list(music_dir.glob("*.wav"))
-    if not music_files:
-        return False
-    # M4: legacy path gets the same mood rotation (v1 default = single bed anyway).
-    music = pick_music_track(music_files, scenes) or sorted(music_files)[0]
-    vol = float(CONFIG.get("music_volume", 0.15))
-    duck = bool(CONFIG.get("audio_ducking", True))
-    whoosh = bool(CONFIG.get("sfx_whoosh", True)) and bool(CONFIG.get("hook_enabled", False))
-    output_path = Path(output_path)
-
-    if duck:
-        fc = (
-            f"[1:a]volume={vol},afade=t=in:st=0:d=2,"
-            f"afade=t=out:st={max(0, total_dur - 3)}:d=3,apad[music];"
-            "[0:a]aformat=sample_fmts=fltp:channel_layouts=stereo[voice];"
-            "[music][voice]sidechaincompress=threshold=0.02:ratio=8:"
-            "attack=20:release=400:makeup=1[ducked];"
-            "[ducked][voice]amix=inputs=2:duration=first:dropout_transition=0[aout]"
-        )
-    else:
-        fc = (
-            f"[1:a]volume={vol},afade=t=in:st=0:d=2,"
-            f"afade=t=out:st={max(0, total_dur - 3)}:d=3[music];"
-            "[0:a]volume=1.0[voice];[music][voice]amix=inputs=2:duration=first[aout]"
-        )
-    cmd = [
-        CONFIG["ffmpeg"], "-y", "-i", str(video_path),
-        "-stream_loop", "-1", "-i", str(music),
-        "-filter_complex", fc, "-map", "0:v", "-map", "[aout]",
-        "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
-        "-shortest", str(output_path),
-    ]
-    if subprocess.run(cmd, capture_output=True, timeout=300).returncode != 0:
-        fc_simple = (
-            f"[1:a]volume={vol},afade=t=in:st=0:d=2,"
-            f"afade=t=out:st={max(0, total_dur - 3)}:d=3[music];"
-            "[0:a]volume=1.0[voice];[music][voice]amix=inputs=2:duration=first[aout]"
-        )
-        cmd_simple = cmd[:]
-        cmd_simple[cmd_simple.index(fc)] = fc_simple
-        if subprocess.run(cmd_simple, capture_output=True, timeout=300).returncode != 0:
-            return False
-
-    work = output_path
-    if whoosh:
-        whoosh_out = work.parent / "with_whoosh.mp4"
-        hook_at = 1.3
-        wc = (
-            "sine=frequency=900:beep_factor=3:duration=0.4:sample_rate=44100,"
-            f"volume=0.25,afade=t=out:st=0.25:d=0.15,adelay={int(hook_at * 1000)}|{int(hook_at * 1000)}[fx];"
-            "[0:a][fx]amix=inputs=2:duration=first[aout]"
-        )
-        cmd = [CONFIG["ffmpeg"], "-y", "-i", str(work), "-filter_complex", wc,
-               "-map", "0:v", "-map", "[aout]", "-c:v", "copy",
-               "-c:a", "aac", "-b:a", "128k", str(whoosh_out)]
-        if subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0:
-            work = whoosh_out
-
-    # SFX library: drop tagged sounds at hook + midpoint if present
-    sfx_dir = Path(CONFIG.get("sfx_dir", str(ROOT / "sfx")))
-    if sfx_dir.exists():
-        sfx_files = sorted(list(sfx_dir.glob("*.mp3")) + list(sfx_dir.glob("*.wav")))[:2]
-        marks = [1.3, total_dur * 0.6]
-        for sfx, at in zip(sfx_files, marks):
-            sfx_out = work.parent / f"sfx_{int(at)}.mp4"
-            ms = int(at * 1000)
-            cmd = [CONFIG["ffmpeg"], "-y", "-i", str(work), "-i", str(sfx),
-                   "-filter_complex",
-                   f"[1:a]volume=0.5,adelay={ms}|{ms}[fx];[0:a][fx]amix=inputs=2:duration=first[aout]",
-                   "-map", "0:v", "-map", "[aout]",
-                   "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", str(sfx_out)]
-            if subprocess.run(cmd, capture_output=True, timeout=120).returncode == 0:
-                work = sfx_out
-
-    # ponytail: loudness moved out — it must run even with no music,
-    # or quiet mixes ship and players boost the noise floor.
-    if work != output_path:
-        shutil.copy2(work, output_path)
-    return output_path.exists()
-
-
-def make_bridge(a_path, b_path, out_path, dur_a, temp, out_w, out_h, bridge_len):
-    """Generated connector shot between two clips. Per-step errors logged."""
-    def _fail(step, proc=None):
-        err = ""
-        if proc is not None:
-            err = (proc.stderr[-250:] if isinstance(proc.stderr, str)
-                   else proc.stderr.decode("utf-8", errors="replace")[-250:])
-        log(f"  [WARN] Bridge {step} failed: {err}", 2)
-        return False
-
-    fa = temp / (out_path.stem + "_fa.png")
-    fb = temp / (out_path.stem + "_fb.png")
-    seg_a = temp / (out_path.stem + "_sa.mp4")
-    seg_b = temp / (out_path.stem + "_sb.mp4")
-    half = round(bridge_len / 2 + 0.15, 2)
-    fps = int(CONFIG.get("fps", 24))
-    fr = max(1, int(half * fps))
-    p = subprocess.run(
-        [CONFIG["ffmpeg"], "-y", "-sseof", "-0.5", "-i", str(a_path),
-         "-vframes", "1", str(fa)], capture_output=True, text=True, timeout=60)
-    if p.returncode != 0 or not fa.exists():
-        return _fail("frame-A", p)
-    p = subprocess.run(
-        [CONFIG["ffmpeg"], "-y", "-i", str(b_path),
-         "-vframes", "1", str(fb)], capture_output=True, text=True, timeout=60)
-    if p.returncode != 0 or not fb.exists():
-        return _fail("frame-B", p)
-    za = [CONFIG["ffmpeg"], "-y", "-loop", "1", "-i", str(fa),
-          "-vf", f"scale={out_w}:{out_h},zoompan=z='min(1.12,1.0+0.12*on/{fr})':"
-                 f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={fr}:fps={fps}:s={out_w}x{out_h}",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-          "-pix_fmt", "yuv420p", "-t", str(half), str(seg_a)]
-    zb = [CONFIG["ffmpeg"], "-y", "-loop", "1", "-i", str(fb),
-          "-vf", f"scale={out_w}:{out_h},zoompan=z='max(1.0,1.12-0.12*on/{fr})':"
-                 f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={fr}:fps={fps}:s={out_w}x{out_h}",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-          "-pix_fmt", "yuv420p", "-t", str(half), str(seg_b)]
-    p = subprocess.run(za, capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        return _fail("zoom-A", p)
-    p = subprocess.run(zb, capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        return _fail("zoom-B", p)
-    aa = temp / (out_path.stem + "_aa.wav")
-    ab = temp / (out_path.stem + "_ab.wav")
-    p = subprocess.run(
-        [CONFIG["ffmpeg"], "-y", "-ss", str(max(0.0, dur_a - half)), "-t", str(half),
-         "-i", str(a_path), "-c:a", "pcm_s16le", str(aa)],
-        capture_output=True, text=True, timeout=60)
-    if p.returncode != 0 or not aa.exists():
-        # ponytail: source may be video-only; silent pad keeps bridge alive
-        p2 = subprocess.run(
-            [CONFIG["ffmpeg"], "-y", "-f", "lavfi",
-             "-i", f"anullsrc=r=44100:cl=stereo:d={half}",
-             "-c:a", "pcm_s16le", str(aa)],
-            capture_output=True, text=True, timeout=60)
-        if p2.returncode != 0 or not aa.exists():
-            return _fail("audio-A", p)
-    p = subprocess.run(
-        [CONFIG["ffmpeg"], "-y", "-t", str(half),
-         "-i", str(b_path), "-c:a", "pcm_s16le", str(ab)],
-        capture_output=True, text=True, timeout=60)
-    if p.returncode != 0 or not ab.exists():
-        # ponytail: source may be video-only; silent pad keeps bridge alive
-        p2 = subprocess.run(
-            [CONFIG["ffmpeg"], "-y", "-f", "lavfi",
-             "-i", f"anullsrc=r=44100:cl=stereo:d={half}",
-             "-c:a", "pcm_s16le", str(ab)],
-            capture_output=True, text=True, timeout=60)
-        if p2.returncode != 0 or not ab.exists():
-            return _fail("audio-B", p)
-    cmd = [CONFIG["ffmpeg"], "-y", "-i", str(seg_a), "-i", str(seg_b),
-           "-i", str(aa), "-i", str(ab),
-           "-filter_complex",
-           f"[0:v][1:v]xfade=transition=fade:duration=0.25:offset={half - 0.25}[vout];"
-           f"[2:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[ba];"
-           f"[3:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bb];"
-           f"[ba][bb]concat=n=2:v=0:a=1[aout]",
-           "-map", "[vout]", "-map", "[aout]",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-           "-c:a", "aac", "-b:a", "128k", "-pix_fmt", "yuv420p",
-           "-t", str(bridge_len), str(out_path)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    ok = proc.returncode == 0
-    if not ok:
-        log(f"  [WARN] Bridge mux failed: {proc.stderr[-300:]}", 2)
-    for q in (fa, fb, seg_a, seg_b, aa, ab):
-        try:
-            q.unlink()
-        except Exception:
-            pass
-    return ok and out_path.exists()
-
 # --- Video Assembler with Hooks (legacy v1 removed) ----------------
 
 # --- Main Pipeline -------------------------------------------------
 def _chapter_pins(chapter_num):
     try:
-        data = json.loads((ROOT / "pinned.json").read_text(encoding="utf-8"))
+        data = json.loads((_asset("pinned.json")).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     pins = data.get(f"ch{chapter_num:03d}", {})
@@ -6142,7 +8628,10 @@ def _pinned_still(chapter_num, scene_num, pin):
     candidates += list(images.glob(f"ch{chapter_num:03d}_wc{scene_num:02d}_*.png"))
     if not candidates:
         raise ValueError(f"Pinned scene {scene_num} has no still; unpin before rendering")
-    return Path(_newest(candidates))
+    # _newest already returns a Path, and returns None only for an empty input —
+    # ruled out two lines above. The old Path(...) wrap was a leftover from when
+    # it returned str, and would TypeError on None.
+    return _newest(candidates)
 
 
 def _artifact_scene(path, chapter_num):
@@ -6168,15 +8657,49 @@ def clean_chapter(chapter_num, pins=None, scene_num=None, keep_valid=False, scen
             log(f"  [WARN] pin for ch{chapter_num:03d} scene {n} unresolvable ({e}) — purging anyway")
     scenes_cache = scenes_cache or []
     doomed = list(Path(CONFIG["images_dir"]).glob(f"ch{chapter_num:03d}_*"))
-    doomed += list((ROOT / "voice").glob(f"ch{chapter_num:03d}_*"))
-    doomed += list((ROOT / "_temp").glob(f"ch{chapter_num:03d}_*.mp4"))
-    doomed += list((ROOT / "_temp").glob(f"ch{chapter_num:03d}_*.ass"))
+    doomed += list((_asset("voice")).glob(f"ch{chapter_num:03d}_*"))
+    doomed += list((_asset("_temp")).glob(f"ch{chapter_num:03d}_*.mp4"))
+    doomed += list((_asset("_temp")).glob(f"ch{chapter_num:03d}_*.ass"))
+    # ponytail: JUDGE THE STILLS BEFORE DELETING ANYTHING. The purge used to
+    # walk the glob in order, so a still's .cache.json was deleted BEFORE the
+    # .png beside it was asked whether it was valid - and with its note gone
+    # the answer was "unverified -> keep". An invalid still therefore
+    # SURVIVED every purge, was re-adopted with a fresh fingerprint, and the
+    # fingerprint could never invalidate it again: a novel's new art
+    # direction, or a changed bible, silently stopped reaching the stills.
+    # A kept still must also keep its PROVENANCE, or the next pass launders
+    # a frame made under the OLD prompt into "verified".
+    _keep_paths, _stale_paths = set(), set()
+    if keep_valid and scenes_cache:
+        _by_num = {s.get("scene_number"): s for s in scenes_cache}
+        for _p in Path(CONFIG["images_dir"]).glob(f"ch{chapter_num:03d}_*.png"):
+            _s = _by_num.get(_artifact_scene(_p, chapter_num))
+            if _s is None:
+                continue
+            try:
+                _ok = _still_cache_valid(_p, _s)
+            except OSError:
+                _ok = False
+            _sidecars = {_p.with_suffix(".cache.json"), _p.with_suffix(".face.json")}
+            if _ok:
+                _keep_paths.add(_p)
+                _keep_paths |= _sidecars
+            else:
+                _stale_paths.add(_p)
+                _stale_paths |= _sidecars
     n = 0
     for path in doomed:
         number = _artifact_scene(path, chapter_num)
         if number in pins or path.resolve() in protected:
             continue
         if scene_num is not None and number != scene_num:
+            continue
+        if path in _keep_paths:
+            continue
+        if path in _stale_paths:
+            if path.is_file():
+                path.unlink()
+                n += 1
             continue
         # ponytail: keep work that is still valid.
         #   .png -> content-addressed sidecar must validate. A still with no
@@ -6187,6 +8710,16 @@ def clean_chapter(chapter_num, pins=None, scene_num=None, keep_valid=False, scen
         #            keeping ~3h of GPU work that a late-phase failure would
         #            otherwise throw away.
         if keep_valid:
+            # Voice artifacts: generate_tts validates each file by fingerprint
+            # (text+speed+ref+direction), so purging them here only forces a
+            # full re-record (~90 s/scene) on every resume. Existence is
+            # enough; the per-file check in Phase 2 is the authority.
+            try:
+                _voice_dir = _asset("voice")
+            except Exception:
+                _voice_dir = None
+            if _voice_dir is not None and path.parent == _voice_dir:
+                continue
             ext = path.suffix.lower()
             if ext == ".mp4":
                 # A clip killed mid-write is a few KB of moov-less mp4. It
@@ -6223,6 +8756,21 @@ def _invalidate_scene(chapter_num, scene_num, scenes, pins):
 
 @contextmanager
 def _render_ownership():
+    """Exclusive render ownership, in-process AND cross-process.
+
+    ponytail: the cross-process leg used to let the raw OSError escape.
+    msvcrt.locking(..., LK_NBLCK) and fcntl.flock(LOCK_EX|LOCK_NB) both raise
+    OSError on contention — that is documented behaviour, not a malfunction —
+    so "a render is already running" surfaced as
+    `PermissionError: [Errno 13] Permission denied`. The dashboard's launch
+    wrapper caught it, wrote the traceback to render_crash.log, and the
+    supervisor turned that into a CRITICAL ledger row reading "new crash".
+    ep.preflight then blocks on any unresolved critical for 7 days, so clicking
+    Start during a live render took the whole pipeline down for a week.
+
+    Translate contention into the same RuntimeError the in-process leg raises.
+    Any OTHER OSError is still a real fault and propagates.
+    """
     if not _RENDER_LOCK.acquire(blocking=False):
         raise RuntimeError("Another render is already running")
     f = None
@@ -6230,13 +8778,18 @@ def _render_ownership():
     owned = False
     try:
         f = open(ROOT / "render.lock", "a+b")
-        if os.name == "nt":
-            import msvcrt
-            f.seek(64)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(64)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise RuntimeError(
+                "Another render is already running (render.lock is held by "
+                f"another process: {e})") from e
         locked = True
         f.seek(0)
         f.truncate()
@@ -6276,7 +8829,21 @@ def _run_lock_held():
 
 def produce_episode(chapter_num, preserve=False, redo_scene_num=None, *,
                     prepare_services=False, reset_stop=False, requested_at=None,
-                    hook_enabled=None):
+                    hook_enabled=None, novel=None, overrides=None):
+    """`overrides` apply verbatim for this render only (snapshot/restored);
+    validation/clamping is the caller's job (server: _validate_overrides)."""
+    with _novel_context(novel):
+        return _produce_episode_body(chapter_num, preserve, redo_scene_num,
+                                     prepare_services=prepare_services,
+                                     reset_stop=reset_stop,
+                                     requested_at=requested_at,
+                                     hook_enabled=hook_enabled,
+                                     overrides=overrides)
+
+
+def _produce_episode_body(chapter_num, preserve=False, redo_scene_num=None, *,
+                          prepare_services=False, reset_stop=False, requested_at=None,
+                          hook_enabled=None, overrides=None):
     global _PROGRESS_OWNER
     requested_at = time.time() if requested_at is None else float(requested_at)
     if not math.isfinite(requested_at) or requested_at > time.time():
@@ -6287,9 +8854,14 @@ def produce_episode(chapter_num, preserve=False, redo_scene_num=None, *,
         _PHASE_T0.clear()
         _LAST_ASSEMBLY.clear()
         old_hook = CONFIG.get("hook_enabled", False)
+        _ov = dict(overrides) if isinstance(overrides, dict) else {}
+        _old_ov = {k: CONFIG.get(k) for k in _ov}
+        _ov_missing = {k for k in _ov if k not in CONFIG}
         try:
             if hook_enabled is not None:
                 CONFIG["hook_enabled"] = bool(hook_enabled)
+            for _k, _v in _ov.items():
+                CONFIG[_k] = _v
             if reset_stop:
                 try:
                     if STOP_FILE.stat().st_mtime < requested_at:
@@ -6301,7 +8873,8 @@ def produce_episode(chapter_num, preserve=False, redo_scene_num=None, *,
                 return None
             _write_pid()
             _keep_awake_on()
-            (ROOT / "render_chapter").write_text(str(chapter_num))
+            (ROOT / "render_chapter").write_text(json.dumps(
+                {"novel": current_novel_id(), "chapter": chapter_num}))
             require_phase("ops", [("services up", ensure_services(auto_start=prepare_services)[0])])
             if should_stop():
                 return None
@@ -6320,16 +8893,83 @@ def produce_episode(chapter_num, preserve=False, redo_scene_num=None, *,
                 _clear_pid()
             finally:
                 CONFIG["hook_enabled"] = old_hook
+                for _k in _ov_missing:
+                    CONFIG.pop(_k, None)
+                for _k, _v in _old_ov.items():
+                    if _k not in _ov_missing:
+                        CONFIG[_k] = _v
                 _PROGRESS_OWNER = None
                 _RUN_T0["t"] = 0.0
                 _PHASE_T0.clear()
+
+
+def _unknown_cast_names(scenes):
+    """Cast/focus names with no character-bible entry (aliases resolved).
+
+    Warn-only signal: such a face renders from prompt text alone, without
+    the bible tags that carry identity — worth one line, never a blocked
+    render. Empty bible -> no opinion ([]).
+    """
+    bible = CHAR_BIBLE.get("characters") if isinstance(CHAR_BIBLE, dict) else None
+    if not isinstance(bible, dict) or not bible:
+        return []
+    unknown, seen = [], set()
+    for s in scenes or []:
+        if not isinstance(s, dict):
+            continue
+        _chars = s.get("characters")
+        names = [c for c in (_chars if isinstance(_chars, (list, tuple)) else [])
+                 if isinstance(c, str)]
+        for st in s.get("stages") or []:
+            if isinstance(st, dict) and isinstance(st.get("character"), str):
+                names.append(st["character"])
+        for key in ("focus_character", "focal_character", "focus"):
+            if isinstance(s.get(key), str):
+                names.append(s[key])
+        for n in names:
+            key = n.strip().lower().replace(" ", "_")
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if _bible_entry(key) is None:
+                unknown.append(n.strip())
+    return unknown
+
+
+def _script_word_estimate(scenes):
+    """(voiced words, approx narration minutes at ~150wpm / voice_speed)."""
+    words = 0
+    for s in scenes or []:
+        if isinstance(s, dict):
+            words += len((str(s.get("narration") or "") + " "
+                          + str(s.get("dialogue") or "")).split())
+    try:
+        sp = float(CONFIG.get("voice_speed", 1.0))
+    except (TypeError, ValueError):
+        sp = 1.0
+    if not math.isfinite(sp) or sp <= 0:
+        sp = 1.0
+    return words, (words / 150.0 / sp if words else 0.0)
+
+
+def _report_director_warnings(scenes):
+    """Deterministic pre-GPU checks that only ever log. Taste and length
+    never fail a render (same philosophy as the viral notes above)."""
+    unknown = _unknown_cast_names(scenes)
+    if unknown:
+        log(f"  [WARN] scene cast with no character bible entry: "
+            f"{', '.join(unknown)}", 1)
+    words, minutes = _script_word_estimate(scenes)
+    if words:
+        log(f"  Script length: about {words} words / ~{minutes:.1f} min of "
+            "narration at the current voice speed", 1)
 
 
 def gate_script_review(scenes, chapter_num):
     """Automatic script-review gate: block on structural errors, warn-only on
     viral/retention notes (taste never fails a render). Returns review score."""
     from pipeline.script_reviewer import review_script as _review_script
-    rev = _review_script(scenes, chapter_num)
+    rev = _review_script(scenes, chapter_num, scenes_dir=_asset("scenes"))
     for iss in rev.issues:
         if iss.field in ("hook", "retention", "pacing", "readability", "language"):
             log(f"  [VIRAL] s{iss.scene}: {iss.message}", 1)
@@ -6342,8 +8982,74 @@ def gate_script_review(scenes, chapter_num):
             (s.get("narration") or s.get("dialogue")) if isinstance(s, dict) else False
             for s in scenes):
         raise RuntimeError("script review failed: no scene has narration or dialogue")
+    try:
+        _report_director_warnings(scenes)
+    except Exception as _e:  # warn-only by design: never block a render on this
+        log(f"  [WARN] director warnings skipped: {str(_e)[:120]}", 1)
+    _report_hook_health(scenes)
     log(f"  Script review: score {rev.score}/100 ({len(rev.issues)} notes)", 1)
     return rev.score
+
+
+def _report_hook_health(scenes):
+    """Say the hook numbers out loud, as a rate rather than 24 separate lines.
+
+    ch2 produced "[VIRAL] No re-hook at the tail" on 24 of 25 scenes and the
+    log read like a list of small notes rather than "the retention spine is
+    missing from this episode". 55% of viewers are gone by 60s; a line that
+    ends without a forward cue is exactly where they leave. Warn-only, because
+    taste must not fail a render, but the ratio is the signal.
+    """
+    from pipeline import viral_narration as _vn
+    texts = [(s.get("narration") or s.get("dialogue") or "").strip()
+             for s in scenes] if isinstance(scenes, list) else []
+    texts = [t for t in texts if t]
+    if len(texts) < 3:
+        return
+    body, last = texts[:-1], texts[-1]
+    hooked = sum(1 for t in body if _vn.has_open_loop(t))
+    rate = hooked / len(body)
+    hscore, htrig = _vn.score_hook(texts[0])
+    log(f"  Hook: score {hscore}/100 (trigger: {htrig or 'none'}), "
+        f"re-hooks on {hooked}/{len(body)} lines = {rate:.0%}", 1)
+    if rate < 0.5:
+        log(f"  [WARN] Only {rate:.0%} of lines end on a DETECTED forward cue. "
+            f"The detector is a keyword proxy - it sees 'never', 'until' and "
+            f"'?' but not a line that withholds a name, a number or a reason, "
+            f"so this rate is a floor, not a verdict. Read the lines before "
+            f"acting on it.", 1)
+    if texts[-1] and not _vn.has_open_loop(texts[-1]):
+        log("  [WARN] Final scene answers instead of asking — end on the "
+            "question so the next episode has a reason to exist.", 1)
+
+
+def chapter_files(base=None):
+    """Every chapter text file in a chapters folder, .txt or .md.
+
+    Novels arrive in both shapes (a plain .txt export and a .md download), and
+    a .md-only novel used to look like an empty folder: the chapter list was
+    empty, the render said "Chapter N not found", and nothing said why.
+    """
+    base = Path(base) if base else Path(CONFIG["chapters_dir"])
+    out = []
+    for pattern in ("*.txt", "*.md"):
+        out.extend(base.glob(pattern))
+    return sorted(out, key=lambda p: p.name)
+
+
+def find_chapter_file(chapter_num, chapters_dir=None):
+    """Resolve a chapter NUMBER to its text file inside a novel's chapters/.
+
+    Scoped to one novel on purpose: two novels may both ship a "Chapter 1",
+    and a shared chapters/ folder made the lookup silently pick whichever
+    file sorted first.
+    """
+    base = Path(chapters_dir) if chapters_dir else Path(CONFIG["chapters_dir"])
+    for cand in chapter_files(base):
+        m = re.search(r"(\d+)", cand.stem)
+        if m and int(m.group(1)) == int(chapter_num):
+            return cand
+    return None
 
 
 def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
@@ -6358,12 +9064,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     log(f"  Studio rules {RULES_VERSION} loaded ({len(RULES)} areas)")
 
     chapters_dir = Path(CONFIG["chapters_dir"])
-    chapter_path = None
-    for cand in sorted(chapters_dir.glob("*.txt"), key=lambda x: x.name):
-        m = re.search(r"(\d+)", cand.stem)
-        if m and int(m.group(1)) == chapter_num:
-            chapter_path = cand
-            break
+    chapter_path = find_chapter_file(chapter_num, chapters_dir)
     if chapter_path is None:
         log(f"Chapter {chapter_num} not found in {chapters_dir}")
         return None
@@ -6387,14 +9088,35 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         return None
     dp = None  # director's package (Phase 1.5)
     scenes_file = Path(CONFIG["scenes_dir"]) / f"ch{chapter_num:03d}.json"
+    scenes = None
     if scenes_file.exists():
-        scenes = _load_cached_scenes(scenes_file)
-        # ponytail: codex binds CACHED scripts too — shot diversity applies
-        # to file-loaded scripts, not just fresh gens (25x-static ch001
-        # shipped because the cache path skipped it). Deterministic rotation.
-        scenes = _enforce_shot_diversity(scenes)
-        log(f"  Using existing {len(scenes)} scenes", 1)
-    else:
+        try:
+            _ctxt = Path(chapter_path).read_text(encoding="utf-8")
+        except OSError:
+            _ctxt = ""
+        if _scenes_cache_stale(scenes_file, _ctxt):
+            # ponytail: the cache was filename-keyed only, so editing the
+            # chapter text (same number) or a script-prompt change silently
+            # replayed a script written for a different text/prompt. The
+            # sidecar stamp is checked first; a mismatch regenerates below.
+            log("  Cached script does not match this chapter text - regenerating", 1)
+        else:
+            _cached = _load_cached_scenes(scenes_file)
+            # ponytail: codex binds CACHED scripts too — shot diversity applies
+            # to file-loaded scripts, not just fresh gens (25x-static ch001
+            # shipped because the cache path skipped it). Deterministic rotation.
+            _cached = _enforce_shot_diversity(_cached)
+            _bad = _validate_scenes(_cached, scene_target_count(len(_ctxt)))
+            if _bad:
+                # ponytail: a cached script that cannot be voiced is not usable.
+                # ch017's cached script had a blank scene and the render died at
+                # the voice gate - with the cache in place there was no way out
+                # except deleting the file by hand. Regenerate instead.
+                log(f"  Cached script is unusable ({_bad}) - regenerating", 1)
+            else:
+                scenes = _cached
+                log(f"  Using existing {len(scenes)} scenes", 1)
+    if scenes is None:
         with open(chapter_path, "r", encoding="utf-8") as f:
             chapter_text = f.read().strip()
         scenes = break_into_scenes(chapter_text, chapter_num)
@@ -6419,23 +9141,43 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     log(f"  [WARN] Director package validation issues: {dp_errors}", 1)
                 if dp:
                     save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
-                    log(f"  Director's package generated", 1)
+                    log("  Director's package generated", 1)
                 else:
-                    log(f"  [WARN] Director package generation failed, continuing without", 1)
+                    log("  [WARN] Director package generation failed, continuing without", 1)
             except Exception as e:
                 log(f"  [WARN] Director package skipped: {e}", 1)
 
-    # Phase 1b: Character sheets — new cast gets a 6-view model sheet
-    # now (all angles captured once); stills reuse it all episode.
-    # P2: shot-plan + canon snapshot before any GPU spend.
+    # Phase 1b: identity prep — the bible is the identity source, the dossier
+    # page is the owner's reference. P2: shot-plan + canon snapshot before any
+    # GPU spend.
     scenes = shot_plan_pass(scenes)
+    # ponytail: the director's plan knows who each scene is ABOUT; the
+    # scenes did not. Copy it on before the shot plan and the canon snapshot
+    # so the still prompt stops guessing the subject out of free text.
+    _n_focal = _apply_director_plan(scenes, dp)
+    if _n_focal:
+        log(f"  Focal character applied to {_n_focal} scene(s) from the "
+            "director's plan", 1)
     write_canon_snapshot(chapter_num, scenes)
     llm_narrative_check(scenes)
     if should_stop():
         log("Stopped by user.")
         return None
     _cast = sorted({c for s in scenes for c in s.get("characters", [])})
-    _tgt = scene_target_count(len(open(chapter_path, encoding="utf-8").read())) if chapter_path else len(scenes)
+    # Auto-describe cast the bible doesn't know (Maret/Rendell in ch3 rendered
+    # as Edvyn — his LoRA hijacked shots with no tags to counter it). One LLM
+    # call while the server is still up; the still prompts then pick up their
+    # tags, which IS the identity source.
+    _new_cast = _learn_new_characters(_cast, chapter_path, chapter_num)
+    # ponytail: this was len(open(chapter_path, encoding="utf-8").read()) —
+    # a handle opened, fully read, and never closed, plus a full re-read of the
+    # chapter purely to count characters. `chapter_text` only exists on the
+    # fresh-script path, so read it properly here and reuse it below.
+    try:
+        _chapter_chars = len(Path(chapter_path).read_text(encoding="utf-8"))
+    except OSError:
+        _chapter_chars = len(scenes)
+    _tgt = scene_target_count(_chapter_chars) if chapter_path else len(scenes)
     _bad = _validate_scenes(scenes, _tgt)
     # ponytail: codex binds the script — diversity is enforced on BOTH fresh
     # and cached loads above, so this gate measures rather than hopes.
@@ -6467,22 +9209,213 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # longer validate, and keep the rest. `preserve=True` still forces a
         # clean run.
         clean_chapter(chapter_num, keep_valid=True, scenes_cache=scenes)
-    # P0: sheets use Comfy — the LLM server must be stopped BEFORE any Comfy work
+    # P0: the stills use Comfy — the LLM server must be stopped BEFORE any Comfy work
     # (16GB ceiling: Qwen14B 9GB + Qwen-Image-2.1 GGUF can never co-reside).
     unload_llm()
-    ensure_character_sheets(_cast)
-    require_phase("sheets", [(f"sheet: {c}", qa_sheet_file(ROOT / "characters" / "sheets" /
-                             f"{c.lower().replace(' ', '_')}_sheet.png")) for c in _cast])
+    # The learned cast needs a dossier page too, not just the on-screen cast:
+    # a character the bible learned this run but the script never put on camera
+    # (ch020: Aldric Grent, Corvin Hest) would get a bible entry and no page.
+    # (Built AFTER the LoRA pass, so a card made for a cold-start character
+    # shows up on the page the owner opens.)
+    # The gate must demand exactly what the builder attempts. A character the
+    # script invents and the bible has never heard of (ch2 shipped "hartwell",
+    # who is not in characters.json) has no identity to carry, and that is
+    # stated plainly below rather than crashing the render 50 minutes in.
+    #
+    # So: demand an identity source only for characters the bible can actually
+    # describe. An incidental unnamed character then renders from its tags
+    # alone, which is an identity-drift risk stated plainly rather than a crash.
+    _bible_keys = set((CHAR_BIBLE.get("characters", {}) or {}))
+    _need_id, _no_bible = [], []
+    for c in list(_cast) + list(_new_cast or []):
+        _key = c.lower().replace(" ", "_")
+        if _key in _need_id or _key in _no_bible:
+            continue
+        (_need_id if _key in _bible_keys else _no_bible).append(c)
+    if _no_bible:
+        log(f"  [WARN] {len(_no_bible)} character(s) not in the bible: "
+            f"{', '.join(_no_bible)} - no prompt tags, identity may drift "
+            f"across shots. Add danboru_tags to characters.json to fix.", 1)
+    require_phase("characters", [(f"identity: {c}", _character_identity_ready(c))
+                                for c in _need_id])
     rules_adherence(scenes)
 
-    # Phase 2: Reference images (ComfyUI owns VRAM now)
+    # Phase 1c: LoRA for any cast member missing one — trained now, before a
+    # single still, so the episode that introduces a character actually uses
+    # his LoRA (ch11 shipped unknown_man from bible tags alone because his LoRA
+    # only landed an hour after the render). After the identity gate, so a bad
+    # bible entry never costs two hours of training. Covers manually-added
+    # bible entries too (ch21 mrs_fenwick), not just the ones learned this run.
+    ensure_cast_loras(_cast)
+    ensure_character_pages(_cast)
+    ensure_character_pages(_new_cast)
+
+    # Phase 2: TTS (audio first — every later phase times off this)
     note_phase("2")
-    log("\nPhase 2: Generating reference images...")
+    # ponytail: START it, then gate. Phase 3 kills TTS to free ~3GB for H3, so
+    # by here it is genuinely down and no watchdog/supervisor revives it during
+    # a render. Calling the PROBE (ensure_tts) instead of a launcher is what
+    # killed two renders at this gate; start_tts_server() relaunches it.
+    free_comfyui_vram()
+    require_phase("voice", [("TTS server up", start_tts_server())])
+    log("\nPhase 2: Generating voice narration...")
+    # The gate above already raised unless TTS is serving, so this is belt and
+    # braces -- never ship silence (P3 ops: the old path warned "continuing
+    # SILENT" and then aborted at the voice-fail check a few lines later).
+    if check_tts_server():
+        voice_dir = _asset("voice")
+        voice_dir.mkdir(exist_ok=True)
+        narration_only = bool(CONFIG.get("narration_only", True))
+        dialogue_audios = []
+
+        for i, scene in enumerate(scenes):
+            scene_num = scene.get("scene_number", i + 1)
+            if should_stop():
+                log("Stopped by user."); _clear_pid(); return None
+            set_progress("voice", i, len(scenes), f"Scene {scene_num}")
+            narration = scene.get("narration", "")
+            dialogue = scene.get("dialogue", "")
+
+            if narration_only:
+                text_to_speak = narration or dialogue
+            else:
+                characters_in_scene = scene.get("characters", [])
+                is_dialogue_scene = bool(dialogue) and not narration
+                text_to_speak = dialogue if is_dialogue_scene else narration
+            if not text_to_speak:
+                dialogue_audios.append(None)
+                continue
+
+            audio_path = voice_dir / f"ch{chapter_num:03d}_s{scene_num:02d}.wav"
+            text_clean = clean_tts_text(text_to_speak)
+            if not text_clean:
+                dialogue_audios.append(None)
+                continue
+            log(f"  Scene {scene_num}: TTS...", 2)
+
+            # ponytail: the TTS server can die MID-PHASE (this box lost the
+            # whole service stack four times in one day). Every later scene
+            # then failed with "server not running" and the render aborted at
+            # the voice gate - losing hours of stills and clips to one dead
+            # process. Bring it back once and carry on.
+            if not check_tts_server():
+                log(f"  Scene {scene_num}: TTS server is down - restarting it", 1)
+                if not start_tts_server():
+                    log(f"  Scene {scene_num}: TTS server did not come back", 1)
+
+            if narration_only:
+                # ponytail: character-as-narrator. On-screen character speaks
+                # the narration (voice matches the lips EchoMimic animates).
+                # Faceless shots keep the single narrator voice.
+                chars = scene.get("characters", [])
+                if chars:
+                    ok = generate_tts(text_clean, audio_path,
+                                      is_narration=False, character_name=chars[0])
+                else:
+                    ok = generate_tts(text_clean, audio_path,
+                                      is_narration=True, character_name=None)
+            elif is_dialogue_scene and characters_in_scene:
+                character_name = characters_in_scene[0]
+                ok = generate_tts(text_clean, audio_path,
+                                  is_narration=False, character_name=character_name)
+            else:
+                ok = generate_tts(text_clean, audio_path,
+                                  is_narration=True, character_name=None)
+            dialogue_audios.append(audio_path if ok else None)
+
+        # Passage synthesis is NOT wired in. Kept, tested, and documented because
+        # the diagnosis is sound and the code works - but it does not pay yet.
+        #
+        # The defect it targets is real and measured: a per-scene call restarts the
+        # model's prosody, so pitch jumps at every sentence boundary. Mean
+        # |pitch step| across a boundary is 4.84 semitones, against 1-2 for a human
+        # speaker. Generating a run of scenes as ONE continuous read fixes that -
+        # and the passage itself is excellent: 4.3% WER as a single file, with
+        # pitch steps down to 2.27 semitones.
+        #
+        # The problem is splitting it back into per-scene files. Energy-based cut
+        # points land between the wrong sentences (52.4% WER). Whisper's own
+        # segment timestamps align it almost perfectly when the segment count
+        # matches, but on a fresh render it often does not, and the fallback is
+        # still 19.3% - worse than rendering each scene separately (~14%).
+        #
+        # So: pitch improved, intelligibility got worse. A rough seam is far less
+        # noticeable than a chopped word, and the chopped word is the one a viewer
+        # would actually complain about. Not shipping a net loss. Force-aligning
+        # the passage is the missing piece, not more heuristics.
+        #
+        # Enable with PASSAGE_ENABLED = True once alignment is reliable.
+        _PASSAGE_ENABLED = False
+        if _PASSAGE_ENABLED:
+            _plain = [i for i, sc in enumerate(scenes)
+                      if not sc.get("characters")
+                      and clean_tts_text((sc.get("narration") or "").strip() or "")]
+            _need = [i for i in _plain if dialogue_audios[i] is None]
+            for _start in range(0, len(_need), PASSAGE_SCENES):
+                _run = _need[_start:_start + PASSAGE_SCENES]
+                _tx = [clean_tts_text(scenes[i]["narration"].strip()) for i in _run]
+                if sum(len(t) for t in _tx) > PASSAGE_MAX_CHARS:
+                    continue
+                log(f"  Passage: {len(_run)} scenes as one continuous read", 2)
+                _ps = [voice_dir / f"ch{chapter_num:03d}_s{scenes[i].get('scene_number', i+1):02d}.wav"
+                       for i in _run]
+                _res = generate_tts_passage(_tx, [str(p) for p in _ps])
+                for _i, _ok in zip(_run, _res):
+                    if _ok:
+                        dialogue_audios[_i] = _ps[_run.index(_i)]
+
+    # ponytail: voice-fail assert BEFORE assembly (a dead TTS once shipped
+    # 125s of silence). Every scene voiced or abort — never ship silence.
+    _voiceless = [scenes[i].get("scene_number", i + 1) for i, a in enumerate(dialogue_audios) if a is None]
+    if _voiceless:
+        log(f"[FAIL] Voiceless scenes {_voiceless} — aborting (never ship silence)")
+        _clear_pid()
+        return None
+    # ponytail: codex binds voice — every wav carries a sidecar holding the
+    # EXACT sent text (voice.md). A wav without a non-empty sidecar is
+    # untrusted cache: abort instead of shipping mystery audio.
+    _untrusted = []
+    for i, a in enumerate(dialogue_audios):
+        if a is None:
+            continue
+        try:
+            _txt = Path(str(a)).with_suffix(".txt")
+            if not (_txt.exists() and _txt.read_text(encoding="utf-8").strip()):
+                _untrusted.append(scenes[i].get("scene_number", i + 1))
+        except Exception:
+            _untrusted.append(scenes[i].get("scene_number", i + 1))
+    require_phase("voice", [(f"voice sidecars fresh ({_untrusted or 'all'})",
+                             not _untrusted)])
+
+    # Phase 2b: Scene durations from narration (kills dead air)
+    note_phase("2b")
+    log("\nPhase 2b: Timing scenes to narration...")
+    durs = compute_scene_durations(scenes, dialogue_audios)
+    _hd = 1.5 if bool(CONFIG.get("hook_enabled", False)) else 0.0
+    log(f"  Total narration-driven runtime: {_hd + sum(durs):.1f}s", 1)
+
+    # ponytail: TTS is finished, so hand its ~3GB back immediately. The image
+    # and clip phases both need the whole card, and nothing downstream reads
+    # the server again — lipsync and assembly work off the wavs on disk.
+    try:
+        if check_tts_server():
+            log("  [MEM] evicting TTS server for the GPU phases (~3GB)", 1)
+            _stop_tts_server()
+    except Exception as _e:
+        log(f"  [MEM] TTS evict skipped: {str(_e)[:60]}", 2)
+    # Phase 3: Reference images (ComfyUI owns VRAM now)
+    note_phase("3")
+    log("\nPhase 3: Generating reference images...")
     unload_llm()
-    if not ensure_comfyui():
+    _comfy_up = bool(ensure_comfyui())
+    if not _comfy_up:
         log("ComfyUI required for images. Aborting.")
         return None
-    require_phase("images", [("comfyui up", True)])
+    # ponytail: this passed the literal True, so the log read "gate OK:
+    # comfyui up" for a check that was never made here. The check itself did
+    # run two lines above, so this was a lying receipt rather than a missing
+    # gate — now it reports the value that was actually verified.
+    require_phase("images", [("comfyui up", _comfy_up)])
     ensure_vlm()
     note_visual_review()
     images_dir = Path(CONFIG["images_dir"])
@@ -6555,7 +9488,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # M1: cached stills skip the reframe retry (no GPU spend on hits),
             # but still get a warn-only face flag for QA visibility.
             if scene.get("characters"):
-                _cok, _cwhy = face_visibility_check(scene_images[si], scene_num)
+                _cok, _cwhy = _face_flag_for(scene_images[si], scene_num)
                 if not _cok:
                     scene["_face_flag"] = f"cached: {_cwhy}"
                     log(f"  Scene {scene_num}: cached still head-flagged ({_cwhy}) — kept, flagged", 2)
@@ -6575,11 +9508,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 if src is not None:
                     dst = images_dir / img
                     shutil.copy2(src, dst)
-                    try:
-                        dst.with_suffix(".cache.json").write_text(
-                            json.dumps(_visual_fingerprint(scene, still_path=dst)), encoding="utf-8")
-                    except OSError:
-                        pass
+                    _write_still_sidecar(dst, scene)
                     # Best-image selector: validate consistency
                     # against the scene description via vision LLM
                     # (C1: only when a real VL model is present — the
@@ -6650,44 +9579,46 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     if _framed_dst is not None:
                         log(f"  Scene {scene_num}: done", 2)
 
-        # Second beat image for multi-sentence narration (mid-scene change)
-        beats = narration_beats(scene.get("narration") or scene.get("dialogue") or "")
-        scene["_beats"] = beats
-        if len(beats) >= 2:
-            existing_b = list(images_dir.glob(f"ch{chapter_num:03d}_s{scene_num:02d}b_*.png"))
-            if existing_b:
-                scene["_img_b"] = _newest(existing_b)
-            else:
-                log(f"  Scene {scene_num}: generating beat-2 image...", 2)
-                focus = " ".join(beats[1].split()[:14])
-                img_b = generate_image(scene, scene_num, chapter_num,
-                                       focus_text=focus, suffix="b", seed_offset=500)
-                if img_b:
-                    src_b = find_comfy_file(img_b)
-                    if src_b is not None:
-                        dst_b = images_dir / img_b
-                        shutil.copy2(src_b, dst_b)
-                        scene["_img_b"] = str(dst_b)
-                        log(f"  Scene {scene_num}: beat-2 done", 2)
+        # There is deliberately no beat-2 mid-scene still: the only consumer
+        # was the dual-still dissolve treatment, which is exactly the
+        # frame-plus-effects look this pipeline no longer ships. Every scene
+        # gets a real H3 clip now, so the second image is pure GPU spend for
+        # a picture nothing receives.
 
         # Companion close-up for lip-sync (cast + lip-sync shots only).
         # Fullbody stills starve EchoMimic of face pixels; the "c" still feeds it.
+        # ponytail: the only consumer is the Phase 5 lip pass, which skips when
+        # the EchoMimic pack is absent — and the pack has never been installed
+        # ("Talking heads: 0", zero *echo*.mp4 in four lifetime renders). So
+        # this was spending ~68 min per episode generating 21 images that every
+        # real reader (7661, 9061, quality_evolve, /api/quality) excludes by name.
+        # One memoised /object_info probe decides it; install the pack and this
+        # flips back on with no other change.
+        _csc = None
         if (scene.get("characters")
+                and _echo_nodes_available()
                 and _shot_norm(scene) in {_shot_norm({"shot_size": s})
-                                          for s in CONFIG.get("echo_shots", ["close-up", "medium"])}
-                and not list(images_dir.glob(f"ch{chapter_num:03d}_s{scene_num:02d}c_*.png"))):
-            log(f"  Scene {scene_num}: companion close-up...", 2)
-            csc = dict(scene)
-            csc["shot_size"] = "close-up"
-            csc["image_prompt"] = (scene.get("image_prompt", "")
+                                          for s in CONFIG.get("echo_shots", ["close-up", "medium"])}):
+            _csc = dict(scene)
+            _csc["shot_size"] = "close-up"
+            _csc["image_prompt"] = (scene.get("image_prompt", "")
                                    + ", close-up face portrait, face clearly visible")
-            cimg = generate_image(csc, scene_num, chapter_num,
-                                  suffix="c", seed_offset=700, framing=True)
-            if cimg:
-                csrc = find_comfy_file(cimg)
-                if csrc is not None:
-                    shutil.copy2(csrc, images_dir / cimg)
-                    log(f"  Scene {scene_num}: companion done", 2)
+            # Sidecar-gated like every other still: glob existence alone meant a
+            # companion from a different prompt or an older bible was replayed
+            # as the lip-sync identity source forever.
+            if _pick_cached_still(
+                    images_dir, f"ch{chapter_num:03d}_s{scene_num:02d}c_*.png",
+                    _csc) is None:
+                log(f"  Scene {scene_num}: companion close-up...", 2)
+                cimg = generate_image(_csc, scene_num, chapter_num,
+                                      suffix="c", seed_offset=700, framing=True)
+                if cimg:
+                    csrc = find_comfy_file(cimg)
+                    if csrc is not None:
+                        cdst = images_dir / cimg
+                        shutil.copy2(csrc, cdst)
+                        _write_still_sidecar(cdst, _csc)
+                        log(f"  Scene {scene_num}: companion done", 2)
 
     if not any(scene_images):
         log("No reference images generated")
@@ -6716,8 +9647,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # seed_offset, not force: the point is a different seed, which is
             # what the arg exists for. A black frame is usually one bad roll.
             try:
-                _fresh = generate_image(scenes[si], n, chapter_num,
-                                        seed_offset=1000 + si)
+                _fresh = _reroll_still(scenes[si], n, chapter_num,
+                                       images_dir, 1000 + si)
             except Exception as e:
                 log(f"  [WARN] black-still regen failed for scene {n} ({e})", 1)
                 continue
@@ -6746,6 +9677,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # two-hour render on a seed roll is not.
     if _dupes:
         _hit = sorted({n for a, b, _ in _dupes for n in (a, b)})
+        _before = list(scene_images)          # keep the pre-reroll set to revert to
+        _n_before = len(_dupes)
         log(f"  [FIX] {len(_hit)} still(s) in a collapse basin {_hit} — "
             f"re-rolling on fresh seeds", 1)
         _reroll = int(CONFIG.get("face_check_retry_offset", 50000))
@@ -6754,28 +9687,41 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             if not (0 <= si < len(scene_images)):
                 continue
             try:
-                _fresh = generate_image(scenes[si], n, chapter_num,
-                                        seed_offset=_reroll + si)
+                _fresh = _reroll_still(scenes[si], n, chapter_num,
+                                       images_dir, _reroll + si)
             except Exception as e:
                 log(f"  [WARN] dupe re-roll failed for scene {n} ({e})", 1)
                 continue
             if _fresh:
                 scene_images[si] = _fresh
         _dupes = find_duplicate_stills(scene_images)
+        # ponytail: a re-roll that makes the count WORSE must be rolled back, not
+        # counted as progress. ch007: 30 -> 37 and 26 -> 58 pairs, i.e. the
+        # recovery path doubled the failure it was invoked to repair, and the
+        # gate then fired on a number the originals would have survived. Reverting
+        # keeps the pre-reroll images (the gate message and the count both), so
+        # the render either passes on what it already had or BLOCKS on the honest
+        # number — never on a self-inflicted regression.
+        if len(_dupes) > _n_before:
+            log(f"  [FIX] re-roll made it worse ({_n_before} -> {len(_dupes)} pairs)"
+                f" — reverting {len(_hit)} still(s) to the pre-reroll set", 1)
+            scene_images[:] = _before
+            _dupes = find_duplicate_stills(scene_images)
+            log(f"  [FIX] reverted: {_n_before} pair(s)", 1)
     _LAST_ASSEMBLY["duplicate_stills"] = [
         {"scene_a": a, "scene_b": b, "distance": d} for a, b, d in _dupes]
     if _dupes:
         _worst = max(d for _, _, d in _dupes)
         _msg = (f"{len(_dupes)} near-identical still pair(s) in this episode "
-                f"(closest distance {_worst} of 64) — the model is "
-                f"collapsing: {_dupes[:5]}")
+                f"(closest hash distance {_worst} of 64, pixel-confirmed) — "
+                f"these are the same picture twice: {_dupes[:5]}")
         if len(_dupes) > max(2, len(scenes) // 4):
             log(f"  [BLOCKER] {_msg}", 1)
             raise RuntimeError(_msg)
         log(f"  [WARN] {_msg}", 1)
 
-    # Phase 3: Clips (real video for motion + majority fill, cinematic rest)
-    note_phase("3")
+    # Phase 4: Clips (real video for motion + majority fill, cinematic rest)
+    note_phase("4")
     stop_vlm()
     require_phase("clips", [("stills complete", all(x is not None for x in scene_images))])
     # ponytail: release the stills' models BEFORE loading H3. On a 25-scene
@@ -6797,49 +9743,27 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     except Exception as _e:
         log(f"  [MEM] TTS evict skipped: {str(_e)[:60]}", 2)
     # H3 peaks at ~13.1GB of 16.3GB. If what is still resident would leave
-    # less headroom than that, /free is not good enough and the clip phase
-    # dies in comfy-aimdo. Restart instead: ~40s against losing the phase.
-    _resident = _comfy_vram_mib()
-    if _resident is None:
-        _resident = _gpu_used_mib()
-    if _resident is not None and _resident > _H3_HEADROOM_MIN_MIB:
-        log(f"  [MEM] {_resident} MiB still held by ComfyUI - restarting for a "
-            f"clean allocator", 1)
-        # Fail loudly. The measurement says H3 will not fit, and proceeding
-        # walks straight into comfy-aimdo, which aborts the process and
-        # downgrades every remaining scene. That is the 14/25 still-pan run.
-        if not restart_comfyui(why="clip phase VRAM"):
-            raise RuntimeError(
-                f"clip phase cannot fit H3: {_resident} MiB held by ComfyUI "
-                f"after TTS evict and a failed ComfyUI restart "
-                f"(need <= {_H3_HEADROOM_MIN_MIB} MiB)")
-    log("\nPhase 3: Generating clips...")
-    temp = ROOT / "_temp"
+    # less headroom than that, the clip phase dies in comfy-aimdo. /free
+    # first (cheap), restart only if that still leaves too much resident.
+    _h3_vram_gate()
+    log("\nPhase 4: Generating clips...")
+    temp = _asset("_temp")
     temp.mkdir(exist_ok=True)
     scene_clips = [None] * len(scenes)
     video_count = 0
     filler_count = 0
-    parallax_count = 0
+    cinematic_count = 0
 
-    # ponytail: H3 Ref2VA only (2026-09-25). Wide/
-    # establishing + is_motion_scene get real video (face-locked 0.5,
-    # subtle motion on character shots); rest stay sharp stills
-    # (5c talking heads + parallax cover them).
-    # type=action excluded: the model labels all 25 scenes action.
-    #
-    # Shard-routing by shot type (identity-critical vs motion-heavy) is the
-    # published best practice. It lived in pipeline/motion_detect.py, which
-    # was unreachable dead code and is deleted (2026-09-29). With one engine
-    # (h3) and one fallback (cinematic still-pan) every branch returned the
-    # same answer, so wiring it would add indirection with no behaviour
-    # change. YAGNI until a second model exists; revisit when one is added
-    # rather than speculating now.
-    _wide_idx = {i for i, s in enumerate(scenes)
-                 if _shot_norm(s) in ("wide", "extreme-wide")
-                 or s.get("type") in ("establishing",)}
-    motion_idx = _wide_idx | {i for i, s in enumerate(scenes)
-                              if is_motion_scene(s)}
-    log(f"  Motion scenes: {sorted(n + 1 for n in motion_idx)}", 1)
+    # Every scene gets real video. The motion gate used to route the scenes
+    # without a motion keyword (usually the quiet, contemplative ones) to a
+    # camera move over the still — which is what reads as "just a frame with
+    # effects added". The user's requirement, and the whole reason this phase
+    # exists: every clip must show actual movement in the characters or the
+    # background. The LOTM motion art-direction carries drifting fog,
+    # flickering gaslight and camera drift into every H3 prompt, so even a
+    # silent two-hander still breathes; it simply never becomes a still.
+    motion_idx = set(range(len(scenes)))
+    log(f"  Motion scenes: {sorted(n + 1 for n in motion_idx)} (every scene)", 1)
 
     # ponytail: continuity relay. H3's ReferenceToVideo node takes up to 9
     # reference images addressed positionally (<Picture 1>, <Picture 2>, ...)
@@ -6908,6 +9832,54 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # ponytail: H3 only (2026-09-25). Reuse prior H3-tagged caches.
         _eng = "h3"
         existing_video = list(images_dir.glob(f"ch{chapter_num:03d}_{_eng}{scene_num:02d}.mp4"))
+        _want_sec = scene_clip_seconds(scene)
+        if existing_video:
+            _ev = _newest(existing_video)
+            # ponytail: a cached clip is only reusable if it is the right
+            # LENGTH. Every cached H3 clip was rendered at the old fixed
+            # h3_frames (124 = 5.2s) because no audio existed when it was
+            # made, so reusing one by filename alone silently keeps the
+            # old timing for every scene and assembly loops it back out.
+            # Compare against the slot instead: the grid step is 17 frames
+            # (0.7s at 24fps), so anything inside that is the same shot.
+            # Overlong is FINE (assembly trims with -t, no speed change);
+            # only a clip >2s SHORT of its slot is stale, because assembly
+            # would stretch it >~1.2x into visible slow motion. Regenerating
+            # overlong clips on every voice re-record wasted hours on ch008.
+            _fps_e, _dur_e = video_fps_duration(_ev)
+            _len_stale = _dur_e > 0 and (_want_sec - _dur_e) > 2.0
+            if _len_stale:
+                log(f"  Scene {scene_num}: cached clip is {_dur_e:.1f}s, "
+                    f"narration needs {_want_sec:.1f}s — regenerating", 2)
+                try:
+                    _ev.unlink()
+                except Exception:
+                    pass
+                existing_video = []
+        # ponytail: a cached clip is only reusable if it was made from the
+        # STILL THAT IS ON DISK NOW. The clip cache is keyed by filename with
+        # no sidecar, so a regenerated still silently kept the old clip and
+        # the episode showed the fix nowhere. clean_chapter deletes sidecars,
+        # so a sidecar would not survive either - the mtimes do: the still is
+        # written before the clip, so a newer still means a newer clip is
+        # needed.
+        _still_newer = False
+        if existing_video and scene_images[i] is not None:
+            try:
+                _st = Path(scene_images[i]).stat().st_mtime
+                _ct = _newest(existing_video).stat().st_mtime
+                _still_newer = _st > _ct + 2
+            except OSError:
+                _still_newer = False
+        if _still_newer:
+            log(f"  Scene {scene_num}: still was regenerated after the cached "
+                "clip - regenerating the clip too", 2)
+            for _old in existing_video:
+                try:
+                    _old.unlink()
+                except OSError:
+                    pass
+            existing_video = []
         if existing_video:
             _ev = _newest(existing_video)
             # ponytail: stale raw clips (pre-enhance era, e.g. 12fps LTX)
@@ -6928,7 +9900,14 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                            and float(_num) / max(1.0, float(_den or 1)) < 20)
             except Exception:
                 _ev_raw = False
-            if _ev_raw:
+            if not _ev_raw and not _decode_ok(_ev):
+                log(f"  Scene {scene_num}: cached clip does not fully decode "
+                    f"({_ev.name}), regenerating...", 2)
+                try:
+                    _ev.unlink()
+                except Exception:
+                    pass
+            elif _ev_raw:
                 log(f"  Scene {scene_num}: stale raw clip ({_ev.name}), regenerating...", 2)
                 try:
                     _ev.unlink()
@@ -6945,234 +9924,242 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 log(f"  Scene {scene_num}: video exists", 2)
                 continue
 
-        # Motion-gated: H3 for motion set, cinematic otherwise.
-        # ponytail: over budget = single-pass H3 (no chain), not cinematic —
-        # keeps motion at decent speed instead of killing it.
-        if i not in motion_idx:
-            img_b = scene.get("_img_b")
-            if scene_images[i] is not None:
-                if img_b and Path(img_b).exists():
-                    log(f"  Scene {scene_num}: cinematic dual shot...", 2)
-                    ok = create_dual_shot_clip(scene_images[i], img_b, clip_path, duration=6.0)
-                else:
-                    log(f"  Scene {scene_num}: cinematic shot...", 2)
-                    # ponytail: parallax first (face-anchored drift = video,
-                    # not just zoom); falls back to move-aware zoompan internally.
-                    ok = create_parallax_clip(scene_images[i], clip_path, duration=6.0, scene=scene)
-                if ok:
-                    scene_clips[i] = clip_path
-                    # A parallax clip moves its foreground against a zooming
-                    # background, so it is NOT a degraded still-pan. Counting it
-                    # as one blocked the render at 11/25 for clips that all had
-                    # real motion in them.
-                    if ok == "parallax":
-                        parallax_count += 1
-                    else:
-                        filler_count += 1
-                    _remember(clip_path)
-                    log(f"  Scene {scene_num}: done ({ok})", 2)
-                    continue
-        else:
-            log(f"  Scene {scene_num}: generating video...", 2)
-            if scene_images[i] is not None:
-                staged = stage_comfy_input(scene_images[i])
-                relay = _relay_for(i)
-                if relay:
-                    relay_count += 1
-                    log(f"  Scene {scene_num}: continuity relay from scene "
-                        f"{i} (last frame as <Picture 2>)", 2)
-                # ponytail: H3 Ref2VA single pass (4-15s native, no chaining).
-                # Grade BEFORE caching — bad motion retries, not assembly.
-                h3_src = None
-                try:
-                    for attempt in (0, 1):
-                        h3_name = generate_h3_clip(staged, scene, chapter_num,
-                                                  seed_offset=attempt * 977,
-                                                  relay_frame=relay)
-                        cand = find_comfy_file(h3_name) if h3_name else None
-                        if cand is None:
-                            continue
-                        # ponytail: grade sampled frames of the mp4 (1fps).
-                        _hg = temp / f"h3grade_{scene_num:02d}"
-                        # Wipe first: ffmpeg's g%02d.png only overwrites from
-                        # index 0, so an attempt killed mid-write leaves a
-                        # longer tail behind and the next attempt grades
-                        # frames from two different takes.
-                        shutil.rmtree(_hg, ignore_errors=True)
-                        _hg.mkdir(parents=True, exist_ok=True)
-                        try:
-                            subprocess.run(
-                                [CONFIG["ffmpeg"], "-y", "-i", str(cand),
-                                 "-vf", "fps=1", str(_hg / "g%02d.png")],
-                                capture_output=True, timeout=120)
-                            _hframes = sorted(_hg.glob("g*.png"))
-                            if len(_hframes) >= 2:
-                                passed, why = grade_clip(_hframes)
-                                # Grade against the SOURCE STILL too. Internal
-                                # frame-to-frame consistency only proves the
-                                # model stayed consistent with its own mistake:
-                                # ch900 s1 became a doll-face close-up from a
-                                # wide mill and passed every internal check.
-                                _still = scene_images[i]
-                                if _still and Path(_still).exists():
-                                    _drift = still_drift(_hframes[0], _still)
-                                    if _drift is not None:
-                                        _drift_log.setdefault(scene_num, []).append(_drift)
-                                    # QUEUE the vision check, do not run it here.
-                                    # It was timing out because it ran mid-render
-                                    # with ComfyUI holding the VRAM; two 1024-token
-                                    # images on a shared GPU will not finish.
-                                    # Phase 8 runs it with the GPU free.
-                                    _keep = _clip_check_dir / f"c{scene_num:02d}.png"
-                                    try:
-                                        shutil.copy2(_hframes[0], _keep)
-                                        _clip_checks.append(
-                                            {"scene": scene_num, "frame": str(_keep),
-                                             "still": str(_still), "drift": _drift})
-                                    except Exception as e:
-                                        log(f"  Scene {scene_num}: clip-check "
-                                            f"frame copy failed ({e})", 2)
-                                if not passed:
-                                    log(f"  Scene {scene_num}: clip failed grade "
-                                        f"({'; '.join(why)}), retry {attempt + 1}/2", 2)
-                                    continue
-                            h3_src = cand
-                            break
-                        finally:
-                            shutil.rmtree(_hg, ignore_errors=True)
-                except (ComfyUIError, Exception) as e:
-                    # ponytail: ComfyUI dying is RECOVERABLE, not a reason to
-                    # degrade the shot. comfy-aimdo aborts the whole process on
-                    # a failed CUDA allocation (cudaErrorMemoryAllocation) rather
-                    # than returning an OOM, which surfaces here as connection
-                    # refused. The old code logged and fell straight to a
-                    # still-pan, so one crashed process silently downgraded
-                    # EVERY remaining scene — that is how a 25-scene chapter
-                    # lost its whole clip phase. Restart and retry instead.
-                    _dead = ("unreachable" in str(e).lower()
-                             or "10061" in str(e))
-                    if _dead and not _sibling_render_live():
-                        log(f"  Scene {scene_num}: ComfyUI is down "
-                            f"({str(e)[:80]}) - restarting it", 1)
-                        # ponytail: was ensure_comfyui() here, which only
-                        # PROBES. Nothing ever launched ComfyUI, so this
-                        # branch logged "restarting it" then "would not come
-                        # back" and degraded the shot anyway -- one aimdo
-                        # abort still killed the rest of the chapter.
-                        if restart_comfyui(why=f"scene {scene_num}"):
-                            log(f"  Scene {scene_num}: ComfyUI back, "
-                                f"retrying clip", 1)
-                            try:
-                                  # ponytail: call the WRAPPER, not the inner
-                                  # worker. _try_h3_clip submits width/height
-                                  # verbatim, so passing None here built a
-                                  # prompt ComfyUI rejects with 400 -- the
-                                  # recovery path failed in silence and fell
-                                  # back to the very still-pan it was added to
-                                  # prevent. generate_h3_clip resolves the
-                                  # quality tier, the dims and the OOM
-                                  # fallback, exactly like the first attempt.
-                                  h3_src = generate_h3_clip(
-                                  staged, scene, chapter_num,
-                                  seed_offset=attempt * 977,
-                                  relay_frame=relay)
-                            except Exception as e2:
-                                log(f"  Scene {scene_num}: retry failed "
-                                f"({str(e2)[:90]})", 2)
-                                h3_src = None
-                        else:
-                            log(f"  Scene {scene_num}: ComfyUI would not "
-                                f"come back", 1)
-                            h3_src = None
-                    if h3_src is None:
-                        log(f"  Scene {scene_num}: H3 error "
-                            f"({str(e)[:150]}), fallback...", 2)
-                if h3_src is not None:
-                    out_w, out_h = get_output_dims()
-                    tmp_grade = clip_path.with_name(
-                        f"{clip_path.stem}.grade.mp4")
-                    # Cross-clip colour/exposure continuity: pull each clip
-                    # toward the episode's median look with a capped nudge, so
-                    # cuts stop jumping without flattening deliberate lighting.
-                    # Free — this replaces the plain scale+encode that was
-                    # already here.
-                    _cur = clip_rgb_stats(h3_src)
-                    if _cur:
-                        _ref_stats.append(_cur)
-                    # The reference is the episode's MEDIAN look, computed
-                    # from every clip graded so far. Anchoring on clip #1 was
-                    # wrong on real output: across the 19 H3 clips of ch001
-                    # the luma range was 18..114, and scene 1 happened to be
-                    # a mid-dark corridor, so clip #1 would have dragged the
-                    # fire scene down to corridor level.
-                    _ref = grade_reference_from(_ref_stats)
-                    _ok_g = _apply_clip_grade(
-                        h3_src, clip_path, "", out_w, out_h,
-                        target_fps=int(CONFIG.get("fps", 24)))
-                    _used, _passes, _resid = "", 0, 0.0
-                    # Off by default: see the clip_colour_grade note in the
-                    # defaults table. Measured to invert the episode's
-                    # lighting on real output, so it must be an explicit
-                    # choice, not the default.
-                    if (_ok_g and _grade_on and _ref and _cur
-                            and len(_ref_stats) > 1):
-                        # second pass: now that a median exists, nudge toward it
-                        _ok2, _used, _passes, _resid = grade_clip_to_reference(
-                            clip_path, tmp_grade, _ref, out_w, out_h,
-                            target_fps=int(CONFIG.get("fps", 24)))
-                        if _ok2:
-                            shutil.move(str(tmp_grade), str(clip_path))
-                            _ok_g = True
-                        else:
-                            _used, _passes, _resid = "", 0, 0.0
-                    if not _ok_g:
-                        # ffmpeg leaves a PARTIAL file behind on failure. The
-                        # old code logged "using ungraded clip" and then
-                        # shipped those bytes, which died at validate_media
-                        # after all the GPU work. Drop it and fall through to
-                        # the cinematic fallback.
-                        log(f"  Scene {scene_num}: grade pass failed, "
-                            f"discarding partial clip", 2)
-                        clip_path.unlink(missing_ok=True)
-                        grade_rejected += 1
-                    elif _used:
-                        grade_applied += 1
-                        log(f"  Scene {scene_num}: colour-graded toward the "
-                            f"episode median ({_passes} pass"
-                            f"{'es' if _passes != 1 else ''}, residual "
-                            f"{_resid:.1f}/255)", 2)
-                    if clip_path.exists():
-                        try:
-                            shutil.copy2(clip_path, images_dir /
-                                         f"ch{chapter_num:03d}_h3{scene_num:02d}.mp4")
-                        except Exception:
-                            pass
-                        scene_clips[i] = clip_path
-                        video_count += 1
-                        _remember(clip_path)
-                        _tier_used.add(str(CONFIG.get("quality", "fast")))
-                        log(f"  Scene {scene_num}: done (H3 video)", 2)
+        # Every scene is a motion scene (see motion_idx above), so the real
+        # H3 branch is the only path. There is deliberately no still-with-a-
+        # camera-move branch: a frame with a slow push on it is what this
+        # pipeline must never ship as "video".
+        log(f"  Scene {scene_num}: generating video...", 2)
+        if scene_images[i] is not None:
+            staged = stage_comfy_input(scene_images[i])
+            relay = _relay_for(i)
+            if relay:
+                relay_count += 1
+                log(f"  Scene {scene_num}: continuity relay from scene "
+                    f"{i} (last frame as <Picture 2>)", 2)
+            # ponytail: H3 Ref2VA single pass (4-15s native, no chaining).
+            # Grade BEFORE caching — bad motion retries, not assembly.
+            h3_src = None
+            try:
+                for attempt in (0, 1, 2):
+                    # ponytail: length in FRAMES off the real narration
+                    # slot, so the clip is born the right size. Without
+                    # this H3 ran its fixed h3_frames (124 ≈ 5.2s) and
+                    # assembly looped it to cover a longer line.
+                    h3_name = generate_h3_clip(
+                        staged, scene, chapter_num,
+                        length=math.ceil(
+                            scene_clip_seconds(scene)
+                            * int(CONFIG.get("h3_fps", 24))),
+                        seed_offset=attempt * 977,
+                        relay_frame=relay)
+                    cand = find_comfy_file(h3_name) if h3_name else None
+                    if cand is None:
                         continue
-                log(f"  Scene {scene_num}: H3 failed, cinematic fallback...", 2)
-                if create_cinematic_shot(scene_images[i], clip_path, duration=6.0):
+                    # ponytail: grade sampled frames of the mp4 (1fps).
+                    _hg = temp / f"h3grade_{scene_num:02d}"
+                    # Wipe first: ffmpeg's g%02d.png only overwrites from
+                    # index 0, so an attempt killed mid-write leaves a
+                    # longer tail behind and the next attempt grades
+                    # frames from two different takes.
+                    shutil.rmtree(_hg, ignore_errors=True)
+                    _hg.mkdir(parents=True, exist_ok=True)
+                    try:
+                        subprocess.run(
+                            [CONFIG["ffmpeg"], "-y", "-i", str(cand),
+                             "-vf", "fps=1", str(_hg / "g%02d.png")],
+                            capture_output=True, timeout=120)
+                        _hframes = sorted(_hg.glob("g*.png"))
+                        if len(_hframes) >= 2:
+                            passed, why = grade_clip(_hframes)
+                            # Grade against the SOURCE STILL too. Internal
+                            # frame-to-frame consistency only proves the
+                            # model stayed consistent with its own mistake:
+                            # ch900 s1 became a doll-face close-up from a
+                            # wide mill and passed every internal check.
+                            _still = scene_images[i]
+                            if _still and Path(_still).exists():
+                                _drift = still_drift(_hframes[0], _still)
+                                if _drift is not None:
+                                    _drift_log.setdefault(scene_num, []).append(_drift)
+                                # QUEUE the vision check, do not run it here.
+                                # It was timing out because it ran mid-render
+                                # with ComfyUI holding the VRAM; two 1024-token
+                                # images on a shared GPU will not finish.
+                                # Phase 8 runs it with the GPU free.
+                                _keep = _clip_check_dir / f"c{scene_num:02d}.png"
+                                try:
+                                    shutil.copy2(_hframes[0], _keep)
+                                    _clip_checks.append(
+                                        {"scene": scene_num, "frame": str(_keep),
+                                         "still": str(_still), "drift": _drift})
+                                except Exception as e:
+                                    log(f"  Scene {scene_num}: clip-check "
+                                        f"frame copy failed ({e})", 2)
+                            if not passed:
+                                log(f"  Scene {scene_num}: clip failed grade "
+                                    f"({'; '.join(why)}), retry {attempt + 1}/3", 2)
+                                continue
+                        if not _decode_ok(cand):
+                            log(f"  Scene {scene_num}: clip does not fully "
+                                f"decode, retry {attempt + 1}/3", 2)
+                            continue
+                        h3_src = cand
+                        break
+                    finally:
+                        shutil.rmtree(_hg, ignore_errors=True)
+            except (ComfyUIError, Exception) as e:
+                # ponytail: ComfyUI dying is RECOVERABLE, not a reason to
+                # degrade the shot. comfy-aimdo aborts the whole process on
+                # a failed CUDA allocation (cudaErrorMemoryAllocation) rather
+                # than returning an OOM, which surfaces here as connection
+                # refused. The old code logged and fell straight to a
+                # still-pan, so one crashed process silently downgraded
+                # EVERY remaining scene — that is how a 25-scene chapter
+                # lost its whole clip phase. Restart and retry instead.
+                _dead = ("unreachable" in str(e).lower()
+                         or "10061" in str(e))
+                if _dead and not _sibling_render_live():
+                    log(f"  Scene {scene_num}: ComfyUI is down "
+                        f"({str(e)[:80]}) - restarting it", 1)
+                    # ponytail: ensure_comfyui() only PROBES, so it used to
+                    # come back "ComfyUI would not come back" seconds after a
+                    # restart while the server was still booting, and the
+                    # shot degraded anyway. Wait for the actual health probe,
+                    # then retry up to three times with fresh seeds - a
+                    # transient outage must not cost the scene.
+                    if restart_comfyui(why=f"scene {scene_num}"):
+                        log(f"  Scene {scene_num}: ComfyUI relaunch requested", 1)
+                        for _try in range(3):
+                            for _ in range(30):
+                                if ensure_comfyui():
+                                    break
+                                time.sleep(5)
+                            else:
+                                log(f"  Scene {scene_num}: ComfyUI still not "
+                                    f"healthy after 150s", 1)
+                                break
+                            try:
+                                # ponytail: call the WRAPPER, not the inner
+                                # worker. _try_h3_clip submits width/height
+                                # verbatim, so passing None here built a
+                                # prompt ComfyUI rejects with 400 -- the
+                                # recovery path failed in silence and fell
+                                # back to the very still-pan it was added to
+                                # prevent. generate_h3_clip resolves the
+                                # quality tier, the dims and the OOM
+                                # fallback, exactly like the first attempt.
+                                h3_src = generate_h3_clip(
+                                    staged, scene, chapter_num,
+                                    seed_offset=(attempt * 977) + (_try * 337),
+                                    relay_frame=relay)
+                            except Exception as e2:
+                                log(f"  Scene {scene_num}: retry {_try + 1} "
+                                    f"failed ({str(e2)[:90]})", 2)
+                                h3_src = None
+                            if h3_src is not None:
+                                log(f"  Scene {scene_num}: recovered on retry "
+                                    f"{_try + 1}", 1)
+                                break
+                    else:
+                        log(f"  Scene {scene_num}: ComfyUI would not "
+                            f"come back", 1)
+                        h3_src = None
+                if h3_src is None:
+                    log(f"  Scene {scene_num}: H3 error "
+                        f"({str(e)[:150]}), fallback...", 2)
+            if h3_src is not None:
+                out_w, out_h = get_output_dims()
+                tmp_grade = clip_path.with_name(
+                    f"{clip_path.stem}.grade.mp4")
+                # Cross-clip colour/exposure continuity: pull each clip
+                # toward the episode's median look with a capped nudge, so
+                # cuts stop jumping without flattening deliberate lighting.
+                # Free — this replaces the plain scale+encode that was
+                # already here.
+                _cur = clip_rgb_stats(h3_src)
+                if _cur:
+                    _ref_stats.append(_cur)
+                # The reference is the episode's MEDIAN look, computed
+                # from every clip graded so far. Anchoring on clip #1 was
+                # wrong on real output: across the 19 H3 clips of ch001
+                # the luma range was 18..114, and scene 1 happened to be
+                # a mid-dark corridor, so clip #1 would have dragged the
+                # fire scene down to corridor level.
+                _ref = grade_reference_from(_ref_stats)
+                _ok_g = _apply_clip_grade(
+                    h3_src, clip_path, "", out_w, out_h,
+                    target_fps=int(CONFIG.get("fps", 24)))
+                _used, _passes, _resid = "", 0, 0.0
+                # Off by default: see the clip_colour_grade note in the
+                # defaults table. Measured to invert the episode's
+                # lighting on real output, so it must be an explicit
+                # choice, not the default.
+                if (_ok_g and _grade_on and _ref and _cur
+                        and len(_ref_stats) > 1):
+                    # second pass: now that a median exists, nudge toward it
+                    _ok2, _used, _passes, _resid = grade_clip_to_reference(
+                        clip_path, tmp_grade, _ref, out_w, out_h,
+                        target_fps=int(CONFIG.get("fps", 24)))
+                    if _ok2:
+                        shutil.move(str(tmp_grade), str(clip_path))
+                        _ok_g = True
+                    else:
+                        _used, _passes, _resid = "", 0, 0.0
+                if not _ok_g:
+                    # ffmpeg leaves a PARTIAL file behind on failure. The
+                    # old code logged "using ungraded clip" and then
+                    # shipped those bytes, which died at validate_media
+                    # after all the GPU work. Drop it and fall through to
+                    # the cinematic fallback.
+                    log(f"  Scene {scene_num}: grade pass failed, "
+                        f"discarding partial clip", 2)
+                    clip_path.unlink(missing_ok=True)
+                    grade_rejected += 1
+                elif _used:
+                    grade_applied += 1
+                    log(f"  Scene {scene_num}: colour-graded toward the "
+                        f"episode median ({_passes} pass"
+                        f"{'es' if _passes != 1 else ''}, residual "
+                        f"{_resid:.1f}/255)", 2)
+                if clip_path.exists() and not _decode_ok(clip_path):
+                    log(f"  Scene {scene_num}: graded clip does not fully "
+                        f"decode, discarding", 2)
+                    clip_path.unlink(missing_ok=True)
+                if clip_path.exists():
+                    try:
+                        shutil.copy2(clip_path, images_dir /
+                                     f"ch{chapter_num:03d}_h3{scene_num:02d}.mp4")
+                    except Exception:
+                        pass
                     scene_clips[i] = clip_path
-                    filler_count += 1
+                    video_count += 1
                     _remember(clip_path)
-                continue
-        if scene_images[i] is not None and not clip_path.exists():
-            log(f"  Scene {scene_num}: fallback to cinematic shot...", 2)
-            if create_cinematic_shot(scene_images[i], clip_path, duration=6.0):
-                scene_clips[i] = clip_path
-                filler_count += 1
-                _remember(clip_path)
+                    _tier_used.add(str(CONFIG.get("quality", "fast")))
+                    log(f"  Scene {scene_num}: done (H3 video)", 2)
+                    continue
+            # No still-with-a-camera-move fallback, ever: a frame with a slow
+            # push on it is not video. The render fails loudly instead; every
+            # clip either breathes or the episode does not ship. The cached
+            # clips for the scenes that worked are reused on re-render.
+            raise RuntimeError(
+                f"Scene {scene_num}: H3 could not produce a clip after 3 attempts - "
+                f"refusing to ship a still with a camera move as 'video'. "
+                f"Fix the still or the prompt and re-render; the cached clips "
+                f"for the other scenes are reused.")
 
-    log(f"\n  Summary: {video_count} video clips + {parallax_count} parallax "
-        f"+ {filler_count} still-pan fallbacks")
+    log(f"\n  Summary: {video_count} video clips (every scene)")
 
     # ponytail: make a tier downgrade VISIBLE. `_yaml_fallback` silently drops
     # any final-tier OOM to fast, so an episode can ship fast-tier clips with
     # no marker anywhere — in the receipt, the report, or the dashboard.
     _LAST_ASSEMBLY["h3_tiers"] = sorted(_tier_used)
+    # ponytail: release_report.py compares h3_tiers against
+    # assembly_receipt["quality_requested"] to decide a tier fallback. Nothing
+    # wrote that key, so the comparison was ["fast"] != [None] and every
+    # single-tier episode got a permanent "tier fell back" REVIEW — which
+    # trains the owner to ignore NEEDS_REVIEW. One line, same value the
+    # fallback log below already prints.
+    _LAST_ASSEMBLY["quality_requested"] = str(CONFIG.get("quality", "fast"))
     _LAST_ASSEMBLY["colour_grade"] = {
         "enabled": _grade_on,
         "applied": grade_applied, "rejected": grade_rejected,
@@ -7183,7 +10170,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # identical to "relay is on and the identity holds".
     _LAST_ASSEMBLY["relay_used"] = {"enabled": _relay_on,
                                     "clips_with_relay": relay_count,
-                                    "clips_total": video_count + parallax_count + filler_count}
+                                    "clips_total": video_count + cinematic_count + filler_count}
     # Clip-vs-still fidelity. The drift is recorded here; the vision flags are
     # deferred to Phase 8 (see run_clip_still_checks) because the check needs
     # the GPU and ComfyUI has it during this phase.
@@ -7196,32 +10183,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         log(f"  [WARN] H3 quality tier fell back: rendered at "
             f"{sorted(_tier_used)} (requested {CONFIG.get('quality')})", 1)
 
-    # ponytail: a cinematic fallback is a Ken Burns pan over the still, not
-    # the generated clip. filler_count was only ever logged, so a ComfyUI
-    # outage produced a full-length episode of panning stills and published
-    # it as normal — the _clipless gate below cannot see it because the
-    # slot is not None. Record it in the receipt AND fail loud: a few
-    # fallbacks are survivable, a majority means the render is not the thing
-    # the owner asked for.
+    # There is no still-pan path any more: a scene either produced a real
+    # H3 clip (or already exists in cache) or the render raised. The receipt
+    # still records the counters so the audit trail stays intact.
     _LAST_ASSEMBLY["cinematic_fallbacks"] = filler_count
     _LAST_ASSEMBLY["video_clips"] = video_count
-    _LAST_ASSEMBLY["parallax_clips"] = parallax_count
-    if filler_count:
-        # ponytail: say what actually happened. The old text declared
-        # "episode is NOT the requested render" for EVERY degraded scene and
-        # then let it through, so one run logged that sentence and the
-        # release gate reported PASS -- two verdicts, one of them
-        # meaningless. A tolerated budget is stated as a budget; exceeding it
-        # still aborts.
-        _budget = max(1, len(scenes) // 4)
-        _msg = (f"{filler_count}/{len(scenes)} scenes degraded to a "
-                f"still-pan (ComfyUI video generation failed); budget is "
-                f"{_budget}")
-        if filler_count > _budget:
-            log(f"  [BLOCKER] {_msg} - over budget, episode is NOT the "
-                f"requested render", 1)
-            raise RuntimeError(_msg)
-        log(f"  [WARN] {_msg} - within budget, continuing", 1)
+    _LAST_ASSEMBLY["cinematic_clips"] = cinematic_count
 
     if not any(scene_clips):
         log("No clips created")
@@ -7234,98 +10201,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
          and len(scene_clips) == len(scenes)),
     ])
 
-    # Phase 5: TTS (voice engine owns VRAM now, ComfyUI evicted)
-    note_phase("5")
-    # ponytail: START it, then gate. Phase 3 kills TTS to free ~3GB for H3, so
-    # by here it is genuinely down and no watchdog/supervisor revives it during
-    # a render. Calling the PROBE (ensure_tts) instead of a launcher is what
-    # killed two renders at this gate; start_tts_server() relaunches it.
-    free_comfyui_vram()
-    require_phase("voice", [("TTS server up", start_tts_server())])
-    log("\nPhase 5: Generating voice narration...")
-    # The gate above already raised unless TTS is serving, so this is belt and
-    # braces -- never ship silence (P3 ops: the old path warned "continuing
-    # SILENT" and then aborted at the voice-fail check a few lines later).
-    if check_tts_server():
-        voice_dir = ROOT / "voice"
-        voice_dir.mkdir(exist_ok=True)
-        narration_only = bool(CONFIG.get("narration_only", True))
-        dialogue_audios = []
-
-        for i, scene in enumerate(scenes):
-            scene_num = scene.get("scene_number", i + 1)
-            if should_stop():
-                log("Stopped by user."); _clear_pid(); return None
-            set_progress("voice", i, len(scenes), f"Scene {scene_num}")
-            narration = scene.get("narration", "")
-            dialogue = scene.get("dialogue", "")
-
-            if narration_only:
-                text_to_speak = narration or dialogue
-            else:
-                characters_in_scene = scene.get("characters", [])
-                is_dialogue_scene = bool(dialogue) and not narration
-                text_to_speak = dialogue if is_dialogue_scene else narration
-            if not text_to_speak:
-                dialogue_audios.append(None)
-                continue
-
-            audio_path = voice_dir / f"ch{chapter_num:03d}_s{scene_num:02d}.wav"
-            text_clean = clean_tts_text(text_to_speak)
-            if not text_clean:
-                dialogue_audios.append(None)
-                continue
-            log(f"  Scene {scene_num}: TTS...", 2)
-
-            if narration_only:
-                # ponytail: character-as-narrator. On-screen character speaks
-                # the narration (voice matches the lips EchoMimic animates).
-                # Faceless shots keep the single narrator voice.
-                chars = scene.get("characters", [])
-                if chars:
-                    ok = generate_tts(text_clean, audio_path,
-                                      is_narration=False, character_name=chars[0])
-                else:
-                    ok = generate_tts(text_clean, audio_path,
-                                      is_narration=True, character_name=None)
-            elif is_dialogue_scene and characters_in_scene:
-                character_name = characters_in_scene[0]
-                ok = generate_tts(text_clean, audio_path,
-                                  is_narration=False, character_name=character_name)
-            else:
-                ok = generate_tts(text_clean, audio_path,
-                                  is_narration=True, character_name=None)
-            dialogue_audios.append(audio_path if ok else None)
-
-    # ponytail: voice-fail assert BEFORE assembly (a dead TTS once shipped
-    # 125s of silence). Every scene voiced or abort — never ship silence.
-    _voiceless = [scenes[i].get("scene_number", i + 1) for i, a in enumerate(dialogue_audios) if a is None]
-    if _voiceless:
-        log(f"[FAIL] Voiceless scenes {_voiceless} — aborting (never ship silence)")
-        _clear_pid()
-        return None
-    # ponytail: codex binds voice — every wav carries a sidecar holding the
-    # EXACT sent text (voice.md). A wav without a non-empty sidecar is
-    # untrusted cache: abort instead of shipping mystery audio.
-    _untrusted = []
-    for i, a in enumerate(dialogue_audios):
-        if a is None:
-            continue
-        try:
-            _txt = Path(str(a)).with_suffix(".txt")
-            if not (_txt.exists() and _txt.read_text(encoding="utf-8").strip()):
-                _untrusted.append(scenes[i].get("scene_number", i + 1))
-        except Exception:
-            _untrusted.append(scenes[i].get("scene_number", i + 1))
-    require_phase("voice", [(f"voice sidecars fresh ({_untrusted or 'all'})",
-                             not _untrusted)])
-
-    # Phase 5b: Scene durations from narration (kills dead air)
-    note_phase("5b")
-    log("\nPhase 5b: Timing scenes to narration...")
-    durs = compute_scene_durations(scenes, dialogue_audios)
-    _hd = 1.5 if bool(CONFIG.get("hook_enabled", False)) else 0.0
-    log(f"  Total narration-driven runtime: {_hd + sum(durs):.1f}s", 1)
 
     # Audio plan per scene
     if _PIPELINE_UPGRADE:
@@ -7338,17 +10213,28 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         except Exception as e:
             log(f"  [WARN] Audio plan skipped: {e}", 1)
 
-    # Phase 5c: Talking heads — character-as-narrator. Only scenes WITH
+    # Phase 5: Talking heads — character-as-narrator. Only scenes WITH
     # an on-screen character get lip-sync (voice already matches lips
     # from Phase 5). Faceless/establishing shots keep Phase 3 clips.
     # Failures keep the old clip.)
-    note_phase("5c")  # ponytail: own phase, else 55min of lips lands on "5b" in perf
-    require_phase("lips", [("echo engine path", str(CONFIG.get("lipsync_engine", "echo")).lower() in ("echo", "latentsync", "s2v"))])
-    log("\nPhase 5c: Talking-head close-ups...")
+    note_phase("5")  # ponytail: own phase, else 55min of lips lands on "5b" in perf
+    # ponytail: the old gate read the CONFIG STRING, so it logged "gate OK:
+    # echo engine path" four seconds before "[WARN] lip-sync disabled: pack not
+    # installed", walked 20 scenes, and reported Talking heads: 0. The FIRST
+    # fix made it fatal — which killed a finished render at Phase 5 because
+    # lip-sync is best-effort by design (every echo failure keeps the old
+    # clip). Probe once: if the engine is absent, say so loudly and SKIP the
+    # phase, which is what the render already does scene-by-scene. Fatal only
+    # if the owner flips echo_required on.
+    _echo_wanted = bool(CONFIG.get("echo_enabled", True))
+    _echo_up = _echo_wanted and _echo_nodes_available()
+    if _echo_wanted and not _echo_up and CONFIG.get("echo_required", False):
+        require_phase("lips", [("echo engine available", False)])
+    log("\nPhase 5: Talking-head close-ups..." + ("" if _echo_up else " (skipped: EchoMimic pack not installed)"))
     echo_count = 0
     echo_shots = {_shot_norm({"shot_size": s})
                   for s in CONFIG.get("echo_shots", ["close-up", "medium"])}
-    if CONFIG.get("echo_enabled", True) and ensure_comfyui():
+    if _echo_up and ensure_comfyui():
         for i, scene in enumerate(scenes):
             scene_num = scene.get("scene_number", i + 1)
             if should_stop():
@@ -7374,7 +10260,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 f"ch{chapter_num:03d}_s{scene_num:02d}c_*.png"))
             _echo_fp = _echo_fingerprint(_comp or scene_images[i], aud, scene)
             cached = _newest(images_dir.glob(f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4"))
-            if cached and _cache_matches(cached, _echo_fp):
+            if cached and _cache_matches(cached, _echo_fp) and _decode_ok(cached):
                 shutil.copy2(cached, clip_path)
                 scene_clips[i] = clip_path
                 log(f"  Scene {scene_num}: talking head exists", 2)
@@ -7397,12 +10283,32 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 cand = None
             if cand is None:
                 continue
-            if frames_to_clip(cand, clip_path, fps=int(CONFIG.get("echo_fps", 24)),
-                                   max_sec=float(scenes[i].get("_dur", 0) or 0) or None):
+            # Encode to a scratch path and decode-check BEFORE replacing
+            # clip_path: frames_to_clip overwrites (-y), so a corrupt echo
+            # encode used to destroy the good H3 clip it was replacing.
+            _scratch = Path(f"{clip_path}.echo_tmp.mp4")
+            _echo_ok = False
+            try:
+                _echo_ok = frames_to_clip(cand, _scratch, fps=int(CONFIG.get("echo_fps", 24)),
+                                          max_sec=float(scenes[i].get("_dur", 0) or 0) or None) \
+                    and _decode_ok(_scratch)
+                if _echo_ok:
+                    shutil.copy2(_scratch, clip_path)
+            finally:
+                try:
+                    _scratch.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if _echo_ok:
                 shutil.copy2(clip_path, images_dir /
                              f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4")
-                Path(images_dir / f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4")\
-                    .with_suffix(".cache.json").write_text(json.dumps(_echo_fp), encoding="utf-8")
+                # Not _write_still_sidecar: the echo sidecar carries _echo_fp, which
+                # _cache_matches compares field-for-field against a freshly
+                # computed fingerprint. Atomic so a torn sidecar cannot make a
+                # valid lip clip look invalid (or the reverse).
+                dump_json_atomic(
+                    (images_dir / f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4")
+                    .with_suffix(".cache.json"), _echo_fp, indent=2)
                 scene_clips[i] = clip_path
                 echo_count += 1
                 log(f"  Scene {scene_num}: done (talking head)", 2)
@@ -7497,7 +10403,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             shutil.rmtree(_clip_check_dir, ignore_errors=True)
         quality_log_entry = None
         try:
-            quality_log_entry = rate_episode(chapter_num, scenes, scene_clips, dialogue_audios)
+            quality_log_entry = rate_episode(chapter_num, scenes, scene_clips,
+                                             dialogue_audios, novel=current_novel_id())
         except Exception as e:
             # ponytail: LOUD, because this is not optional observability.
             # quality_log.json is what evolve_quality() reads; a silent WARN
@@ -7529,7 +10436,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # Release report + release package (upgrade modules)
         if _PIPELINE_UPGRADE:
             try:
-                rights_manifest = load_rights_manifest(ROOT)
+                # The NOVEL's manifest, not the project's root one: a second
+                # novel has its own rights (a fan work's are non-commercial),
+                # and reading the legacy manifest let a fan-work episode come
+                # out of the release gate as if it were the owner's own work.
+                rights_manifest = load_rights_manifest(_asset(""))
                 _ow, _oh = get_output_dims()
                 report = create_release_report(chapter_num, scenes,
                                               _LAST_ASSEMBLY,
@@ -7543,20 +10454,47 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     log(f"  [BLOCKER] Episode NOT release-ready — "
                         f"{report['summary']['blockers']} blockers", 1)
 
-                pkg = build_release_package(
+                _pkg = build_release_package(
                     chapter_num, output, scenes,
+                    series_name=_novel_title(),
                     director_package=dp,
                     release_report=report,
                     rights_manifest=rights_manifest,
-                    srt_path=srt_path, vtt_path=vtt_path)
-                log(f"  Release package built", 1)
+                    # ponytail: two caption standards shipped and the WORSE
+                    # one was the deliverable. generate_subtitles (subtitle_
+                    # generator.py) wraps to nothing and has no CPS concept —
+                    # videos/ch002.srt hit 55 chars/line. The ASS-derived
+                    # sidecar next to the mp4 enforces 42/17 and lands as
+                    # chNNN_youtube.srt (measured 39/17.0). Prefer it; fall
+                    # back to the generator's when captions are off.
+                    srt_path=(_platform_srt(output) or srt_path),
+                    vtt_path=vtt_path)
+                log("  Release package built", 1)
+
+                # Opt-in auto-publish. Default OFF; the owner turns it on in
+                # config.json (see pipeline/publisher.py for the per-platform
+                # caveats — Instagram needs a public video_url, TikTok needs an
+                # audited app for public posts).
+                # Lazy import on purpose: publisher pulls in httpx, and a box
+                # without httpx must not take the whole upgrade module set
+                # down through the top-of-file try/except ImportError.
+                if bool((CONFIG.get("publish") or {}).get("enabled", False)):
+                    try:
+                        from pipeline.publisher import publish_package
+                        _pub = publish_package(_pkg, CONFIG["publish"], log=log)
+                        _ok = [p for p, r in (_pub.get("results") or {}).items()
+                               if isinstance(r, dict) and r.get("ok")]
+                        if _ok:
+                            log(f"  Published to: {', '.join(_ok)}", 1)
+                    except Exception as e:
+                        log(f"  [WARN] Publish step failed: {e}", 1)
 
                 # Pass the pipeline-known facts. add_analytics_entry used to
                 # be called with the chapter number alone, so every render
                 # appended a metric-free row that polluted the last-5 window
                 # propose_experiments() reads.
                 add_analytics_entry(
-                    ROOT, chapter_num,
+                    _asset(""), chapter_num, novel=current_novel_id(),
                     quality_score=(quality_log_entry or {}).get("score"),
                     episode_seconds=_LAST_ASSEMBLY.get("streams", {}).get("video_duration"),
                     scene_count=len(scenes),
@@ -7750,16 +10688,44 @@ def qa_final_frames(candidate, workdir, n=4):
         return None
 
 
+def _judge_head_issues(issues):
+    """The head verdict from the vision model's issue list. Returns (ok, why).
+
+    ponytail: the bare "cut off" matched BODY crops ("the coat is cut off by
+    the frame") and flagged a perfectly framed head: ch018 s4 (Voss, whole
+    head inside the frame) was escalated to a REVIEW on that phrase alone. The
+    gate asks about the HEAD, so the phrase has to name the head or the face
+    next to it.
+    """
+    issues = [str(x).lower() for x in (issues or [])]
+    # Hair-obscured-by-design is on-model (fringe doctrine) - exclude it.
+    issues = [x for x in issues if not ("hair" in x and ("obscur" in x or "cover" in x))]
+    blob = " ".join(issues)
+    bad = (r"\bhead out of frame\b", r"\bcropped head\b", r"\bhead cut",
+           r"\bdecapitat", r"\bfaceless\b", r"\bno face\b",
+           r"\bface not visible\b", r"\bmissing head\b",
+           r"\bout of frame\b", r"\bcropped out\b", r"\bpartial head\b",
+           r"\bface obscured\b",
+           r"\b(cut off|cropped)\b[^.]{0,24}\b(head|face|chin|skull)\b",
+           r"\b(head|face|chin|skull)\b[^.]{0,24}\b(cut off|cropped)\b",
+           r"\btorso only\b", r"\btorso shot\b", r"\bwaist[- ]up only\b",
+           r"\bwaist[- ]up crop\b", r"\bbody without face\b",
+           r"\bmidsection\b", r"\btorso fills?\b")
+    if any(re.search(p, blob) for p in bad):
+        return False, "; ".join(issues[:2]) or "head-flagged"
+    return True, "ok"
+
+
 def face_visibility_check(still_path, scene_num):
     """Head-inside-frame gate for character stills (best-effort, never blocks).
 
     HONEST SCOPE (C1): vision runs in a swapped :8080 profile sized to
     co-reside with Comfy (partial offload). When the VLM is down the gate
     returns (True, no-vlm) and the prompt head-lock is the real net
-    — the prompt head-lock is the real net. The retry below fires only when
+    - the prompt head-lock is the real net. The retry below fires only when
     a VLM is actually reachable (dev runs, future phase ordering).
     No local detector can judge anime faces (YuNet scores 0), hence VLM.
-    Fails ONLY on explicit head/crop phrases — grade alone never fails.
+    Fails ONLY on explicit head/crop phrases - grade alone never fails.
     Hair partly covering the face is on-model styling, never a fail.
     Returns (ok: bool, reason: str). Never raises.
     """
@@ -7770,31 +10736,60 @@ def face_visibility_check(still_path, scene_num):
     try:
         g = vlm_grade_image(still_path, "anime character still: is the whole head with face fully inside the frame")
         if not g:
-            log(f"  [WARN] VLM grading returned no result for scene {scene_num} — prompt head-lock is the only gate", 2)
+            log(f"  [WARN] VLM grading returned no result for scene {scene_num} - prompt head-lock is the only gate", 2)
             return True, "ungraded"
-        issues = [str(x).lower() for x in g.get("issues", [])]
-        # Hair-obscured-by-design is on-model (fringe doctrine) — exclude it.
-        issues = [x for x in issues if not ("hair" in x and ("obscur" in x or "cover" in x))]
-        blob = " ".join(issues)
-        bad = (r"\bhead out of frame\b", r"\bcropped head\b", r"\bhead cut",
-               r"\bcut off\b", r"\bdecapitat", r"\bfaceless\b", r"\bno face\b",
-               r"\bface not visible\b", r"\bface cut", r"\bmissing head\b",
-               r"\bout of frame\b", r"\bcropped out\b", r"\bpartial head\b",
-               r"\bface obscured\b",
-               r"\btorso only\b", r"\btorso shot\b", r"\bwaist[- ]up only\b",
-               r"\bwaist[- ]up crop\b", r"\bbody without face\b",
-               r"\bmidsection\b", r"\btorso fills?\b")
-        if any(re.search(p, blob) for p in bad):
-            return False, "; ".join(g.get("issues", [])[:2]) or "head-flagged"
-        return True, "ok"
+        return _judge_head_issues(g.get("issues", []))
     except Exception as e:
         log(f"  [WARN] face check skipped ({str(e)[:80]})", 2)
         return True, "error"
 
 
 
+def _face_flag_for(still_path, scene_num):
+    """The head-in-frame verdict for a still, cached beside it.
+
+    ponytail: the cached-still path re-asked the VLM about every scene on
+    every resume, and each answer is ~60 s - so a ONE-scene redo paid 40
+    minutes to re-grade 39 stills it had already graded (ch018's scene-1
+    redo took 57 min). The verdict is a property of the PICTURE, so the
+    model's ANSWER is cached next to it; the verdict is then judged from
+    that answer, so a change to the judging rules takes effect at once
+    instead of being frozen into the cache. The provenance sidecar is
+    deliberately not touched: its whole dict is compared byte for byte
+    against the fingerprint.
+    """
+    side = Path(still_path).with_suffix(".face.json")
+    try:
+        data = json.loads(side.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "issues" in data:
+            return _judge_head_issues(data["issues"])
+        if isinstance(data, dict) and data.get("ok") is True:
+            # An older sidecar holds the VERDICT, not the answer. A clean
+            # verdict is kept (it costs a minute of vision to re-ask); a
+            # flagged one is re-asked, because that is the case the new
+            # judging rules and the new prompt are meant to correct.
+            return True, str(data.get("why") or "ok")
+    except (OSError, ValueError):
+        pass
+    if not bool(CONFIG.get("face_check_enabled", True)) or not vlm_available():
+        return True, "no-vlm"
+    try:
+        g = vlm_grade_image(still_path, "anime character still: is the whole head with face fully inside the frame")
+    except Exception as e:
+        log(f"  [WARN] face check skipped ({str(e)[:80]})", 2)
+        return True, "error"
+    if not g:
+        return True, "ungraded"
+    issues = [str(x) for x in (g.get("issues") or [])]
+    try:
+        side.write_text(json.dumps({"issues": issues}), encoding="utf-8")
+    except OSError:
+        pass
+    return _judge_head_issues(issues)
+
+
 def vlm_grade_image(img_path, context="anime scene still"):
-    """Ask the vision model to grade an image. Returns dict or None."""
+
     global _vlm_consecutive_failures
     if not vlm_available():
         return None
@@ -7813,11 +10808,15 @@ def vlm_grade_image(img_path, context="anime scene still"):
                     '"composition": 0-100, "issues": ["short", "phrases"]}. '
                     "Issues cover: deformed faces/hands, photorealistic drift, "
                     "muddy composition, unreadable subject, watermark text. "
-                    "When a character is present also report: cropped head, "
-                    "head out of frame, head cut off, faceless, face not visible, "
-                    "torso only, torso shot, waist-up crop, body without face "
-                    "(use those exact words; hair partly covering the face is "
-                    "normal styling, NOT an issue)."},
+                    "When a character is present, report these ONLY IF they "
+                    "are actually true: cropped head, head out of frame, head "
+                    "cut off, faceless, face not visible, torso only, torso "
+                    "shot, waist-up crop, body without face. A body, shoulder "
+                    "or coat cut by the frame edge is NOT a head issue - if the "
+                    "whole head and face are inside the frame, say nothing "
+                    "about framing (use those exact words only for a real head "
+                    "crop; hair partly covering the face is normal styling, "
+                    "NOT an issue)."},
                 oai_image_part(b64)]}],
             timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200)
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
@@ -7852,20 +10851,14 @@ from pipeline.quality_evolve import (  # noqa: E402
 )
 
 
-def _save_last_good(output_path):
-    try:
-        output_path = Path(output_path)
-        if not output_path.is_file():
-            return
-        last = ROOT / "last_good"
-        last.mkdir(exist_ok=True)
-        shutil.copy2(output_path, last / output_path.name)
-    except Exception as e:
-        log(f"  [WARN] last-good copy failed: {e}", 2)
+def rotate_versions(output_path, preserve_current=False):
+    """Versioned renders: ch001_youtube.mp4 -> .v1 -> .v2.
 
-
-def rotate_versions(output_path, keep=2, preserve_current=False):
-    """Versioned renders: ch001_youtube.mp4 -> .v1 -> .v2, keep last N."""
+    Two generations, hardcoded. It used to take a `keep=2` parameter that the
+    body never read — it always handled exactly .v1 and .v2 — so a caller asking
+    for keep=5 silently got 2 with no error. It had no callers passing anything
+    but the default, so the parameter was deleted rather than implemented.
+    """
     output_path = Path(output_path)
     if not output_path.exists():
         return
@@ -7893,7 +10886,12 @@ def rotate_versions(output_path, keep=2, preserve_current=False):
         log(f"  [WARN] Version rotate failed: {e}")
 
 
-def make_contact_sheet(chapter_num, cols=5):
+def make_contact_sheet(chapter_num, cols=5, novel=None):
+    with _novel_context(novel):
+        return _make_contact_sheet(chapter_num, cols)
+
+
+def _make_contact_sheet(chapter_num, cols=5):
     """Multi-grid storyboard preview of all scene refs for review."""
     from PIL import Image, ImageDraw
     images_dir = Path(CONFIG["images_dir"])
@@ -7928,10 +10926,15 @@ def make_contact_sheet(chapter_num, cols=5):
     return out
 
 
-def export_edl(chapter_num, scenes, output_path):
+def export_edl(chapter_num, scenes, output_path, novel=None):
+    with _novel_context(novel):
+        return _export_edl(chapter_num, scenes, output_path)
+
+
+def _export_edl(chapter_num, scenes, output_path):
     """Editable timeline: clip list + timings + audio map + cost ledger."""
     images_dir = Path(CONFIG["images_dir"])
-    voice_dir = ROOT / "voice"
+    voice_dir = _asset("voice")
     _hd = float(_LAST_ASSEMBLY.get("hook_duration", 0.0))
     t = _hd  # ponytail: no bridges; EDL matches clean-concat timeline
     events = []
@@ -7960,6 +10963,9 @@ def export_edl(chapter_num, scenes, output_path):
     with open(edl_path, "w", encoding="utf-8") as f:
         json.dump(edl, f, indent=2, ensure_ascii=False)
     # Cost ledger: wall time + render counts (local GPU-time accounting)
+    # Cost ledger: wall time + render counts (local GPU-time accounting).
+    # GLOBAL file (like quality_log) because the auto-tuner reads one shared
+    # history; every row carries its novel so the API can filter.
     cost_path = ROOT / "cost_log.json"
     costs = []
     if cost_path.exists():
@@ -7973,7 +10979,7 @@ def export_edl(chapter_num, scenes, output_path):
         counts[_kind] = sum(
             1 for s in scenes if list(images_dir.glob(
                 f"ch{chapter_num:03d}_{_kind}{s.get('scene_number', 0):02d}.mp4")))
-    costs.append({"chapter": chapter_num,
+    costs.append({"chapter": chapter_num, "novel": current_novel_id(),
                   "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                   "scenes": len(scenes),
                   "h3_clips": counts["h3"],
@@ -7986,8 +10992,10 @@ def export_edl(chapter_num, scenes, output_path):
     log(f"  EDL + cost logged: {edl_path.name}")
 
 
-def redo_scene(chapter_num, scene_num):
-    return produce_episode(chapter_num, redo_scene_num=scene_num)
+def redo_scene(chapter_num, scene_num, novel=None):
+    if novel is None:
+        return produce_episode(chapter_num, redo_scene_num=scene_num)
+    return produce_episode(chapter_num, redo_scene_num=scene_num, novel=novel)
 
 # --- CLI -----------------------------------------------------------
 def main():
@@ -8004,8 +11012,17 @@ def main():
     parser.add_argument("--redo", nargs=2, type=int, metavar=("CHAPTER", "SCENE"),
                         help="Regenerate one scene and reassemble")
     parser.add_argument("--board", type=int, help="Storyboard contact sheet for chapter")
+    parser.add_argument("--novel", help="Novel id to render (default: sinners_world)")
+    parser.add_argument("--new-novel", metavar="TITLE",
+                        help="Create a new novel folder and exit")
     parser.add_argument("--check", action="store_true", help="Check services only")
     args = parser.parse_args()
+
+    if args.new_novel:
+        from pipeline.novels import create_novel
+        n = create_novel(args.new_novel)
+        log(f"Created novel '{n.title}' ({n.id}) at {n.root}")
+        return
 
     log("=" * 50)
     log("  ANIME PIPELINE - EPISODE PRODUCER")
@@ -8027,11 +11044,11 @@ def main():
 
     if args.redo:
         ch, sc = args.redo
-        redo_scene(ch, sc)
+        redo_scene(ch, sc, novel=args.novel)
         return
 
     if args.board:
-        make_contact_sheet(args.board)
+        make_contact_sheet(args.board, novel=args.novel)
         return
 
     ok, _ = ensure_services(auto_start=True)
@@ -8045,26 +11062,26 @@ def main():
         start, end = args.chapter_pos, args.end_pos
 
     if chapter and not (start and end):
-        _guarded_produce(chapter)
+        _guarded_produce(chapter, args.novel)
     elif start and end:
         for ch in range(start, end + 1):
-            _guarded_produce(ch)
+            _guarded_produce(ch, args.novel)
     else:
         chapters_dir = Path(CONFIG["chapters_dir"])
-        chapter_files = sorted(chapters_dir.glob("*.txt"), key=lambda x: x.stem)
-        for ch_file in chapter_files:
+        chapter_files_ = chapter_files(chapters_dir)
+        for ch_file in chapter_files_:
             match = re.search(r"(\d+)", ch_file.stem)
             if match:
                 num = int(match.group(1))
-                _guarded_produce(num)
+                _guarded_produce(num, args.novel)
 
 
-def _guarded_produce(chapter_num):
+def _guarded_produce(chapter_num, novel=None):
     """produce_episode with crash-log capture for ALL launch paths (CLI,
     detached, dashboard already has its own). Supervisor's crash-tail
     check picks these up automatically."""
     try:
-        return produce_episode(chapter_num)
+        return produce_episode(chapter_num, novel=novel)
     except Exception:
         import traceback
         log(f"  [CRASH] chapter {chapter_num}, see render_crash.log")

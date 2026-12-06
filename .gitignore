@@ -9,13 +9,50 @@ videos/
 images/
 voice/
 music/
-# voice_user/ is deliberately TRACKED: the source .m4a and the derived
-# qwen_ref_24k.wav are the live Qwen3-TTS reference (cosy-server/ref.json
-# points at the .wav) and cannot be regenerated. Track the whole dir so a
-# re-recorded ref is never silently untracked.
+# voice_user/ is deliberately TRACKED: it holds the source .m4a recordings.
+# They are the user's own voice and cannot be regenerated.
+#
+# The LIVE reference is cosy-server/ref35.wav, NOT qwen_ref_24k.wav (which was a
+# cut of the pop song "Little Things", kept only as history). ref35.wav is
+# tracked: it is what cosy-server/ref.json points at and what every episode is
+# voiced with, and it cannot be regenerated from the repo. It is a sentence-
+# bounded cut from OneDrive\Documents\Sound recordings\Recording (33).m4a.
+# Recording (35) is cleaner but measurably WORSE as a reference - see the
+# TTS bullets in memory.md.
+#
+# Stale data on disk, not part of the config:
+cosy-server/train_data*/
+cosy-server/variants*/
+cosy-server/_*.wav
+cosy-server/*_restored.wav
+cosy-server/rerank_refs/
+cosy-server/rerank_truth.wav
+cosy-server/rerank/
+cosy-server/hybrid*.json
+cosy-server/_narrator_ref.wav
+cosy-server/hybrid_test.wav
+cosy-server/_verify.wav
+cosy-server/*.orig.py
+cosy-server/_verify.wav
+# Reference-candidate clips and A/B output from the reference-selection tools
+# (sent_refs.py / ab_refs.py). Regenerable from the source recordings.
+cosy-server/ab_refs/
+cosy-server/ab_truth/
+cosy-server/rec*_sent/
+cosy-server/ctrl*_cands/
+# qwen_ref_24k.wav is the old song reference. Deleting it is safe once nothing
+# points at it — check ref.json first.
 characters/pages/
 characters/sheets/
 characters/references/
+characters/voices/
+# Per-novel folders (novels/<slug>/...). The generated media is already
+# ignored by the videos/ images/ voice/ music/ sfx/ dataset/ _temp/ rules
+# above (they match at any depth); these are the ones with a path in them.
+novels/*/characters/pages/
+novels/*/characters/sheets/
+novels/*/characters/references/
+novels/*/characters/voices/
 sfx/
 
 # Python cache
@@ -48,3 +85,10 @@ desktop.ini
 .comfy_launch.json
 _comfy_in/
 _comfy_out/
+cosy-server/narrator_ref.wav
+cosy-server/variants33/direct_val/
+cosy-server/variants33/direct/
+
+# Installer build staging + output (regenerable via installer\make_installer.ps1)
+installer/build/
+dist/

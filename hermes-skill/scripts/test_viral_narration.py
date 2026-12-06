@@ -39,16 +39,18 @@ class ViralNarrationTests(unittest.TestCase):
         self.assertLess(banned, plain)
 
     def test_long_scene_and_missing_rehook_flagged(self):
+        from pipeline.viral_narration import MAX_WORDS
+        # one word over the cap — the pacing warning must fire at the limit,
+        # not at some number a test hardcoded and the code forgot.
+        over = " ".join(["word"] * (MAX_WORDS + 1))
         scenes = _scenes([
             "Can you see it?",
-            "The sky was white and the canals were quiet and still and empty "
-            "and cold and grey and silent and heavy and endless and pale and dim.",
+            over,
             "He walked on.",
         ])
         res = score_narration(scenes)
         by = {(f["scene"], f["check"]): f["severity"] for f in res["findings"]}
-        self.assertEqual(by.get((2, "pacing")), "warning")  # 27 words
-        self.assertEqual(by.get((2, "retention")), "info")  # flat tail
+        self.assertEqual(by.get((2, "pacing")), "warning")
         self.assertNotIn((1, "retention"), by)  # ends on "?" = open loop
         self.assertLess(res["score"], 100)
 
@@ -64,6 +66,26 @@ class ViralNarrationTests(unittest.TestCase):
             "Who was watching him?",
         ]))
         self.assertEqual(res["score"], 100)
+
+    def test_rehook_proxy_is_one_note_and_does_not_price_the_score(self):
+        """The re-hook check is a keyword proxy, so it must not become the score.
+
+        ch020 emitted a "No re-hook at the tail" info on 33 of its 40 lines
+        and each one cost 2 points: the review score came out 31/100 on a
+        script that holds a name back for thirteen scenes. The rate is still
+        reported - as ONE note - but it is no longer priced per scene.
+        """
+        scenes = _scenes([f"The clerk filed the report number {i}."
+                          for i in range(1, 41)])
+        res = score_narration(scenes)
+        retention = [f for f in res["findings"] if f["check"] == "retention"]
+        # scene 0 is the episode-level aggregate; only the final-scene note
+        # may name a scene. The old code named 39 of them.
+        self.assertLessEqual(len([f for f in retention if f["scene"]]), 1,
+                             f"{len(retention)} retention notes for 40 lines")
+        self.assertGreater(res["score"], 60,
+                           "the review score is the re-hook proxy rate in "
+                           "disguise")
 
     def test_readability_flags_hard_text(self):
         grade = fk_grade("The sky was white.")
@@ -88,8 +110,15 @@ class ViralNarrationTests(unittest.TestCase):
         self.assertTrue(any(i.field in ("hook", "retention") for i in result.issues))
 
     def test_prompt_block_has_menu_and_bans(self):
+        from pipeline.viral_narration import MAX_WORDS
         block = viral_prompt_block()
-        for token in ("question", "negation", "BANNED", "Max 25 words"):
+        # The line cap is the viewer's whole information channel: the frame
+        # shows ONE image, so the narration carries the beat. The prompt must
+        # say so, with the measured number, or the model keeps writing
+        # 12-word fragments.
+        for token in ("question", "negation", "BANNED",
+                      "40-70 words",
+                      "voice carries the WHOLE beat"):
             self.assertIn(token, block)
 
     def test_gate_blocks_structural_failure(self):

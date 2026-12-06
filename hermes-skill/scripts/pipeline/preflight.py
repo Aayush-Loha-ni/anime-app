@@ -141,6 +141,16 @@ def check_disk_ram():
         info["disk"] = {"ok": False, "detail": str(e)}
 
     # RAM
+    # ponytail: fail CLOSED, matching the disk branch 20 lines above and
+    # episode_producer.preflight's explicit rule ("not knowing the free space is
+    # not the same as having space"). This used to report ok:True with
+    # "unable to determine", so a broken RAM probe counted as a PASS.
+    #
+    # The wmic fallback it degraded into was dead three ways: `"/ value"` has a
+    # space inside the switch, the parser expects "Key=Value" while `wmic get`
+    # emits a whitespace-aligned table with no '=', and wmic is removed from
+    # modern Windows (verified absent on this machine). Deleted rather than
+    # fixed — psutil is the only supported path.
     try:
         import psutil
         mem = psutil.virtual_memory()
@@ -148,27 +158,10 @@ def check_disk_ram():
         total_gb = mem.total / (1024 ** 3)
         info["ram"] = {"ok": free_gb > 4, "detail": f"{free_gb:.1f}GB available / {total_gb:.1f}GB total"}
     except ImportError:
-        # Fallback: Windows-specific
-        try:
-            result = subprocess.run(
-                ["wmic", "OS", "get", "FreePhysicalMemory,TotalVisibleMemorySize", "/ value"],
-                capture_output=True, text=True, timeout=10
-            )
-            free_kb = total_kb = 0
-            for line in result.stdout.splitlines():
-                if "FreePhysicalMemory" in line and "=" in line:
-                    free_kb = int(line.split("=")[1].strip() or 0)
-                if "TotalVisibleMemorySize" in line and "=" in line:
-                    total_kb = int(line.split("=")[1].strip() or 0)
-            if total_kb:
-                info["ram"] = {
-                    "ok": free_kb > 4 * 1024 * 1024,
-                    "detail": f"{free_kb / (1024**2):.1f}GB available / {total_kb / (1024**2):.1f}GB total"
-                }
-            else:
-                info["ram"] = {"ok": True, "detail": "unable to determine (psutil not installed)"}
-        except Exception:
-            info["ram"] = {"ok": True, "detail": "unable to determine"}
+        info["ram"] = {"ok": False,
+                       "detail": "unknown — install psutil to check RAM"}
+    except Exception as e:
+        info["ram"] = {"ok": False, "detail": f"unknown ({e})"}
 
     # GPU (basic check)
     try:
@@ -245,6 +238,15 @@ def check_issues(root):
         # Fail CLOSED. This used to return ok=True, so a torn issues.json
         # disabled the very gate it feeds. ep.preflight now reports it too.
         return {"ok": False, "detail": f"issues.json unreadable ({e}) — fix or delete it"}
+    # ponytail: also fail CLOSED on the wrong SHAPE. Iterating a dict yields
+    # its KEYS, `isinstance(i, dict)` filtered every one of them out, so
+    # open_crits came back empty and this returned ok=True — one stray '{' at
+    # the top of issues.json silently disarmed the render-blocking gate, eight
+    # lines below the comment saying it must fail closed.
+    if not isinstance(issues, list):
+        return {"ok": False,
+                "detail": (f"issues.json is a {type(issues).__name__}, not a list "
+                           f"— fix its shape or delete it")}
     open_crits = [
         i for i in issues
         if isinstance(i, dict) and i.get("severity") == "critical" and not i.get("resolved")

@@ -1,0 +1,63 @@
+# Anime App — install & first run
+
+This package contains the **code** (creator app + full anime pipeline +
+TTS server). It does **not** contain the AI models — those stay where they
+are installed on the machine and get *connected* in step 3. (The models are
+tens of GB: script LLM GGUF, Qwen-Image stills, MiniMax H3 clips, TTS.)
+
+You need on the machine:
+
+- Windows 10/11, Python 3.11+ (https://www.python.org/downloads/ — tick
+  "Add python.exe to PATH")
+- ffmpeg on PATH (`winget install Gyan.FFmpeg.Shared`)
+- llama.cpp (the `llama-server.exe` build) with a script-model GGUF in
+  `~/llama-server/models/`
+- ComfyUI (Comfy Desktop recommended) with the pipeline's model files
+  (Qwen-Image-2.1 stills, MiniMax H3 Ref2VA video, EchoMimic lip-sync)
+- Optional, for voice: `install.bat --tts` (torch Qwen3-TTS stack, several
+  GB) + your reference clip/transcript in `cosy-server/ref.json`
+  (copy from `ref.json.example`, and put the clip at `cosy-server/ref.wav`
+  — the example's `wav` path is relative to the install root)
+
+## Install
+
+1. Extract the ZIP anywhere (short path, no special chars — e.g.
+   `C:\AnimeApp`), or run Setup.exe.
+2. Run `install.bat` (add `--tts` for the voice stack). It creates `.venv`,
+   installs dependencies, and puts an "Anime App" shortcut on the Desktop.
+3. Run `run_app.bat` → browser opens at http://127.0.0.1:8010/
+4. In the page's **Connect models** panel: **Detect** (fills in your
+   llama/ComfyUI paths), **Apply settings**, then **Start services**.
+   The status pills at the top turn green as each model comes up
+   (cold model loads take 1–4 minutes).
+5. Drop novel chapter `.txt`/`.md` files into `chapters\` (or create a
+   novel from the :8000 dashboard), pick novel + chapter, **Generate**.
+
+Layout after install (same relative structure the pipeline expects):
+
+```
+AnimeApp/
+  anime_app/            creator app (:8010)     <- run_app.bat runs this
+  hermes-skill/scripts/ pipeline engine + dashboard (:8000)
+  cosy-server/          Qwen3-TTS voice server (:5003)
+  rules/                studio rules the script prompts follow
+  chapters/ videos/ …   your novels' working folders (start empty)
+  novels/               per-novel folders (start empty)
+  .venv/                created by install.bat
+```
+
+Notes:
+
+- Settings live in `hermes-skill/scripts/config.json`, generated from
+  `config.template.json` by the wizard (previous file kept as
+  `config.json.bak-animeapp`). Paths use `__HOME__`/`__ROOT__` tokens in
+  the template — never edit the template, use the wizard or the dashboard.
+- LoRA training ships disabled (`lora_training.enabled: false`) because the
+  training venv/tooling is not bundled; per-novel bible tags render fine
+  without it. The :8000 dashboard can re-enable it once ai-toolkit exists.
+- One episode renders at a time (single GPU). The creator app queues jobs;
+  the producer also auto-starts llama/TTS when a render needs them.
+- Everything binds `127.0.0.1` only. No accounts, no telemetry.
+- Uninstalling (Setup.exe) removes the program files and `.venv`, but
+  keeps your working folders and `config.json` in place. Delete the
+  install folder manually to reclaim everything.

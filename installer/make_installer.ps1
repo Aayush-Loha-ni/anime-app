@@ -1,0 +1,156 @@
+<#
+.SYNOPSIS
+  Builds the Anime App portable package (and Setup.exe if Inno Setup exists).
+
+.DESCRIPTION
+  Stages code only -- anime_app + hermes-skill/scripts + rules +
+  cosy-server/server.py + launchers -- into build\staging\AnimeApp, generates
+  hermes-skill/scripts/config.template.json from the live config.json with
+  __HOME__/__ROOT__ tokens (the first-run wizard substitutes them), then
+  zips it to dist\AnimeApp-Portable.zip. With -SetupExe, also compiles
+  installer\AnimeApp.iss when iscc is found (PATH or the standard Inno 6
+  locations); without Inno it warns and still produces the portable ZIP.
+
+  Models are deliberately NOT bundled: they are tens of GB and per-machine.
+  The installed app detects and connects the machine's existing llama.cpp /
+  ComfyUI / GGUFs in its "Connect models" panel.
+#>
+param(
+    [string]$OutDir = "",
+    [string]$Version = "1.0.0",
+    [switch]$SetupExe
+)
+$ErrorActionPreference = 'Stop'
+$Here = $PSScriptRoot
+$Root = Split-Path -Parent $Here
+if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
+$Staging = Join-Path $Here 'build\staging\AnimeApp'
+
+function Copy-Tree($src, $dst, $xd = @(), $xf = @()) {
+    $args = @($src, $dst, '/E', '/NFL', '/NDL', '/NJH', '/NJS')
+    if ($xd.Count) { $args += '/XD'; $args += $xd }
+    if ($xf.Count) { $args += '/XF'; $args += $xf }
+    & robocopy @args | Out-Null
+    if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($src -> $dst, rc=$LASTEXITCODE)" }
+}
+function Set-Prop($obj, $name, $val) {
+    if ($obj.PSObject.Properties.Name -contains $name) { $obj.$name = $val }
+    else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $val }
+}
+function Write-Utf8NoBom($path, $text) {
+    # PS 5.1 Set-Content -Encoding UTF8 writes a BOM, which breaks Python's
+    # json.loads on the file. Write BOM-free explicitly.
+    [IO.File]::WriteAllText($path, $text, [Text.UTF8Encoding]::new($false))
+}
+
+Write-Host "Staging -> $Staging"
+if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $Staging | Out-Null
+
+Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', '*.pyc')
+Copy-Tree (Join-Path $Root 'hermes-skill\scripts') (Join-Path $Staging 'hermes-skill\scripts') `
+    @('__pycache__', '.pytest_cache') @('*.pyc', 'config.json', 'test_*.py', 'gen_heldout.py')
+Copy-Tree (Join-Path $Root 'rules') (Join-Path $Staging 'rules')
+
+New-Item -ItemType Directory -Force -Path (Join-Path $Staging 'cosy-server') | Out-Null
+Copy-Item (Join-Path $Root 'cosy-server\server.py') (Join-Path $Staging 'cosy-server\server.py')
+$refExample = @'
+{
+  "text": "REPLACE_WITH_EXACT_TRANSCRIPT_OF_YOUR_REFERENCE_CLIP",
+  "wav": "cosy-server/ref.wav",
+  "x_vector_only": false,
+  "language": "English",
+  "narrator": { "enabled": false }
+}
+'@
+Write-Utf8NoBom (Join-Path $Staging 'cosy-server\ref.json.example') $refExample
+
+Copy-Item (Join-Path $Root 'comfy_launch.ps1') (Join-Path $Staging 'comfy_launch.ps1')
+Copy-Item (Join-Path $Root 'app.config') (Join-Path $Staging 'app.config') -ErrorAction SilentlyContinue
+foreach ($f in 'install.bat', 'run_app.bat', 'requirements.txt', 'requirements-tts.txt', 'README-INSTALL.md') {
+    Copy-Item (Join-Path $Here $f) (Join-Path $Staging $f)
+}
+
+# --- config.template.json from the live config, machine paths tokenized ---
+$cfg = Get-Content (Join-Path $Root 'hermes-skill\scripts\config.json') -Raw | ConvertFrom-Json
+# Tokenize THIS build machine's profile prefix ($env:USERPROFILE), not a
+# hard-coded username: building from any other account must produce the
+# same template instead of leaking that machine's absolute paths.
+$HomePrefix = $env:USERPROFILE
+function HomeToken($s) {
+    if (-not $s) { return $s }
+    $out = [string]$s
+    if ($HomePrefix) {
+        $out = $out -replace [regex]::Escape($HomePrefix + '\'), '__HOME__\'
+        $out = $out -replace [regex]::Escape(($HomePrefix -replace '\\', '/') + '/'), '__HOME__/'
+    }
+    # Any other C:\Users\<name>\ prefix (e.g. the committed config.json was
+    # written on the dev machine; CI builds as a different user): tokenize
+    # generically so the template never embeds a build machine's username.
+    $out = $out -replace '(?i)[A-Z]:\\Users\\[^\\]+\\', '__HOME__\'
+    $out = $out -replace '(?i)[A-Z]:/Users/[^/]+/', '__HOME__/'
+    return $out
+}
+foreach ($k in 'llm_gguf', 'llm_exe', 'llm_vlm_gguf', 'llm_vlm_mmproj',
+               'comfyui_input', 'comfyui_output') {
+    if ($cfg.PSObject.Properties.Name -contains $k) { $cfg.$k = HomeToken $cfg.$k }
+}
+Set-Prop $cfg 'comfyui_output_fallback' '__HOME__\AppData\Local\Comfy-Desktop\ComfyUI-Shared\output'
+Set-Prop $cfg 'comfy_exe' '__HOME__\AppData\Local\Programs\Comfy Desktop\Comfy Desktop.exe'
+Set-Prop $cfg 'output_dir' '__ROOT__\videos'
+Set-Prop $cfg 'chapters_dir' '__ROOT__\chapters'
+Set-Prop $cfg 'images_dir' '__ROOT__\images'
+Set-Prop $cfg 'scenes_dir' '__ROOT__\scenes'
+Set-Prop $cfg 'characters_file' '__ROOT__\characters\characters.json'
+Set-Prop $cfg 'music_dir' '__ROOT__\music'
+Set-Prop $cfg 'sfx_dir' '__ROOT__\sfx'
+$lt = $cfg.lora_training
+if ($lt) {
+    $lt.enabled = $false
+    $lt.python = '__ROOT__\.venv\Scripts\python.exe'
+    $lt.aitk_dir = '__ROOT__\_training\ai-toolkit'
+    $lt.config_dir = '__ROOT__\_training\aitk_configs'
+    $lt.output_dir = '__ROOT__\_training\output'
+    $lt.model = HomeToken $lt.model
+    $lt.extras = HomeToken $lt.extras
+}
+Set-Prop $cfg 'auto_tune' ([PSCustomObject]@{ image_steps = 25 })
+Write-Utf8NoBom (Join-Path $Staging 'hermes-skill\scripts\config.template.json') `
+    ($cfg | ConvertTo-Json -Depth 12)
+
+# --- empty working layout (legacy novel at root + novels registry) ---
+foreach ($d in 'chapters', 'videos', 'scenes', 'images', 'voice',
+               'characters', 'music', 'sfx', 'novels') {
+    New-Item -ItemType Directory -Force -Path (Join-Path $Staging $d) | Out-Null
+    # Compress-Archive drops empty directories from the ZIP; a .keep
+    # placeholder preserves the layout (apply() would recreate them too).
+    # Safe extensions: chapter listing globs only *.txt/*.md.
+    Write-Utf8NoBom (Join-Path $Staging "$d\.keep") ""
+}
+Write-Utf8NoBom (Join-Path $Staging 'novels\index.json') '{"version": 1, "novels": []}'
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+$zip = Join-Path $OutDir 'AnimeApp-Portable.zip'
+if (Test-Path $zip) { Remove-Item $zip }
+Compress-Archive -Path (Join-Path $Staging '*') -DestinationPath $zip
+$mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+Write-Host "Portable package: $zip ($mb MB)"
+
+if ($SetupExe) {
+    $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+    if (-not $iscc) {
+        foreach ($cand in 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+                          'C:\Program Files\Inno Setup 6\ISCC.exe') {
+            if (Test-Path $cand) { $iscc = $cand; break }
+        }
+    }
+    if ($iscc) {
+        & $iscc (Join-Path $Here 'AnimeApp.iss') "/DSourceDir=$Staging" "/DOutDir=$OutDir" "/DAppVersion=$Version"
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (rc=$LASTEXITCODE)" }
+        Write-Host "Setup.exe built in $OutDir"
+    } else {
+        Write-Warning "iscc (Inno Setup 6) not found -- skipped Setup.exe. Install Inno Setup, then re-run with -SetupExe. The portable ZIP above is complete."
+    }
+}
+Write-Host "Done. Staging left at $Staging for inspection."

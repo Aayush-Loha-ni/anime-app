@@ -11,20 +11,30 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+
+# json_util is stdlib-only (no pipeline.* imports), so this cannot cycle.
+from json_util import FileLock, dump_json_atomic
 
 logger = logging.getLogger(__name__)
 
 _LOCK = threading.Lock()
 
 
+# Tests point the bucket at a temp file by assigning this; None = the real one.
+_FILE_OVERRIDE = None
+
+
 def _file() -> Path:
-    try:
-        return Path(__file__).parent.parent.parent.parent / "tokens.json"
-    except Exception:
-        return Path("tokens.json")
+    # ponytail: the try/except could never fire — Path(...) and .parent do not
+    # raise — and the fallback returned a CWD-relative path, which is a WORSE
+    # outcome than the primary (it would silently write a second, unrelated
+    # tokens.json). A str is accepted so a caller can override it with one.
+    if _FILE_OVERRIDE:
+        return Path(_FILE_OVERRIDE)
+    return Path(__file__).parent.parent.parent.parent / "tokens.json"
 
 
 def _load() -> dict:
@@ -40,23 +50,16 @@ def _load() -> dict:
 
 
 def _save(data: dict) -> None:
+    """Persist the balance. RAISES if the write did not land.
+
+    ponytail: this used to catch the failure and only log it, so spend()
+    returned (True, decremented_balance) while the file on disk still held the
+    OLD balance — a token charged and never recorded. Verified: spend(4)
+    returned (True, 6) with 10 still on disk. Silent loss is worse than a
+    failed request, because the caller has already been told it succeeded.
+    """
     p = _file()
-    # ponytail: unique temp name — a fixed ".tmp" collides when the
-    # dashboard, a render and the supervisor all write at once.
-    # os.replace() overwrites by definition, so the old
-    # `except FileExistsError: unlink; replace` was unreachable AND
-    # booby-trapped: had it ever fired it would have deleted
-    # tokens.json, and the next _load() returns balance 0.
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    try:
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        os.replace(tmp, p)
-    except Exception as e:
-        logger.warning("Token save failed: %s", e)
-        try:
-            tmp.unlink()
-        except Exception:
-            pass
+    dump_json_atomic(p, data, indent=2)
 
 
 def enabled() -> bool:
@@ -71,9 +74,38 @@ def balance() -> int:
         return 0
 
 
+def _process_lock():
+    """Cross-process advisory lock over tokens.json.
+
+    ponytail: _LOCK is a threading.Lock, so it protects nothing between the
+    dashboard, the render CLI and the supervisor — three separate processes
+    that all read-modify-write this file. Two of them could read balance=1,
+    both pass the `bal < n` check, both write, and one spend vanishes.
+
+    An exclusive byte-range lock on a sidecar file is the stdlib answer on both
+    platforms (msvcrt.locking on Windows, fcntl.flock on POSIX) and needs no
+    new dependency. msvcrt is the same primitive this repo already uses for the
+    render lock in episode_producer._render_ownership.
+
+    with_name, not with_suffix: with_suffix REPLACES the last suffix, so a
+    config-ish name like "tokens.prod.json" would become "tokens.prod.lock"
+    only by luck, and a dotted name with no extension loses it. Appending is
+    unambiguous. Path() first because _file() may hand back a str.
+    """
+    return FileLock(Path(_file()).with_name(Path(_file()).name + ".lock"))
+
+
+@contextmanager
+def _locked_update():
+    """Hold the process lock across a load/modify/save cycle."""
+    with _LOCK:            # threads within this process
+        with _process_lock():   # other processes
+            yield
+
+
 def grant(n: int, reason: str = "") -> int:
     """Add n tokens. Returns new balance."""
-    with _LOCK:
+    with _locked_update():
         data = _load()
         data["balance"] = max(0, int(data.get("balance", 0)) + max(0, int(n)))
         if reason:
@@ -83,12 +115,16 @@ def grant(n: int, reason: str = "") -> int:
 
 
 def spend(n: int) -> tuple[bool, int]:
-    """Spend n tokens. No-op success when disabled. Returns (ok, balance)."""
+    """Spend n tokens. No-op success when disabled. Returns (ok, balance).
+
+    Raises if the balance could not be persisted — see _save. The caller must
+    NOT treat a failed write as a successful charge.
+    """
     from pipeline import config as _cfg
     if not _cfg.tokens_enabled():
         return True, balance()
     n = max(0, int(n))
-    with _LOCK:
+    with _locked_update():
         data = _load()
         bal = int(data.get("balance", 0))
         if bal < n:

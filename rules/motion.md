@@ -40,13 +40,15 @@ builder now matches it.
 - Frame counts must satisfy `(F-5) % 17 == 0` (124/243). Off-grid values are
   snapped rather than rejected mid-render.
 
-## Gate (current map, ch1-calibrated)
+## Gate (2026-11-13: EVERY scene gets H3)
 
-- **H3:** wide / extreme-wide / establishing + motion close-ups per
-  `is_motion_scene` (ch1: s2, 5, 6, 8, 9, 15, 17, 19, 21, 22, 25).
-  `type: action` is EXCLUDED from gating (model labels all scenes
-  action); substring keywords alone matched 25/25 → 6h phase.
-- **Cinematic** (parallax → zoompan fallback): everything else.
+- **H3: every scene.** The old gate sent the scenes without a motion keyword
+  (usually the quiet ones) to a camera-move-over-the-still, which reads as
+  "a frame with effects on it". The user's rule is absolute: a clip must show
+  real movement — characters or background — or it does not ship. If H3 cannot
+  produce a clip in 3 attempts, the render raises instead of falling back to a
+  still-pan. The `type: action` exclusion and `is_motion_scene` are gone with
+  the gate (there is nothing to gate).
 - P2: per-scene `h3_steps` override for quality A/B;
   `motion_prompt_extend: true` tries text-LLM 4-part expansion, falls
   back verbatim when the LLM server is down.

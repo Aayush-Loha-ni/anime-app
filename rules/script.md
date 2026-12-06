@@ -38,9 +38,15 @@ OAI chat completions). Replaced `Qwen3-14B-abliterated` 2026-09-28.
 ## LLM Directives (injected into every script prompt)
 
 - Scene 1 opens with a SHOCKING hook (curiosity, danger, mystery). Never slow.
-- Each scene: 1 narration (under 20 words, SIMPLE everyday language) OR 1 dialogue.
+- Each scene: 1 narration OR 1 dialogue. A narration should run 40-70 words
+  when the beat supplies it — the frame shows ONE image, so the narration is
+  the viewer's channel for the whole beat. Measured gap this closed
+  (2026-11-13): at ~14 words/line a 1021-word chapter reached the viewer at
+  ~30%; 70% of its information was dropped by the word caps. Carry the facts,
+  in full — a one-line summary of a beat the chapter spends sentences on is
+  information thrown away. SIMPLE everyday language.
 - Bedtime-storyteller energy, viral-optimized: hook in first 5 seconds,
-  short plain sentences, one idea per scene, talk TO the viewer sometimes,
+  short plain sentences, one BEAT per scene, talk TO the viewer sometimes,
   concrete picturable things, re-hook every scene.
 - ≥20% establishing WORLD shots (white-sky city, canals, fog, exteriors),
   SPREAD through first/middle/final quarter — never clustered.
@@ -73,6 +79,19 @@ OAI chat completions). Replaced `Qwen3-14B-abliterated` 2026-09-28.
 
 ## Verified Guards (all in code — do not weaken)
 
+0. **THE EPISODE'S LENGTH FOLLOWS THE CHAPTER (2026-11-13).** `scene_target_count`
+   asks for ~280 chars/scene — a complete adaptation, a scene per beat — and
+   the ONLY ceiling is physical: `_script_answer_budget()` = what the LLM's
+   answer fits in `llm_ctx` beside the prompt and the chapter, with the
+   request's `max_tokens` CLAMPED to it (asking for more than fits is a hard
+   server error, not a short answer). `llm_script_max_tokens` is a CAP, not
+   the ask. A hard scene cap (the old 40) and a "lean / compress hard"
+   prompt were what turned a chapter into a RECAP — a 6000-char LOTM chapter
+   became 10 scenes. The essential-beat test stays: if skipping a beat makes
+   a LATER scene stop making sense, it stays. To lift the ctx-bound ceiling,
+   raise `llm_ctx` (the KV cache is system RAM, ~1.1 GiB per 32k tokens).
+   A cached script is reused when it has at least half the target scenes, so
+   a chapter that must GROW needs its `scenes/chNNN.json` deleted.
 1. **Count guard:** fewer than max(3, target/2) scenes → retry with new
    seed (2026-09-11: Qwen3 collapses from-zero gens to a single `{...}`).
 2. **Degenerate guard:** <50% unique lines → reject.

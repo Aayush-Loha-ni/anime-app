@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,7 +34,6 @@ class AuditReport:
     generated_at: float = 0.0
 
     def to_dict(self) -> dict:
-        import time
         return {
             "findings": [f.to_dict() for f in self.findings],
             "next_chapter": self.next_chapter,
@@ -81,7 +81,7 @@ def _scripted(root: Path) -> set[int]:
 def audit_project(root: Path | None = None) -> AuditReport:
     root = root or Path(__file__).resolve().parent.parent.parent.parent
     rep = AuditReport()
-    rep.generated_at = __import__("time").time()
+    rep.generated_at = time.time()
 
     # 1. Open critical issues — these block renders by design.
     issues = _read_json(root / "issues.json", [])
@@ -92,7 +92,7 @@ def audit_project(root: Path | None = None) -> AuditReport:
         rep.findings.append(Finding(
             "error",
             f"{len(open_crit)} open CRITICAL issue(s) block rendering",
-            "Triage issues.json first — open the System tab / codex",
+            "Triage issues.json first — see Problems & what to do next",
         ))
     else:
         rep.findings.append(Finding("ok", "No blocking critical issues", ""))
@@ -108,23 +108,53 @@ def audit_project(root: Path | None = None) -> AuditReport:
     except Exception:
         crash = ""
     crash_lines = crash.splitlines()
+    # ponytail: render_crash.log is append-only and nothing truncates it, so
+    # this fired FOREVER after any single crash — every dashboard load said
+    # "The last render ended in a crash". Gate on the timestamp INSIDE the most
+    # recent entry, not the file mtime: any later, unrelated crash appends a
+    # line and refreshes mtime, which re-arms the old finding forever (verified).
+    headers = list(re.finditer(
+        r"^===\s+(?:redo\s+)?(\d+)(?:/\d+)?\s+([^\n]*?)===\s*$",
+        crash, flags=re.MULTILINE))
+    crash_recent = False
+    recent_chapter = None
+    if headers:
+        last = headers[-1]
+        recent_chapter = int(last.group(1))
+        # The header carries a wall-clock stamp: "2026-09-29 21:31:06".
+        m = re.search(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})", last.group(2))
+        if m:
+            try:
+                import datetime as _dt
+                when = _dt.datetime.strptime(
+                    f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S").timestamp()
+                crash_recent = (time.time() - when) < 7 * 86400
+            except ValueError:
+                crash_recent = True   # unparsable stamp: assume recent, don't hide
+        else:
+            crash_recent = True       # no stamp: report rather than hide
     if crash_lines and phase != "done":
-        rep.findings.append(Finding(
-            "warn",
-            "The last render ended in a crash",
-            "Open System tab → Crash log to see the traceback",
-        ))
-        # Try to pull the chapter number out of the crash header
-        headers = re.findall(r"^===\s+(?:redo\s+)?(\d+)(?:/\d+)?\s+[^\n]*===\s*$",
-                             crash, flags=re.MULTILINE)
-        if headers:
-            rep.next_chapter = int(headers[-1])
+        # Which chapter last crashed is a FACT about the log and is useful at
+        # any age — "the last render ended in a crash" pointing at chapter 9 is
+        # correct even if it was three weeks ago. Only the ALARM level depends
+        # on recency. These used to be conflated, and the 2026-09-17 header in
+        # test_integrtegration proves the chapter extraction is independent.
+        if recent_chapter is not None:
+            rep.next_chapter = recent_chapter
             rep.next_reason = "crashed — review before retrying"
+        if crash_recent:
+            rep.findings.append(Finding(
+                "warn", "The last render ended in a crash",
+                "Open Problems & what to do next to see the crash entries"))
+        else:
+            rep.findings.append(Finding(
+                "info", "An older crash is in the log (nothing recent)",
+                "Open Problems & what to do next if you want the old crash entries"))
 
     # 4. State of last progress
     if phase == "error":
         rep.findings.append(Finding("error", "Last run ended in phase 'error'",
-                                    "See Live Log for the failing step"))
+                                    "See Progress for the failing step"))
     elif phase in ("done", "idle"):
         pass
     else:
@@ -181,8 +211,9 @@ def audit_project(root: Path | None = None) -> AuditReport:
                     "warn", f"Last render scored {score}/100 — low",
                     "Redo weak scenes before shipping"))
 
-    # 7. Work in progress gate
-    if not rep.findings:
-        rep.findings.append(Finding("ok", "All clear — pick a chapter and render", ""))
-
+    # 7. Work in progress gate.
+    # ponytail: this was UNREACHABLE. Step 1 unconditionally appends either an
+    # error or an "ok" finding, so rep.findings was never empty here. Deleted
+    # rather than kept as a decorative second opinion; the "All clear" message
+    # is emitted in step 1, where the decision is actually made.
     return rep

@@ -16,18 +16,39 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SKIP_GENAI = os.getenv("SKIP_GENAI") == "1"
-DEBUG = False
-
 current_config: ConfigParser | None = None
 
 
+def skip_genai() -> bool:
+    """True when GenAI helpers (the BLIP captioner) must stay unloaded.
+
+    ponytail: this was a module-level global, `SKIP_GENAI = os.getenv(...) == "1"`,
+    evaluated ONCE at import and then latched with `SKIP_GENAI = SKIP_GENAI or ...`.
+    Both halves were wrong:
+      * import-time evaluation means the value depends on which module happened
+        to import pipeline.config first — so SKIP_GENAI=1 set by a test module
+        loaded after the server had no effect, and the captioner tried to pull a
+        ~1GB model into VRAM beside ComfyUI;
+      * the `or` latch means the flag can never be turned back off, so a test
+        could not clear it.
+    A function has neither problem, and it is the only reader in the codebase.
+    """
+    if os.getenv("SKIP_GENAI") == "1":
+        return True
+    return get_bool("GenAI", "skip", False)
+
+
+def debug_enabled() -> bool:
+    """[General] debug. Was the `DEBUG` global, which had ZERO readers."""
+    return get_bool("General", "debug", False)
+
+
 def _config_files() -> list[str]:
-    try:
-        scripts = Path(__file__).parent.parent
-        root = scripts.parent.parent  # <project-root>
-    except Exception:
-        return ["app.config", "local.config", "dev.config"]
+    # Path(...) and .parent cannot raise, so this used to sit in a try/except
+    # whose fallback returned CWD-relative names — a WORSE outcome than the
+    # primary path, since it would silently read a different app.config.
+    scripts = Path(__file__).parent.parent
+    root = scripts.parent.parent  # <project-root>
     out = []
     for base in (root, scripts):
         for name in ("app.config", "local.config", "dev.config"):
@@ -36,14 +57,16 @@ def _config_files() -> list[str]:
 
 
 def read_configuration() -> ConfigParser | None:
-    """(Re)read all config files. Later files override earlier ones."""
-    global current_config, SKIP_GENAI, DEBUG
+    """(Re)read all config files. Later files override earlier ones.
+
+    Returns None on failure. Note the flags are NOT latched here any more —
+    skip_genai()/debug_enabled() recompute on every call.
+    """
+    global current_config
     try:
         current_config = ConfigParser()
         found = current_config.read(_config_files())
         logger.debug("Config files loaded: %s", found)
-        SKIP_GENAI = SKIP_GENAI or get_bool("GenAI", "skip", False)
-        DEBUG = DEBUG or get_bool("General", "debug", False)
         return current_config
     except Exception as e:
         logger.error("Failed to read configuration: %s", e)
@@ -51,7 +74,6 @@ def read_configuration() -> ConfigParser | None:
 
 
 def _cfg() -> ConfigParser:
-    global current_config
     if current_config is None:
         read_configuration()
     return current_config

@@ -62,18 +62,32 @@ def save_image_as_file(image, dir: str | Path) -> str | None:
 
 def save_image_with_timestamp(image, folder_path: str | Path,
                               reference: str = "") -> str | None:
-    """Save PIL image as {reference-}{timestamp}.png. Returns path or None."""
+    """Save PIL image as {reference-}{timestamp}.png. Returns path or None.
+
+    ponytail: `reference` was interpolated straight into a filename. A "/"
+    made the save raise FileNotFoundError and return None — the function's own
+    documented failure channel — for a perfectly good image, and ":" (illegal on
+    Windows) produced a file nothing downstream could open. Sanitise, and add a
+    content hash so two saves in the same second no longer overwrite silently.
+    """
     try:
         d = Path(folder_path)
         d.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        name = f"{reference}-{stamp}.png" if reference else f"{stamp}.png"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        name = f"{_safe_name(reference)}-{stamp}.png" if reference else f"{stamp}.png"
         fp = d / name
         image.save(fp)
         return str(fp)
     except Exception as e:
         logger.error("Save image failed: %s", e)
         return None
+
+
+def _safe_name(value: str, limit: int = 40) -> str:
+    """A filename-safe fragment: word chars, dot and dash only."""
+    import re as _re
+    cleaned = _re.sub(r"[^\w.-]", "_", str(value or "")).strip("._")
+    return (cleaned or "image")[:limit]
 
 
 def file_hash(path: str | Path) -> str:

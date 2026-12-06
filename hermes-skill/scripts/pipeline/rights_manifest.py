@@ -15,7 +15,10 @@ import re
 import time
 from pathlib import Path
 
-from pipeline.schemas import validate_rights_manifest, RIGHTS_ENTRY
+from pipeline.schemas import RIGHTS_ENTRY
+
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
 
 
 def _file_hash(path):
@@ -31,33 +34,33 @@ def _file_hash(path):
 
 
 def load_rights_manifest(root):
-    """Load rights_manifest.json from project root. Returns dict."""
+    """Load rights_manifest.json from project root. Returns dict.
+
+    Fail CLOSED at the load boundary: a payload that is not a dict (a stray
+    `[`, a torn write, a hand-edit gone wrong) used to be returned verbatim and
+    every caller then died on `.get(...)` — turning one typo into a 500 from
+    /api/readiness and a crash from the preflight rights gate. Callers already
+    handle an empty manifest, so hand them one.
+    """
     p = Path(root) / "rights_manifest.json"
     if not p.exists():
         return _empty_manifest()
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return _empty_manifest()
+    return data if isinstance(data, dict) else _empty_manifest()
 
 
 def save_rights_manifest(manifest, root):
     """Save rights_manifest.json atomically."""
-    import os
     p = Path(root) / "rights_manifest.json"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    # ponytail: unique temp name. A fixed ".tmp" collides when the dashboard
-    # and a render both write (they are separate processes).
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2, ensure_ascii=False)
-        os.replace(str(tmp), str(p))
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    # Shared writer: fsync + bounded replace retry + a RAISE if the swap never
+    # lands. The hand-rolled version here used a fixed-name temp and no fsync,
+    # and `load_rights_manifest` returns the parsed payload unchecked — so a
+    # torn write took the rights gate down with it.
+    dump_json_atomic(p, manifest, indent=2, ensure_ascii=False)
+    return p
 
 
 def _empty_manifest():
@@ -243,68 +246,102 @@ def _commercial_status(value):
     return False, cu or "missing"
 
 
-def preflight_rights_gate(manifest):
+# A fan work of someone else's novel: the owner may make it for personal use,
+# but it is NOT cleared for publication or monetisation. It is a first-class
+# state rather than a lie: recording it as "yes" would assert rights the
+# owner does not hold, and recording it as "unknown" would block the render
+# the owner is entitled to make.
+NON_COMMERCIAL_VALUES = ("non-commercial", "noncommercial", "non_commercial",
+                          "fan", "fan-work", "fan work", "fanfic",
+                          "personal", "personal-use", "personal use", "non-profit")
+
+
+def _is_non_commercial(value):
+    cu = str(value or "").strip().lower()
+    return cu in NON_COMMERCIAL_VALUES or cu.startswith("non-commercial")
+
+
+def preflight_rights_gate(manifest, for_publish=False):
     """Check all rights entries. Returns (ok, blockers, warnings).
 
     Fail-closed: unknown / pending / missing commercial_use blocks release.
+
+    `for_publish=True` is the RELEASE gate: nothing non-commercial passes it,
+    so a fan work can be rendered but its release report stays blocked and
+    the publisher refuses it. `for_publish=False` is the RENDER gate, where a
+    confirmed non-commercial entry is allowed with a loud warning.
     """
     blockers = []
     warnings = []
+
+    def _commercial_block(label, value):
+        """One place: 'not commercially cleared' means different things for a
+        render and for a publish."""
+        allowed, status = _commercial_status(value)
+        if allowed:
+            return
+        if _is_non_commercial(value):
+            if for_publish:
+                blockers.append(f"BLOCKER: {label} is recorded as non-commercial "
+                                f"('{status}') - it cannot be published or monetised")
+            else:
+                warnings.append(f"WARNING: {label} is recorded as non-commercial "
+                                f"('{status}') - personal use only, never publish")
+            return
+        blockers.append(f"BLOCKER: {label} commercial use '{status}' is not cleared")
 
     # Check novel rights
     novel = manifest.get("novel_adaptation_rights", {}) if isinstance(manifest, dict) else {}
     if not novel.get("owner_confirmation", False):
         blockers.append("BLOCKER: novel adaptation rights not confirmed by owner")
-    allowed, status = _commercial_status(novel.get("commercial_use", ""))
-    if not allowed:
-        blockers.append(f"BLOCKER: novel commercial use '{status}' is not cleared")
+    _commercial_block("novel", novel.get("commercial_use", ""))
 
     # Check voice rights
     voice = manifest.get("voice", {}) if isinstance(manifest, dict) else {}
     if voice:
         if not voice.get("owner_confirmation", False):
             blockers.append("BLOCKER: narrator voice consent not confirmed by owner")
-        allowed, status = _commercial_status(voice.get("commercial_use", ""))
-        if not allowed:
-            blockers.append(f"BLOCKER: voice commercial use '{status}' is not cleared")
+        _commercial_block("voice", voice.get("commercial_use", ""))
+
+    # ponytail: one shape guard for all six category loops. The old code guarded
+    # the CONTAINER with `manifest.get(cat, []) if isinstance(manifest, dict)`
+    # and then did `row.get(...)` on each element — so a hand-edited manifest
+    # with one string in `music` raised AttributeError and turned the release
+    # gate into a 500 from /api/readiness. Verified. The conditional also read
+    # as though it guarded the loop variable, which it never did.
+    def _rows(category):
+        rows = manifest.get(category, []) if isinstance(manifest, dict) else []
+        if not isinstance(rows, list):
+            rows = []
+        return [r for r in rows if isinstance(r, dict)]
 
     # Check model categories
     for category in ("image_models", "video_models", "llm_models", "vlm_models"):
-        for model in manifest.get(category, []) if isinstance(manifest, dict) else []:
-            allowed, status = _commercial_status(model.get("commercial_use", ""))
-            if not allowed:
-                blockers.append(f"BLOCKER: {category} '{model.get('asset_id', '?')}' "
-                                f"commercial use: {status}")
+        for model in _rows(category):
+            _commercial_block(f"{category} '{model.get('asset_id', '?')}'",
+                              model.get("commercial_use", ""))
 
     # Check LoRAs
-    for lora in manifest.get("loras", []) if isinstance(manifest, dict) else []:
-        allowed, status = _commercial_status(lora.get("commercial_use", ""))
-        if not allowed:
-            blockers.append(f"BLOCKER: LoRA '{lora.get('asset_id', '?')}' "
-                            f"commercial use: {status}")
+    for lora in _rows("loras"):
+        _commercial_block(f"LoRA '{lora.get('asset_id', '?')}'",
+                          lora.get("commercial_use", ""))
 
     # Check audio
     for category in ("music", "sfx"):
-        for audio in manifest.get(category, []) if isinstance(manifest, dict) else []:
-            allowed, status = _commercial_status(audio.get("commercial_use", ""))
-            if not allowed:
-                blockers.append(f"BLOCKER: {category} '{audio.get('asset_id', '?')}' "
-                                f"commercial use: {status}")
+        for audio in _rows(category):
+            _commercial_block(f"{category} '{audio.get('asset_id', '?')}'",
+                              audio.get("commercial_use", ""))
 
     # Check character references
-    for ref in manifest.get("character_references", []) if isinstance(manifest, dict) else []:
-        allowed, status = _commercial_status(ref.get("commercial_use", ""))
-        if not allowed:
-            blockers.append(f"BLOCKER: character ref '{ref.get('asset_id', '?')}' "
-                            f"commercial use: {status}")
+    for ref in _rows("character_references"):
+        _commercial_block(f"character ref '{ref.get('asset_id', '?')}'",
+                          ref.get("commercial_use", ""))
 
     # Check general entries
-    for entry in manifest.get("entries", []) if isinstance(manifest, dict) else []:
-        allowed, status = _commercial_status(entry.get("commercial_use", ""))
-        if not allowed:
-            blockers.append(f"BLOCKER: asset '{entry.get('asset_id', '?')}' "
-                            f"commercial use: {status}")
-        elif not entry.get("local_path_or_hash"):
+    for entry in _rows("entries"):
+        _commercial_block(f"asset '{entry.get('asset_id', '?')}'",
+                          entry.get("commercial_use", ""))
+        if not entry.get("local_path_or_hash"):
             warnings.append(f"WARNING: asset '{entry.get('asset_id', '?')}' "
                             f"missing hash/path")
 
@@ -422,19 +459,9 @@ def populate_initial_manifest(root, config):
                           "unknown", str(mp3),
                           "Music asset; license needs verification")
 
-    # Character references
-    characters_dir = Path(root) / "characters"
-    sheets_dir = characters_dir / "sheets"
-    if sheets_dir.exists():
-        for sheet in sheets_dir.glob("*_sheet.png"):
-            char_id = sheet.stem.replace("_sheet", "")
-            # Fail-closed default: a sheet dropped in this folder is not
-            # self-evidently owner-created. "unknown" forces a human to
-            # confirm; the old hardcoded "yes" auto-cleared commercial use
-            # for any stray file in the directory.
-            add_character_reference(manifest, char_id, "local",
-                                  "unknown", "unknown", str(sheet),
-                                  f"Character sheet for {char_id} — confirm ownership")
+    # Character references: there is no per-character image folder any more
+    # (the model sheets are gone), so a character is recorded by hand with
+    # add_character_reference() when its design is first used.
 
     # LoRAs
     loras_dir = Path(root) / "loras"
@@ -462,8 +489,6 @@ def derive_manifest_from_production(root, edl, sidecars):
     used_assets = set()
     used_models = set()
     used_loras = set()
-    used_music = set()
-    used_sfx = set()
 
     if isinstance(edl, dict):
         for scene in edl.get("scenes", []):

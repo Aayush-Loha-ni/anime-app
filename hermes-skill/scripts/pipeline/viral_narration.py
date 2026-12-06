@@ -37,7 +37,16 @@ CURIOSITY_CUES = (
 )
 FORWARD_TAILS = ("...", "?", "!")
 FORWARD_WORDS = ("then", "next", "but", "until", "when", "suddenly")
-MAX_WORDS = 25  # one breath of narration per scene
+# ponytail: was 25 ("one breath"), which is what flattened the ch002 script to
+# ~5 words/line and grade-2 fragments — the audit measured mean 5.3 words. 45
+# keeps a line speakable in one breath while letting it carry an actual plot
+# fact (a name, a number, a cause) instead of a telegraphic fragment. Warn-only
+# above this; nothing enforces a hard ceiling.
+# 90 (2026-11-13): a real chapter (1021 words) reached the viewer at ~30%
+# across 22 scenes (mean 14 words) because the 45 cap told the model to make
+# every line a breath. The frame can show ONE image; the narration has to
+# carry the rest of the beat, or 70% of what the chapter establishes is lost.
+MAX_WORDS = 90
 
 _WORD_RE = re.compile(r"[A-Za-z']+")
 # ponytail: \b, not substring — "blast"/"deadline"/"families" must not trip
@@ -120,6 +129,25 @@ def score_hook(text: str) -> tuple[int, str | None]:
     return max(0, min(100, score)), (trig[0] if trig else None)
 
 
+# ponytail: an ABSENCE marker is a withheld detail, which is the same thing
+# a forward cue is doing. "The Registry never sent cards." withholds why, so
+# the viewer needs the next line — but it has no cue word and no punctuation,
+# so the old check scored it 0 while the cue-word version that put "..." on
+# 24 of 25 lines scored 96. That gap is the whole bug: the check could only
+# see punctuation, so it rewarded a tic over actual restraint.
+# ponytail: `n't` is matched as a suffix, not \bn't\b — "didn't" has no word
+# boundary before the n, so the \b form silently never fires and every
+# "didn't/don't/couldn't" line read as a plain statement.
+# ponytail: enumerated, not \bun\w{3,}. A generic un- prefix also matches
+# "under", "until" and "unusual", which are ordinary scene-setting and would
+# let flat narration pass. Named words only, so the check stays honest.
+_ABSENCE_RE = re.compile(
+    r"(\bnever\b|\bno\b|\bnobody\b|\bnone\b|\bnot\b|n't\b|"
+    r"\bunnamed\b|\bunknown\b|\bunexplained\b|\bunnoticed\b|\bunheard\b|"
+    r"\bunseen\b|\bunread\b|\btoo\b|\balready\b|\bonly\b|\bwithout\b|"
+    r"\bneither\b|\bnor\b|\bnothing\b|\bno one\b|of uncertain)")
+
+
 def has_open_loop(text: str) -> bool:
     """Does the line end mid-tension so skipping feels like missing out?"""
     t = (text or "").strip()
@@ -130,8 +158,11 @@ def has_open_loop(text: str) -> bool:
     tail = " ".join(_words(t)[-8:]).lower()
     # ponytail: tail is punctuation-stripped, so last-word match covers
     # "then.", single-word "Suddenly", etc. — no endswith needed.
-    return bool(_CURIOSITY_RE.search(tail)) or \
-        (tail.split()[-1:] or [""])[0] in FORWARD_WORDS
+    if _CURIOSITY_RE.search(tail):
+        return True
+    if (tail.split()[-1:] or [""])[0] in FORWARD_WORDS:
+        return True
+    return bool(_ABSENCE_RE.search(tail))
 
 
 def scene_grip(text: str, is_first: bool = False) -> str:
@@ -186,11 +217,27 @@ def score_narration(scenes: list[dict]) -> dict:
         if not text:
             continue
         if n > MAX_WORDS:
-            add(num, "pacing", "warning", f"{n} words — one breath max is ~{MAX_WORDS}; split it.")
+            add(num, "pacing", "warning",
+                f"{n} words — over ~{MAX_WORDS} words the line is a monologue; "
+                f"split the beat instead of the fact.")
         elif n < 3:
             add(num, "pacing", "info", "Very short line — fine only as a punch beat.")
-        if i < len(scenes) - 1 and not has_open_loop(text):
-            add(num, "retention", "info", "No re-hook at the tail — viewer can swipe away clean.")
+    # ponytail: ONE aggregate retention finding, not one per scene. The
+    # per-scene version fired on ~75% of lines (ch020: 33 of 40) and each
+    # info cost 2 points of the review score, so the score WAS the proxy rate
+    # in disguise - ch020 scored 31/100 on a script that holds a name back
+    # for 13 scenes (s8 "Edvyn says only one name" -> s21 "The man's name
+    # was Caelen"). The check is a KEYWORD proxy: it sees "never", "until"
+    # and "?" but not a line that withholds a name, a number or a reason, so
+    # the rate is a floor, not a verdict. One note, with the rate, keeps the
+    # signal and stops the score from meaning nothing.
+    _body = [t for t in texts[:-1] if t]
+    _flat = sum(1 for t in texts[:-1] if t and not has_open_loop(t))
+    if _flat and _body:
+        add(0, "retention", "info",
+            f"{_flat} of {len(_body)} lines end on NO detected forward cue - a "
+            "keyword proxy, not a verdict: a line that withholds a name, a "
+            "number or a reason without a cue word reads as flat here")
     if texts and texts[-1] and not has_open_loop(texts[-1]):
         add(_num(scenes[-1], len(scenes)), "retention", "info",
             "Final scene answers instead of asking — end on the question, not the answer.")
@@ -229,5 +276,8 @@ def viral_prompt_block() -> str:
         "'welcome', 'today we', 'like and subscribe', 'before we start'.\n"
         "Every non-final scene ends mid-tension (..., ?, or a forward pointer "
         "like 'then' / 'until'). Final scene ends ON the question, never the answer. "
-        f"Max {MAX_WORDS} words per narration, grade-6 words only."
+        f"Write 40-70 words per narration line — the frame shows ONE thing, so "
+        f"the voice carries the WHOLE beat (names, numbers, causes, deadlines). "
+        f"Grade-6 words; a one-line summary of a beat the chapter spends "
+        f"sentences on is information thrown away."
     )

@@ -5,7 +5,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import MagicMock, patch
 
 from pipeline.task_manager import TaskManager, TaskStatus
 
@@ -79,7 +79,7 @@ class TaskTests(unittest.TestCase):
         ep.preflight.return_value = True
         ep.ensure_services.return_value = (True, {})
 
-        def produce(chapter):
+        def produce(chapter, novel=None, overrides=None):
             entered.set()
             if not stop.wait(3):
                 raise TimeoutError("Stop was not propagated")
@@ -90,9 +90,12 @@ class TaskTests(unittest.TestCase):
         token_bucket.spend.return_value = (True, 0)
         ini_config = MagicMock()
         ini_config.token_cost_render.return_value = 1
-        api = server_functions("api_start", "api_stop", tasks=manager, ep=ep,
+        api = server_functions("api_start", "api_stop", "_validate_overrides", tasks=manager, ep=ep,
                                STOP_FILE=stop_file, StartReq=SimpleNamespace,
-                               _chapter_list=lambda: [{"chapter": 1}],
+                               _chapter_list=lambda novel=None: [{"chapter": 1}],
+                               _novel_or_404=lambda novel_id: SimpleNamespace(
+                                   id=novel_id or "sinners_world"),
+                               DEFAULT_NOVEL_ID="sinners_world",
                                token_bucket=token_bucket, ini_config=ini_config)
         response = asyncio.run(api["api_start"](SimpleNamespace(), SimpleNamespace(chapter=1)))
         self.assertTrue(response["started"])
@@ -106,13 +109,12 @@ class TaskTests(unittest.TestCase):
         self.assertFalse(task._thread.is_alive())
         self.assertEqual(task.status, TaskStatus.CANCELLED)
         self.assertEqual(manager.history()[0]["status"], "cancelled")
-        ep.produce_episode.assert_called_once_with(1)
+        ep.produce_episode.assert_called_once_with(1, novel="sinners_world", overrides=None)
 
     def test_redo_cancel_during_task(self):
         manager = TaskManager()
         entered = threading.Event()
         release = threading.Event()
-        ep = MagicMock()
         stop_file = MagicMock()
 
         def blocking_redo(task):

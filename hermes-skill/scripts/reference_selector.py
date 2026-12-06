@@ -8,7 +8,6 @@ all production call sites gate on vlm_available().
 import base64
 import json
 import logging
-from pathlib import Path
 from typing import List, Tuple
 
 logger = logging.getLogger(__name__)

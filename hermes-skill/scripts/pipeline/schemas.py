@@ -16,7 +16,11 @@ DIRECTOR_PACKAGE = {
                  "beat_sheet", "scene_plan", "shot_budget", "continuity_ledger"],
     "optional": ["episode_number", "source_chapter", "generated_at", "version",
                  "owner_approved", "approved_by", "approved_at",
-                 "source_spans", "narration_word_target"],
+                 "source_spans", "narration_word_target",
+                 "camera_move_diversity", "clip_uniqueness",
+                 "narration_driven_visuals"],
+    # REQUIRED: every scene_plan item must carry narration-matched camera
+    # angle/movement/effects (owner rule 2026-11-25).
 }
 
 COLD_OPEN_HOOK = {
@@ -32,11 +36,16 @@ BEAT_SHEET_ITEM = {
 SCENE_PLAN_ITEM = {
     "required": ["scene_number", "purpose", "conflict_or_change",
                  "focal_character", "location", "time_of_day",
-                 "narration_or_dialogue", "visual_motif",
-                 "intended_shot_type", "camera_movement", "target_duration"],
+                 "narration_or_dialogue", "visual_motif", "narration_visuals",
+                 "intended_shot_type", "camera_angle", "camera_movement",
+                 "effects", "target_duration"],
     "optional": ["characters", "mood", "props", "continuity_notes",
-                 "narration_text", "source_beat", "transition_from"],
+                 "narration_text", "source_beat", "transition_from",
+                 "lens", "lighting"],
 }
+
+# owner 2026-11-25: scene_plan items REQUIRE narration-matched camera_angle/camera_movement/effects/narration_visuals
+DIRECTOR_PACKAGE["nested"] = {"scene_plan": SCENE_PLAN_ITEM}
 
 SHOT_BUDGET = {
     "required": ["total_shots", "shot_type_limits", "composition_rules"],

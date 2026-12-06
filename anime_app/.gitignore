@@ -1,0 +1,4 @@
+__pycache__/
+jobs.db
+logs/
+kits/

@@ -10,7 +10,7 @@ eye-test. No speculation, no cargo-cult.
 | File | Owns |
 |------|------|
 | `script.md` | Novel chapter → viral scenes (LLM directives + guards) |
-| `images.md` | Stills: Qwen-Image-2.1, DNA, sheet anchor, seeds (SDXL LoRAs do NOT attach to the DiT) |
+| `images.md` | Stills: Qwen-Image-2.1, DNA, pure T2I, seeds |
 | `motion.md` | Motion: H3 Ref2VA int8 only (fast/final tiers), gate, grading |
 | `voice.md` | TTS: Qwen3-TTS direction, reference transcript, sidecar cache |
 | `lipsync.md` | Talking heads: EchoMimic, grader, fail-markers |
@@ -33,8 +33,10 @@ eye-test. No speculation, no cargo-cult.
    honoring the source, dread included.
 4. **Cheapest rung first.** Parallax before H3, warn
    before retry, retry before fallback, fallback before abort.
-5. **One engine owns the GPU at a time.** LLM → ComfyUI → TTS, with
-   explicit unload between phases. 16GB VRAM is a hard ceiling.
+5. **One engine owns the GPU at a time.** LLM → TTS → ComfyUI, with
+   explicit unload between phases. 16GB VRAM is a hard ceiling. TTS runs
+   BEFORE images and clips (2026-10-06) because every shot length is
+   measured off the narration it carries, so audio has to exist first.
 6. **Caches are sacred — within a run.** `produce_episode` purges chapter
    artifacts at Phase 0 BY DESIGN (stale + fresh never mix); `rebuild`
    scripts reuse good caches. Sidecars (`.txt` next to `.wav`) decide
@@ -46,5 +48,6 @@ eye-test. No speculation, no cargo-cult.
    abort fail-loud before GPU spend. A rule without a gate is a wish.
 8. **Every render leaves receipts.** Assembly persists per-scene
    clip/slot/loops + mix/mux return codes + music presence + TP check +
-   QA outputs into the EDL (`"assembly"` block). Unreceipted work is
+   caption standard (cues, worst CPS, longest line, style actually written)
+   + QA outputs into the EDL (`"assembly"` block). Unreceipted work is
    unverifiable work — the 9-16 music/QA state proved it.

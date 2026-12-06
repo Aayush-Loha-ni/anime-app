@@ -1,0 +1,7 @@
+# Optional Qwen3-TTS voice stack (install.bat --tts). Torch is several GB;
+# the CUDA wheel matches most NVIDIA setups. cosy-server/server.py imports
+# torch, qwen_tts, soundfile, numpy.
+-r requirements.txt
+torch>=2.0
+qwen-tts
+soundfile>=0.12

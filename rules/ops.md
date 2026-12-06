@@ -1,6 +1,15 @@
 # RULE: Ops — Machine Safety (16GB Laptop, No Excuses)
 
-## VRAM order (hard ceiling 16GB — Qwen14B 9GB + Qwen Image 2.1 GGUF + TTS
+## Dashboard service buttons (owner rule 2026-11-30)
+Both "START ALL SERVICES" and "START" must work with one click. Backend startup
+uses the direct ComfyUI command from `.comfy_launch.json` (clean argv + cwd), NOT
+`os.startfile(Comfy Desktop.exe)` — the GUI never brings its backend up in the
+render session, so the health poll stayed red forever. Keep `.comfy_launch.json`
+valid: plain argv list, no stray quotes or split paths with spaces. If any
+service is down at render start, `api_start` auto-starts it and re-checks instead
+of refusing with "press Start first".
+
+## VRAM order (hard ceiling 16GB – Qwen14B 9GB + Qwen Image 2.1 GGUF + TTS
 ## can NEVER co reside)
 
 1. Phase 1 (script): the LLM server owns VRAM → `unload_llm()` (scoped process stop).
@@ -50,5 +59,5 @@
   Server tasks report honestly: `produce_episode → None` (gate/preflight/
   mux failure) surfaces as `{"ok": False}`, never "completed".
   `/api/preflight` says ready ONLY when preflight actually passes.
-  Dashboard phase chips cover the real phases (talking/cooling/sheets/
+  Dashboard phase chips cover the real phases (talking/cooling/characters/
   error included); supervisor skips stall flags on done/error.

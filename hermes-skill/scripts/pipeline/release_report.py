@@ -9,6 +9,9 @@ import json
 import time
 from pathlib import Path
 
+# stdlib-only, so this cannot cycle into pipeline.*
+from json_util import dump_json_atomic
+
 
 def create_release_report(chapter_num, scenes, assembly_receipt,
                           rights_manifest=None, audio_plan=None,
@@ -132,7 +135,10 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
     # Check rights
     if rights_manifest:
         from pipeline.rights_manifest import preflight_rights_gate
-        ok, rights_blockers, rights_warnings = preflight_rights_gate(rights_manifest)
+        # for_publish=True: this is the RELEASE gate. A non-commercial entry
+        # (a fan work) may render but must never come out release-ready.
+        ok, rights_blockers, rights_warnings = preflight_rights_gate(
+            rights_manifest, for_publish=True)
         if not ok:
             for b in rights_blockers:
                 _add("BLOCKER", "rights", b)
@@ -197,15 +203,16 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
              f"{fallbacks} scene(s) degraded to a still-pan instead of a "
              f"generated clip (producer budget: max(1, scenes // 4))")
     vids = assembly_receipt.get("video_clips")
-    par = assembly_receipt.get("parallax_clips")
+    par = assembly_receipt.get("cinematic_clips")
     if isinstance(vids, int) and isinstance(par, int):
         _add("INFO", "clips",
-             f"{vids} generated clip(s), {par} parallax shot(s)")
+             f"{vids} generated clip(s), {par} cinematic shot(s)")
     relay = assembly_receipt.get("relay_used") or {}
     if relay.get("enabled") and not relay.get("clips_with_relay"):
         _add("WARNING", "continuity",
-             "Continuity relay enabled but never applied — no adjacent pair of "
+             "Continuity relay enabled but never applied - no adjacent pair of "
              "generated clips, or the previous clip had no readable last frame")
+
     dupes = assembly_receipt.get("duplicate_stills") or []
     if dupes:
         _add("REVIEW", "stills",
@@ -255,8 +262,7 @@ def save_release_report(report, output_dir, chapter_num):
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"ch{chapter_num:03d}_release_report.json"
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, ensure_ascii=False)
+    dump_json_atomic(path, report, indent=2, ensure_ascii=False)
     return path
 
 

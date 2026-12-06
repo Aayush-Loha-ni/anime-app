@@ -28,6 +28,11 @@ import subprocess
 import time
 from pathlib import Path
 
+# json_util is stdlib-only, so a top-level import cannot cycle back into
+# pipeline.* — unlike importing episode_producer, which the note above this
+# import block is about.
+from json_util import dump_json_atomic
+
 _ep = None
 
 # Stand-in values so a bare module import never explodes. _sync() overwrites
@@ -62,6 +67,14 @@ def _sync():
 
 def _log(msg, indent=0):
     return _ep_get().log(msg, indent)
+
+
+def _novel_id():
+    """Active novel id, or the legacy default. Quality history stays in one
+    shared file (the tuner is model-wide), tagged per novel."""
+    ep = _ep_get()
+    n = ep.active_novel()
+    return getattr(n, "id", None) or getattr(ep, "DEFAULT_NOVEL_ID", "sinners_world")
 
 
 def _newest(paths):
@@ -179,7 +192,7 @@ def run_clip_still_checks(queued, scenes, chapter_num):
     return flags
 
 
-def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios):
+def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
     """Score the finished episode 0..100 and persist a quality log."""
     _sync()
     images_dir = Path(CONFIG["images_dir"])
@@ -251,6 +264,7 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios):
         clip_rate * 0.15, 1)
     log_entry = {
         "chapter": chapter_num,
+        "novel": novel or _novel_id(),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "score": overall,
         "avg_image": round(sum(img_scores) / max(1, len(img_scores)), 1),
@@ -277,8 +291,9 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios):
             history = []
     history.append(log_entry)
     history = history[-200:]  # qa.md: logs cap at 200 rows, never unbounded
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(history, f, indent=2)
+    # Atomic: evolve_quality() reads this file to decide what to tune. A torn
+    # write froze the tuner on stale history for days with no signal.
+    dump_json_atomic(log_path, history, indent=2)
     _log(f"  Quality score: {overall}/100 "
         f"(image {log_entry['avg_image']}, audio {log_entry['avg_audio']})")
     return log_entry
@@ -367,8 +382,7 @@ def _ledger_load():
 
 def _ledger_save(ledger):
     try:
-        with open(ROOT / "tuning_ledger.json", "w", encoding="utf-8") as f:
-            json.dump(ledger[-200:], f, indent=2)
+        dump_json_atomic(ROOT / "tuning_ledger.json", ledger[-200:], indent=2)
     except Exception as e:
         _log(f"  [WARN] ledger persist failed: {e}")
 
@@ -385,7 +399,7 @@ def _propose(key, detail):
     props.append({"key": key, "detail": detail,
                   "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "status": "pending"})
     try:
-        p.write_text(json.dumps(props[-200:], indent=2), encoding="utf-8")
+        dump_json_atomic(p, props[-200:], indent=2)
     except Exception as e:
         _log(f"  [WARN] proposal persist failed: {e}")
         return
@@ -559,15 +573,12 @@ def evolve_quality():
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 disk = json.load(f)
             disk["auto_tune"] = tune
-            tmp = CONFIG_FILE.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(disk, f, indent=2)
-            # ponytail: os.replace is already atomic AND overwrites on
-            # Windows (MoveFileEx/MOVEFILE_REPLACE_EXISTING). The old
-            # `except FileExistsError: unlink; replace` fallback could never
-            # fire, and if it had, the unlink could itself raise
-            # FileNotFoundError and lose the config. One call, no branch.
-            os.replace(tmp, CONFIG_FILE)
+            # Shared atomic writer. with_suffix(".tmp") replaced the LAST
+            # suffix, so any config named config.prod.json became
+            # config.prod.tmp — and, more importantly, this hand-rolled pair
+            # had no fsync and no raise, so a failed swap left the owner
+            # believing a new config was on disk.
+            dump_json_atomic(CONFIG_FILE, disk, indent=2)
         except Exception as e:
             _log(f"  [WARN] Could not persist auto-tune: {e}")
             return

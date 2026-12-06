@@ -1,0 +1,72 @@
+name: Release
+
+# Tag a version (v1.0.0) to build AnimeApp-Setup.exe + AnimeApp-Portable.zip
+# and publish them as a GitHub Release with SHA256SUMS.txt.
+# workflow_dispatch builds the same artifacts without publishing (a dry run).
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version stamped into the installer (no leading v)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup -y --no-progress
+
+      - name: Determine version
+        id: ver
+        shell: powershell
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $v = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $v = '${{ inputs.version }}'
+          }
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host "version=$v"
+
+      - name: Build installer and portable ZIP
+        shell: powershell
+        run: .\installer\make_installer.ps1 -SetupExe -Version ${{ steps.ver.outputs.version }}
+
+      - name: Verify artifacts and checksums
+        shell: powershell
+        run: |
+          foreach ($f in 'AnimeApp-Setup.exe', 'AnimeApp-Portable.zip') {
+            if (-not (Test-Path "dist/$f")) { throw "missing dist/$f" }
+          }
+          Get-FileHash dist/AnimeApp-Setup.exe, dist/AnimeApp-Portable.zip |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnimeApp-${{ steps.ver.outputs.version }}
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/AnimeApp-Setup.exe
+            dist/AnimeApp-Portable.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true

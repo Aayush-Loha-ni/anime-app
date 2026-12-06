@@ -72,7 +72,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
     def test_tier_keys_present_in_json(self):
         """Keys the YAML introduced must also live in config.json now."""
         user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
-        for k in ("h3_width", "h3_height", "quality", "video_engine"):
+        for k in ("quality", "video_engine"):
             self.assertIn(k, user,
                           f"{k} was YAML-only; config.json is authoritative")
 

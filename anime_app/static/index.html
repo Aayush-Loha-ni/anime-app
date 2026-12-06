@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Anime Creator — Novel to YouTube Episode</title>
+<style>
+  :root { color-scheme: dark; --bg:#12151c; --panel:#1b2029; --line:#2b323f; --txt:#e8ecf3; --dim:#9aa7ba; --acc:#e5484d; --ok:#46a758; --bad:#e5484d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--txt); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
+  header h1 { font-size:19px; margin:0; } header h1 .sub { color:var(--dim); font-size:13px; font-weight:400; }
+  .pill { font-size:12px; padding:2px 9px; border-radius:99px; border:1px solid var(--line); color:var(--dim); }
+  .pill.on { color:#b8f0c4; border-color:var(--ok); } .pill.off { color:#ffc1c4; border-color:var(--bad); }
+  main { display:grid; grid-template-columns:360px 1fr; gap:16px; padding:16px 20px; max-width:1400px; margin:0 auto; }
+  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
+  section.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:16px; }
+  section.panel h2 { font-size:14px; margin:0 0 10px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); }
+  label { display:block; font-size:13px; color:var(--dim); margin:10px 0 4px; }
+  select, input[type=text] { width:100%; padding:8px; border-radius:6px; border:1px solid var(--line); background:#0e1117; color:var(--txt); }
+  button, a.dlbtn { padding:9px 14px; border-radius:6px; border:1px solid var(--line); background:#242b38; color:var(--txt); cursor:pointer; font-size:14px; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; width:100%; padding:12px; margin-top:14px; }
+  button:disabled { opacity:.45; cursor:wait; }
+  button.small { padding:5px 10px; font-size:13px; }
+  a.dlbtn { display:block; text-align:center; text-decoration:none; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
+  .bar { height:14px; border:1px solid var(--line); border-radius:7px; overflow:hidden; background:#0e1117; margin:8px 0; }
+  .bar > div { height:100%; width:0; background:var(--acc); transition:width .6s; }
+  pre.log { background:#0b0e13; border:1px solid var(--line); border-radius:6px; padding:10px; height:180px; overflow:auto; font-size:12px; white-space:pre-wrap; margin:8px 0; }
+  video { width:100%; border-radius:8px; background:#000; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; } .dim { color:var(--dim); font-size:13px; } .err { color:#ffc1c4; }
+  .hidden { display:none; }
+  .sbrow { display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); align-items:flex-start; }
+  .sbrow img { width:120px; height:68px; object-fit:cover; border-radius:5px; background:#0b0e13; flex:none; }
+  .sbrow .nophoto { width:120px; height:68px; border-radius:5px; background:#0b0e13; flex:none; }
+  .sbrow .num { color:var(--dim); font-size:12px; width:34px; flex:none; padding-top:2px; }
+  .sbrow .body { flex:1; min-width:0; } .sbrow .line { font-size:13px; }
+  .dot { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line); color:var(--dim); margin-right:4px; }
+  .dot.yes { color:#b8f0c4; border-color:var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Anime Creator <span class="sub">— novel chapter → YouTube episode (llama script · ComfyUI stills+clips · Qwen3-TTS voice)</span></h1>
+  <span id="svc-llm" class="pill">llama</span><span id="svc-comfyui" class="pill">ComfyUI</span>
+  <span id="svc-tts" class="pill">TTS</span><span id="svc-ffmpeg" class="pill">ffmpeg</span>
+</header>
+<main>
+  <div>
+    <section class="panel">
+      <h2>Episode</h2>
+      <label for="novel">Novel</label><select id="novel"></select>
+      <p id="novel-style" class="dim"></p>
+      <label for="chapter">Chapter</label><select id="chapter"></select>
+      <label for="end-chapter">Through chapter (optional — batch)</label>
+      <input type="text" id="end-chapter" inputmode="numeric" placeholder="same chapter">
+      <label for="quality">Quality</label>
+      <select id="quality"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
+      <p class="dim">Quality is applied through the dashboard (:8000) when it is running.
+      One episode renders at a time; batch jobs queue in order (max 25).</p>
+      <div class="row">
+        <input type="text" id="preset-name" placeholder="preset name">
+        <button id="preset-save" class="small">Save preset</button>
+      </div>
+      <label for="preset">Preset (novel + quality)</label><select id="preset"><option value="">— none —</option></select>
+      <p id="preset-error" class="err"></p>
+      <button id="generate" class="primary">Generate episode</button>
+      <button id="cancel" class="hidden" style="width:100%;margin-top:8px">Stop rendering</button>
+    </section>
+    <section class="panel">
+      <h2>Connect models</h2>
+      <p id="su-status" class="dim">First run? Detect your installed llama.cpp / ComfyUI, apply, then start the services.</p>
+      <label for="su-llama-exe">llama-server.exe</label><input type="text" id="su-llama-exe">
+      <label for="su-llm-gguf">Script model (.gguf)</label><input type="text" id="su-llm-gguf">
+      <label for="su-llm-vlm-gguf">Vision model (.gguf, optional)</label><input type="text" id="su-llm-vlm-gguf">
+      <label for="su-llm-vlm-mmproj">Vision projector (mmproj, optional)</label><input type="text" id="su-llm-vlm-mmproj">
+      <label for="su-comfy-exe">Comfy Desktop exe</label><input type="text" id="su-comfy-exe">
+      <label for="su-comfy-output">ComfyUI output folder</label><input type="text" id="su-comfy-output">
+      <div class="row" style="margin-top:10px">
+        <button id="su-detect" class="small">Detect</button>
+        <button id="su-apply" class="small">Apply settings</button>
+        <button id="su-start" class="small">Start services</button>
+      </div>
+      <p id="su-msg" class="err"></p>
+      <p class="dim">Blank fields keep the template value. No llama/ComfyUI yet? Install llama.cpp and Comfy Desktop, put a GGUF in
+      <code>~/llama-server/models</code>, then Detect again. Voice needs a reference clip +
+      transcript in <code>cosy-server/ref.json</code> (see ref.json.example) and
+      <code>pip install -r requirements-tts.txt</code>. Restart the :8000 dashboard
+      after changing paths so it re-reads config.json.</p>
+    </section>
+    <section class="panel">
+      <h2>Voice preview</h2>
+      <label for="preview-text">Line to speak (the cloned narrator voice)</label>
+      <input type="text" id="preview-text" value="Once upon a time, in a city of rain and secrets...">
+      <div class="row" style="margin-top:10px">
+        <button id="preview-btn">Play preview</button>
+      </div>
+      <audio id="preview-audio" controls class="hidden" style="width:100%;margin-top:10px"></audio>
+      <p id="preview-error" class="err"></p>
+    </section>
+  </div>
+  <div>
+    <section class="panel">
+      <h2>Render</h2>
+      <div id="job-line" class="dim">No job yet — pick a novel and chapter, then Generate.</div>
+      <div class="bar" id="bar" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="bar-fill"></div></div>
+      <div id="job-detail" class="dim"></div>
+      <p id="job-error" class="err"></p>
+      <pre id="log" class="log">Log will appear here while rendering…</pre>
+      <video id="player" class="hidden" controls></video>
+      <div class="row" style="margin-top:10px">
+        <a id="dl-video" class="hidden dlbtn" href="#">Download video</a>
+        <a id="dl-kit" class="hidden dlbtn" href="#">Download publish kit (.zip)</a>
+      </div>
+    </section>
+    <section class="panel">
+      <h2>Storyboard <span id="sb-title" class="dim"></span>
+        <button id="sb-refresh" class="small" style="float:right">Refresh</button></h2>
+      <p id="sb-note" class="dim">Pick a novel and chapter to see its scenes and stills.</p>
+      <div id="sb-grid"></div>
+    </section>
+    <section class="panel">
+      <h2>Job history</h2>
+      <table><thead><tr><th>Job</th><th>Novel</th><th>Ch</th><th>Status</th><th>Stage</th><th>Time</th><th></th></tr></thead>
+      <tbody id="jobs"></tbody></table>
+    </section>
+    <section class="panel">
+      <h2>Finished episodes</h2>
+      <table><thead><tr><th>Episode</th><th>Chapter</th><th>Size</th><th></th></tr></thead>
+      <tbody id="outputs"></tbody></table>
+    </section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let currentJob = null, pollTimer = null, novels = [], watchId = null,
+    qualityTouched = false, previewUrl = null, batchNote = "", jobsById = {},
+    sbGen = 0;  // storyboard fetch generation: stale responses must not paint
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    const d = (await r.json().catch(() => ({}))).detail;
+    throw new Error(Array.isArray(d) ? d.map(x => x.msg || "invalid request").join("; ")
+                                     : (d || r.statusText));
+  }
+  return r;
+}
+function svcPill(key, label, ok, detail) {
+  const el = $("svc-" + key); if (!el) return;
+  el.className = "pill " + (ok ? "on" : "off"); el.textContent = label + (ok ? "" : " — down");
+  el.title = detail || "";
+}
+async function refreshHealth() {
+  try {
+    const h = await (await fetch("/api/health")).json();
+    svcPill("llm", "llama :8080", h.llm.ok, h.llm.detail);
+    svcPill("comfyui", "ComfyUI :8188", h.comfyui.ok, h.comfyui.detail);
+    svcPill("tts", "TTS :5003", h.tts.ok, h.tts.detail);
+    svcPill("ffmpeg", "ffmpeg", h.ffmpeg.ok, h.ffmpeg.detail);
+    if (h.quality && !qualityTouched) $("quality").value = h.quality;
+  } catch (e) { /* server down: pills stay neutral */ }
+}
+function fillChapters(novelId) {
+  const n = novels.find(x => x.id === novelId); const sel = $("chapter");
+  sel.innerHTML = "";
+  (n ? n.chapters : []).forEach(c => {
+    const o = document.createElement("option"); o.value = c; o.textContent = "Chapter " + c; sel.appendChild(o);
+  });
+  if (!n || !n.chapters.length) sel.innerHTML = '<option value="">(no chapters found)</option>';
+  $("novel-style").textContent = n && n.style ? ("look: " + n.style) : "";
+  $("generate").disabled = !sel.value ||
+    ["queued", "running"].includes(currentJob && currentJob.status);
+  refreshStoryboard();
+}
+function fmtDur(j) {
+  if (!j.started_at || !j.finished_at) return "—";
+  const s = Math.max(0, Math.round(j.finished_at - j.started_at));
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+async function refreshStoryboard() {
+  const gen = ++sbGen;  // invalidate any fetch/redo still in flight
+  const novel = $("novel").value, ch = $("chapter").value;
+  const grid = $("sb-grid"), note = $("sb-note");
+  $("sb-title").textContent = novel && ch ? `— ch${ch}` : "";
+  if (!novel || !ch) {
+    grid.innerHTML = "";
+    note.textContent = "Pick a novel and chapter to see its scenes and stills.";
+    return;
+  }
+  try {
+    const r = await fetch(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/scenes`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const data = await r.json();
+    if (gen !== sbGen) return;  // user switched novel/chapter mid-fetch
+    note.textContent = data.scenes.length
+      ? `${data.scenes.length} scenes · redo runs through the dashboard (:8000)`
+      : "No scenes in the script yet.";
+    grid.innerHTML = data.scenes.map(s => {
+      const dots = [["still", s.has_still], ["clip", s.has_clip], ["voice", s.has_voice]]
+        .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("");
+      const img = s.still
+        ? `<img alt="" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
+        : `<div class="nophoto"></div>`;
+      return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
+        `<div class="body"><div class="line">${esc(s.line)}</div>` +
+        `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
+        `<div style="margin-top:4px">${dots}<button class="small" data-redo="${esc(s.scene)}">Redo scene</button></div></div></div>`;
+    }).join("");
+    grid.querySelectorAll("[data-redo]").forEach(btn => btn.onclick = async () => {
+      grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = true);
+      note.textContent = `Redoing scene ${btn.dataset.redo} on the dashboard…`;
+      try {
+        const resp = await api("/api/scenes/redo", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ novel, chapter: parseInt(ch, 10), scene: parseInt(btn.dataset.redo, 10) }) });
+        if (gen !== sbGen) return;  // storyboard moved on; leave its note alone
+        const data = await resp.json().catch(() => ({}));
+        // Only an explicit started:true is a start -- a 200 without it
+        // (non-dict dashboard body, missing field) is a rejection.
+        const why = typeof data.reason === "string" ? data.reason
+          : typeof data.detail === "string" ? data.detail : "no reason given";
+        note.textContent = data.started === true
+          ? `Scene ${btn.dataset.redo} redo started on the dashboard — Refresh in a bit to see the new still.`
+          : `Dashboard did not start the redo: ${why}`;
+      } catch (e) {
+        if (gen !== sbGen) return;
+        note.textContent = "Redo failed: " + e.message;
+        grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = false);
+      }
+    });
+  } catch (e) {
+    if (gen !== sbGen) return;
+    grid.innerHTML = ""; note.textContent = e.message;
+  }
+}
+async function refreshJobs() {
+  try {
+    const jobs = await (await fetch("/api/jobs")).json();
+    jobsById = Object.fromEntries(jobs.map(j => [j.id, j]));
+    $("jobs").innerHTML = jobs.map(j =>
+      `<tr><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}</td>` +
+      `<td>${esc(j.status)}</td><td>${esc(j.stage || "")}</td><td>${fmtDur(j)}</td>` +
+      `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
+      || '<tr><td colspan="7" class="dim">No jobs yet.</td></tr>';
+    document.querySelectorAll("[data-job]").forEach(el => el.onclick = () => watchJob(el.dataset.job));
+    document.querySelectorAll("[data-play]").forEach(el => el.onclick = () => watchJob(el.dataset.play));
+    document.querySelectorAll("[data-use]").forEach(el => el.onclick = () => {
+      const j = jobsById[el.dataset.use]; if (!j) return;
+      $("novel").value = j.novel; fillChapters(j.novel);
+      $("chapter").value = String(j.chapter);
+      if (j.quality) { $("quality").value = j.quality; qualityTouched = true; }
+      refreshStoryboard();
+    });
+    return jobs;
+  } catch (e) { return []; }
+}
+async function refreshOutputs() {
+  try {
+    const outs = await (await fetch("/api/outputs")).json();
+    $("outputs").innerHTML = outs.map(o =>
+      `<tr><td>${esc(o.title)}</td><td>${o.chapter}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
+      `<td><a href="/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}"><button class="small">Download</button></a></td></tr>`).join("")
+      || '<tr><td colspan="4" class="dim">No finished episodes on disk yet.</td></tr>';
+  } catch (e) {}
+}
+function showJob(j) {
+  currentJob = j;
+  const pct = j.progress ?? 0;
+  $("bar-fill").style.width = pct + "%";
+  $("bar").setAttribute("aria-valuenow", pct);
+  const busy0 = ["queued", "running"].includes(j.status);
+  $("job-line").textContent = `${j.novel} · chapter ${j.chapter} · ${j.status}` +
+    (j.stage ? ` · ${j.stage}` : "") + (j.eta ? ` · ETA ${j.eta}` : "") +
+    (busy0 ? batchNote : "") +  // batchNote describes the queue, not a finished job
+    (j.quality_applied ? "" : (j.quality ? ` · quality ${j.quality} (dashboard not applied)` : ""));
+  $("job-detail").textContent = j.detail || "";
+  $("job-error").textContent = j.error || "";
+  $("log").textContent = j.log_tail || "Log will appear here while rendering…";
+  $("log").scrollTop = $("log").scrollHeight;
+  const done = j.status === "completed" && j.output;
+  $("player").classList.toggle("hidden", !done);
+  $("dl-video").classList.toggle("hidden", !done);
+  $("dl-kit").classList.toggle("hidden", !done);
+  if (done) {
+    if ($("player").dataset.job !== j.id) {
+      $("player").dataset.job = j.id;
+      $("player").src = `/api/jobs/${j.id}/video`;
+    }
+    $("dl-video").href = `/api/jobs/${j.id}/video`;
+    $("dl-kit").href = `/api/jobs/${j.id}/kit`;
+  } else if ($("player").dataset.job) {  // don't keep a previous job's video armed
+    $("player").dataset.job = "";
+    $("player").removeAttribute("src"); $("player").load();
+    $("dl-video").href = "#"; $("dl-kit").href = "#";
+  }
+  const busy = ["queued", "running"].includes(j.status);
+  $("generate").disabled = busy || !$("chapter").value;
+  $("cancel").classList.toggle("hidden", !busy);
+  return busy;
+}
+function watchJob(id, note) {
+  watchId = id; batchNote = note || "";
+  clearInterval(pollTimer);
+  const tick = async () => {
+    if (watchId !== id) return;
+    try {
+      const r = await fetch("/api/jobs/" + id);
+      if (!r.ok) return;  // transient 404/500: keep polling, don't paint a detail-body as a job
+      const j = await r.json();
+      if (watchId !== id) return;  // switched jobs while this fetch was in flight
+      if (!showJob(j)) { clearInterval(pollTimer); refreshJobs(); refreshOutputs(); refreshStoryboard(); }
+    } catch (e) {}
+  };
+  tick(); pollTimer = setInterval(tick, 3000);
+}
+$("generate").onclick = async () => {
+  $("job-error").textContent = "";
+  if (!$("novel").value || !$("chapter").value) {
+    $("job-error").textContent = "Pick a novel with chapters first."; return;
+  }
+  $("generate").disabled = true;  // synchronously: a double-click must not queue two jobs
+  try {
+    const body = { novel: $("novel").value, chapter: parseInt($("chapter").value, 10), quality: $("quality").value };
+    const endRaw = $("end-chapter").value.trim();
+    if (endRaw) {
+      const end = parseInt(endRaw, 10);
+      if (!/^\d+$/.test(endRaw) || end < body.chapter) {  // "3abc"/"2.9" must not parse as 3/2
+        $("job-error").textContent = "Through chapter must be a chapter number ≥ the start chapter.";
+        $("generate").disabled = !$("chapter").value; return;
+      }
+      body.end_chapter = end;
+    }
+    const r = await api("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await r.json();
+    const n = (data.jobs || []).length;
+    watchJob(data.job_id, n > 1 ? ` · batch of ${n} queued` : ""); refreshJobs();
+  } catch (e) {
+    $("job-error").textContent = e.message;
+    $("generate").disabled = !$("chapter").value;
+  }
+};
+$("cancel").onclick = async () => {
+  if (!currentJob) return;
+  await api(`/api/jobs/${currentJob.id}/cancel`, { method: "POST" }).catch(() => {});
+  watchJob(currentJob.id, batchNote);  // cancelling job 1 of a batch keeps the batch note
+};
+$("preview-btn").onclick = async () => {
+  $("preview-error").textContent = "";
+  $("preview-btn").disabled = true;
+  try {
+    const r = await api("/api/tts/preview", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: $("preview-text").value }) });
+    const blob = await r.blob();
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    previewUrl = URL.createObjectURL(blob);
+    const a = $("preview-audio"); a.src = previewUrl; a.classList.remove("hidden"); a.play();
+  } catch (e) { $("preview-error").textContent = e.message; }
+  finally { $("preview-btn").disabled = false; }
+};
+$("novel").onchange = e => fillChapters(e.target.value);
+$("chapter").onchange = () => refreshStoryboard();
+$("sb-refresh").onclick = () => refreshStoryboard();
+
+// Connect-models wizard (installed copies): detect -> apply -> start.
+let setupSeq = 0;
+async function setupDetect() {
+  const seq = ++setupSeq;
+  try {
+    const d = await (await fetch("/api/setup/status")).json();
+    if (seq !== setupSeq) return;  // a newer Detect/Apply superseded this one
+    $("su-llama-exe").value = d.llama_exe || "";
+    $("su-llm-gguf").value = d.llm_gguf || "";
+    $("su-llm-vlm-gguf").value = d.llm_vlm_gguf || "";
+    $("su-llm-vlm-mmproj").value = d.llm_vlm_mmproj || "";
+    $("su-comfy-exe").value = d.comfy_exe || "";
+    $("su-comfy-output").value = d.comfyui_output || "";
+    const missingDeps = Object.entries(d.tts_deps || {}).filter(([, ok]) => !ok).map(([k]) => k);
+    $("su-status").textContent =
+      `config: ${d.config_state} · python ${d.python} · ffmpeg ${d.ffmpeg ? "found" : "MISSING"}` +
+      ` · voice ${d.tts_ref_ready ? "ref ready" : "ref not set up"}` +
+      (missingDeps.length ? ` · TTS deps missing: ${missingDeps.join(", ")}` : " · TTS deps found") +
+      (d.comfy_launch_cache ? " · ComfyUI relaunch recipe recorded" : " · ComfyUI: launch it once via Comfy Desktop so its recipe is recorded");
+  } catch (e) {
+    if (seq === setupSeq) $("su-status").textContent = "model detection unavailable (setup endpoint not responding)";
+  }
+}
+$("su-detect").onclick = () => setupDetect();
+$("su-apply").onclick = async () => {
+  $("su-msg").textContent = "";
+  const btn = $("su-apply"); btn.disabled = true;
+  try {
+    // Blank = omitted (template value kept), never an explicit clear.
+    const fields = {};
+    for (const [k, id] of [["llama_exe", "su-llama-exe"], ["llm_gguf", "su-llm-gguf"],
+      ["llm_vlm_gguf", "su-llm-vlm-gguf"], ["llm_vlm_mmproj", "su-llm-vlm-mmproj"],
+      ["comfy_exe", "su-comfy-exe"], ["comfyui_output", "su-comfy-output"]]) {
+      const v = $(id).value.trim();
+      if (v) fields[k] = v;
+    }
+    const r = await api("/api/setup/apply", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(fields) });
+    const data = await r.json();
+    $("su-msg").textContent = "Settings applied." +
+      (data.warnings && data.warnings.length ? " Warnings: " + data.warnings.join("; ") : "");
+    setupDetect();
+  } catch (e) { $("su-msg").textContent = e.message; }
+  finally { btn.disabled = false; }
+};
+$("su-start").onclick = async () => {
+  const btn = $("su-start"); if (btn.disabled) return; btn.disabled = true;
+  $("su-msg").textContent = "Starting services… (models take 1–4 minutes to load)";
+  try {
+    const r = await api("/api/services/start", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ llama: true, tts: true, comfyui: true, dashboard: true }) });
+    const d = await r.json();
+    const bits = [];
+    if (d.started && d.started.length) bits.push("started: " + d.started.join(", "));
+    if (d.skipped && d.skipped.length) bits.push("already up: " + d.skipped.map(s => s.service).join(", "));
+    if (d.errors && d.errors.length) bits.push("errors: " + d.errors.map(s => s.service + " — " + s.error).join("; "));
+    $("su-msg").textContent = bits.join(" · ") || "Nothing to start.";
+    setTimeout(refreshHealth, 5000);
+  } catch (e) { $("su-msg").textContent = e.message; }
+  finally { btn.disabled = false; }
+};
+$("quality").onchange = () => qualityTouched = true;
+
+// Presets (MoneyPrinterTurbo-style settings reuse, lite): novel + quality in
+// localStorage; the chapter is picked per run.
+function loadPresets() {
+  try {
+    const p = JSON.parse(localStorage.getItem("animeAppPresets") || "{}");
+    return p && typeof p === "object" && !Array.isArray(p) ? p : {};
+  } catch (e) { return {}; }
+}
+function fillPresets() {
+  const p = loadPresets(), sel = $("preset");
+  sel.innerHTML = '<option value="">— none —</option>' +
+    Object.keys(p).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+}
+$("preset-save").onclick = () => {
+  const name = $("preset-name").value.trim();
+  if (!name) { $("preset-name").focus(); return; }
+  const p = loadPresets();
+  p[name] = { novel: $("novel").value, quality: $("quality").value };
+  try {
+    localStorage.setItem("animeAppPresets", JSON.stringify(p));
+  } catch (e) {  // private mode / quota: say so instead of dying silently
+    $("preset-error").textContent = "Could not save preset (browser storage unavailable): " + e.message;
+    return;
+  }
+  $("preset-error").textContent = "";
+  $("preset-name").value = ""; fillPresets(); $("preset").value = name;
+};
+$("preset").onchange = e => {
+  const p = loadPresets()[e.target.value];
+  if (!p || typeof p !== "object") return;
+  $("novel").value = p.novel; fillChapters(p.novel);
+  if (["fast", "final"].includes(p.quality)) { $("quality").value = p.quality; qualityTouched = true; }
+};
+
+(async function init() {
+  refreshHealth(); setInterval(refreshHealth, 30000);
+  try {
+    novels = await (await fetch("/api/novels")).json();
+    $("novel").innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
+    if (novels.length) fillChapters(novels[0].id);
+  } catch (e) {}
+  fillPresets();
+  setupDetect();
+  const jobs = await refreshJobs();
+  refreshOutputs(); setInterval(refreshJobs, 15000);
+  const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
+  if (active) watchJob(active.id);  // resume showing a render already in progress
+})();
+</script>
+</body>
+</html>
