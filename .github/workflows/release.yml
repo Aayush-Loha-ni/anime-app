@@ -4,7 +4,7 @@ name: Release
 # and publish them as a GitHub Release with SHA256SUMS.txt.
 # workflow_dispatch builds the same artifacts without publishing (a dry run).
 
-on:
+"on":
   push:
     tags:
       - "v*"
