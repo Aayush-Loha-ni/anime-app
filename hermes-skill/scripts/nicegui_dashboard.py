@@ -386,38 +386,38 @@ def _steps_text(phases):
 
 
 
-# Dark minimal tokens (aligned with anime_app): bg #08090A, surface #121417,
-# raised #171B22, inset #0A0B0E, accent #5E6AD2/#7170FF, sky #38BDF8,
-# text #F2F4F7/#C3CAD3/#8A8F98. Radii 8/12/16. Font: Inter.
+#Creator violet→pink theme on plum-black (aligned with anime_app): bg #0C0913,
+# surface #171224, raised #1E1832, inset #0A0714, sidebar #120E1E, primary
+# #7C3AED, hi #A78BFA, pink accent #EC4899, text #F4F1FA/#C9C2DC/#9A92B3.
 _DASH_CSS = """
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-body{background:#08090A;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F2F4F7;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
-.nicegui-content{max-width:1280px;margin-inline:auto;width:100%;padding:24px;background:#08090A;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.q-layout,.q-page-container,.q-page{background:#08090A}
+body{background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F4F1FA;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.nicegui-content{max-width:1280px;margin-inline:auto;width:100%;padding:24px;background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.q-layout,.q-page-container,.q-page{background:#0C0913}
 .q-btn{text-transform:none;letter-spacing:0;font-weight:550;border-radius:8px}
-.q-card{background:#121417;border:1px solid rgba(255,255,255,.08);border-radius:12px;box-shadow:none}
-.q-dialog .q-card{border-radius:16px;background:#171B22;box-shadow:0 24px 48px rgba(0,0,0,.45)}
-.q-field--outlined .q-field__control{background:#0A0B0E;border-radius:8px}
+.q-card{background:#171224;border:1px solid rgba(255,255,255,.08);border-radius:12px;box-shadow:none}
+.q-dialog .q-card{border-radius:16px;background:#1E1832;box-shadow:0 24px 48px rgba(0,0,0,.45)}
+.q-field--outlined .q-field__control{background:#0A0714;border-radius:8px}
 .q-field--outlined .q-field__control:before{border-color:rgba(255,255,255,.14)}
 .q-field--outlined .q-field__control:hover:before{border-color:rgba(255,255,255,.28)}
-.q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7170FF}
-.q-field--outlined .q-field__label{color:#8A8F98}
-.q-tabs .q-tab{text-transform:none;font-weight:500;color:#C3CAD3}
-.q-tabs .q-tab--active{color:#A5B4FC}
-.q-tab__indicator{background:#5E6AD2;height:2px}
+.q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#A78BFA}
+.q-field--outlined .q-field__label{color:#9A92B3}
+.q-tabs .q-tab{text-transform:none;font-weight:500;color:#C9C2DC}
+.q-tabs .q-tab--active{color:#C4B5FD}
+.q-tab__indicator{background:linear-gradient(90deg,#7C3AED,#EC4899);height:2px}
 .q-tabs{max-width:100%}
 .q-tabs__content{overflow-x:auto}
 .q-separator{background:rgba(255,255,255,.08)}
-:focus-visible{outline:2px solid #7170FF;outline-offset:2px}
-.q-btn:focus-visible,.q-tab:focus-visible{box-shadow:inset 0 0 0 2px #7170FF}
-.q-table th{color:#8A8F98;font-size:12px;font-weight:500;text-transform:none}
-.q-table tbody td{font-size:13px;color:#C3CAD3}
+:focus-visible{outline:2px solid #A78BFA;outline-offset:2px}
+.q-btn:focus-visible,.q-tab:focus-visible{box-shadow:inset 0 0 0 2px #A78BFA}
+.q-table th{color:#9A92B3;font-size:12px;font-weight:500;text-transform:none}
+.q-table tbody td{font-size:13px;color:#C9C2DC}
 .q-linear-progress{height:6px}
 .q-linear-progress__track{background:rgba(255,255,255,.08);opacity:1}
 .q-expansion-item .q-item{font-weight:500}
-.tx1{color:#F2F4F7}
-.tx2{color:#C3CAD3}
-.tx3{color:#8A8F98}
+.tx1{color:#F4F1FA}
+.tx2{color:#C9C2DC}
+.tx3{color:#9A92B3}
 .hint{font-size:13px;color:#94A3C0}
 .q-field__native::placeholder{color:#8E95A1;opacity:1}
 .q-btn.btn-ghost{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.10)}
@@ -442,14 +442,14 @@ body.body--light .q-dialog .q-card{background:#FFFFFF;box-shadow:0 24px 48px rgb
 body.body--light .q-field--outlined .q-field__control{background:#F9FAFB}
 body.body--light .q-field--outlined .q-field__control:before{border-color:#D4D4D8}
 body.body--light .q-field--outlined .q-field__control:hover:before{border-color:#A1A1AA}
-body.body--light .q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#5E6AD2}
+body.body--light .q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7C3AED}
 body.body--light .q-field--outlined .q-field__label{color:#52525B}
 body.body--light .q-tabs .q-tab{color:#52525B}
-body.body--light .q-tabs .q-tab--active{color:#4F46E5}
-body.body--light .q-tab__indicator{background:#5E6AD2}
+body.body--light .q-tabs .q-tab--active{color:#7C3AED}
+body.body--light .q-tab__indicator{background:linear-gradient(90deg,#7C3AED,#EC4899)}
 body.body--light .q-separator{background:rgba(0,0,0,.08)}
-body.body--light :focus-visible{outline-color:#5E6AD2}
-body.body--light .q-btn:focus-visible,body.body--light .q-tab:focus-visible{box-shadow:inset 0 0 0 2px #5E6AD2}
+body.body--light :focus-visible{outline-color:#7C3AED}
+body.body--light .q-btn:focus-visible,body.body--light .q-tab:focus-visible{box-shadow:inset 0 0 0 2px #7C3AED}
 body.body--light .q-table th{color:#71717A}
 body.body--light .q-table tbody td{color:#3F3F46}
 body.body--light .q-linear-progress__track{background:rgba(0,0,0,.08)}
@@ -490,15 +490,15 @@ body.body--light .q-stepper .q-stepper__title{color:#52525B}
 body.body--light .q-stepper .q-stepper__tab--active .q-stepper__title{color:#17181C}
 @media (max-width:900px){.settings-nav-col{flex-direction:row;flex-wrap:wrap;width:100%!important}.settings-nav-col .q-btn{width:auto}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-.dash-side{position:fixed;left:0;top:0;width:240px;height:100vh;overflow-y:auto;padding:16px 12px;background:#0F1011;border-right:1px solid rgba(255,255,255,.08);z-index:6}
+.dash-side{position:fixed;left:0;top:0;width:240px;height:100vh;overflow-y:auto;padding:16px 12px;background:#120E1E;border-right:1px solid rgba(255,255,255,.08);z-index:6}
 .nicegui-content{margin-left:256px!important}
-.dash-side .q-tabs .q-tab{justify-content:flex-start;color:#C3CAD3;min-height:44px;border-radius:8px;margin:2px 0}
-.dash-side .q-tabs .q-tab--active{color:#EEF1F9;background:rgba(94,106,210,.18)}
-.dash-side .q-tab__indicator{background:#5E6AD2;width:3px;height:auto;left:0!important}
+.dash-side .q-tabs .q-tab{justify-content:flex-start;color:#C9C2DC;min-height:44px;border-radius:8px;margin:2px 0}
+.dash-side .q-tabs .q-tab--active{color:#EEF1F9;background:rgba(124,58,237,.20)}
+.dash-side .q-tab__indicator{background:linear-gradient(180deg,#8B5CF6,#EC4899);width:3px;height:auto;left:0!important}
 @media (max-width:640px){.dash-side{position:static;width:auto;height:auto}.nicegui-content{margin-left:auto!important}.dash-side .q-tabs__content{flex-direction:row!important;overflow-x:auto}}
 body.body--light .dash-side{background:#FFFFFF;border-right-color:#E4E4E7}
 body.body--light .dash-side .q-tabs .q-tab{color:#52525B}
-body.body--light .dash-side .q-tabs .q-tab--active{color:#17181C;background:rgba(94,106,210,.12)}
+body.body--light .dash-side .q-tabs .q-tab--active{color:#17181C;background:rgba(124,58,237,.12)}
 """
 
 
@@ -515,9 +515,9 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                  "render_cost": None, "tokens_enabled": False, "starting": False,
                  "queue": []}  # guard: chapter set_options/set_value refires on_change
         ui.add_css(_DASH_CSS)
-        ui.colors(primary="#5E6AD2", secondary="#23252A", accent="#38BDF8",
-                  info="#38BDF8", positive="#10B981", warning="#E6B23C",
-                  negative="#E66A5C", dark="#121417", dark_page="#08090A")
+        ui.colors(primary="#7C3AED", secondary="#241B38", accent="#EC4899",
+                  info="#F472B6", positive="#10B981", warning="#E6B23C",
+                  negative="#F43F5E", dark="#171224", dark_page="#0C0913")
         # Theme persisted in a cookie (DarkMode itself has no storage);
         # no cookie -> dark, matching the previous default.
         dm = ui.dark_mode(value=request.cookies.get("studio_theme") != "light")

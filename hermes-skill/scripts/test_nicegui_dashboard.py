@@ -285,7 +285,7 @@ class NiceGUIDashboardTests(unittest.TestCase):
         self.assertIn(".q-field__native::placeholder{color:#8E95A1;opacity:1}", css)
         self.assertIn("body.body--light .q-field__native::placeholder{color:#71717A;opacity:1}", css)
         # pinned dark highlighted-field substring must survive the light additions
-        self.assertIn(".q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7170FF}", css)
+        self.assertIn(".q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#A78BFA}", css)
 
     def test_preset_best_hover_keeps_amber(self):
         # .btn-ghost:hover (class+pseudo-class) outranks .preset-best alone,
@@ -339,7 +339,7 @@ class NiceGUIDashboardTests(unittest.TestCase):
         # Unconditional :after accent puts a 2px accent ring on every field,
         # hiding the muted border and the focused state.
         import nicegui_dashboard as v3
-        self.assertIn(".q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7170FF}", v3._DASH_CSS)
+        self.assertIn(".q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#A78BFA}", v3._DASH_CSS)
         self.assertNotIn(".q-field--outlined .q-field__control:after{", v3._DASH_CSS)
 
     def test_ready_mini_scene_and_platform_helpers(self):
