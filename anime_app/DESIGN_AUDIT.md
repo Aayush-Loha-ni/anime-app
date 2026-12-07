@@ -46,7 +46,7 @@ Our architecture is already best-in-class in several areas agents benchmarked: t
 ### 5. Settings organization (niche + general agree)
 | Best-in-class | Ours | Verdict |
 |---|---|---|
-| Left category nav + detail pane + **search-in-settings** deep-linking the exact control; Advanced collapsed (ComfyUI dialog, Eleken/UX research) | Grouped single scroll + Expert section (segregated last group, **not collapsed**) + presets ✅; **no nav, no search** — 31 fields (29-key server mirror + quality/platform, `server.py:72-105`) is past the ≤16 "just group it" point | ⚠️→❌ at current size |
+| Left category nav + detail pane + **search-in-settings** deep-linking the exact control; Advanced collapsed (ComfyUI dialog, Eleken/UX research) | Grouped single scroll + Expert section (segregated last group, **not collapsed**) + presets ✅; **no nav, no search** — 31 fields (schema: `pipeline_server.py:1380` SETTINGS_SCHEMA, exactly 31 keys) is past the ≤16 "just group it" point | ⚠️→❌ at current size |
 | Presets over raw params; numbers only under Advanced (Descript/VEED/Leonardo) | Fast/Balanced/Best presets ✅; Expert keys segregated into own last group (not collapsed ⚠️); saves sync to Create ✅ (quality-pass fix) | ✅ presets · ⚠️ expert collapse |
 
 ### 6. Jobs & progress UX (niche benchmark: ComfyUI Job History)
