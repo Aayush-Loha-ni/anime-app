@@ -176,6 +176,11 @@
   .style-thumb span { display:block; font-size:11px; text-align:center; margin-top:3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .style-thumb[aria-pressed="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
   .set-style-grid { flex:1; min-width:0; margin-top:0; flex-wrap:wrap; overflow:visible; }
+  #style-hover-pop { position:fixed; z-index:80; width:344px; max-width:92vw; background:var(--panel2);
+    border:1px solid var(--line2); border-radius:10px; padding:8px; pointer-events:none;
+    box-shadow:0 12px 32px rgba(0,0,0,.45); }
+  #style-hover-pop img { width:100%; height:auto; display:block; border-radius:6px; }
+  #style-hover-pop .style-hover-label { text-align:center; font-size:12px; font-weight:600; color:var(--txt); margin-top:6px; }
   .sbrow { display:flex; gap:10px; padding:var(--sp-3) var(--sp-1); border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px;
     content-visibility:auto; contain-intrinsic-size:auto 113px; }
   .sbrow img { width:144px; height:81px; object-fit:cover; border-radius:8px; background:var(--inset); flex:none; }
@@ -572,6 +577,7 @@
     <div id="cmdk-list" role="listbox" aria-label="Commands"></div>
   </div>
 </div>
+<div id="style-hover-pop" class="hidden" aria-hidden="true"><img alt=""><div class="style-hover-label"></div></div>
 <div id="toasts" aria-live="polite"></div>
 <script>
 const $ = id => document.getElementById(id);
@@ -594,6 +600,53 @@ function syncCreateStylePreview() {
   });
   $("ov-animation-style")?.addEventListener("change", syncCreateStylePreview);
   syncCreateStylePreview();
+})();
+// Hover zoom: large style preview following the mouse over any style picker
+// thumbnail/preview (Create gallery, Settings grid, storyboard + Studio imgs).
+(function initStyleHoverPop() {
+  const pop = $("style-hover-pop"); if (!pop) return;
+  const popImg = pop.querySelector("img"), popLab = pop.querySelector(".style-hover-label");
+  const SEL = ".style-thumb, img.sb-style-img, #style-preview-create, #studio-scene-style-img";
+  function movePop(x, y) {
+    const w = 360, h = 280;
+    let left = x + 16, top = y + 16;
+    if (left + w > innerWidth - 8) left = x - w - 12;
+    if (top + h > innerHeight - 8) top = y - h - 12;
+    pop.style.left = Math.max(8, left) + "px";
+    pop.style.top = Math.max(8, top) + "px";
+  }
+  function resolve(target) {
+    const thumb = target.closest?.(".style-thumb");
+    if (thumb) {
+      const im = thumb.querySelector("img");
+      const lab = thumb.querySelector("span")?.textContent || thumb.getAttribute("aria-label") || "";
+      return im ? { src: im.src, label: lab } : null;
+    }
+    const im = target.closest?.("img.sb-style-img, #style-preview-create, #studio-scene-style-img");
+    if (im && im.src && !im.classList.contains("hidden")) {
+      const key = (im.src.split("/").pop() || "").replace(/\.[^.]+$/, "");
+      const found = ANIM_STYLES.find(s => s.k === key);
+      return { src: im.src, label: found ? found.label : "" };
+    }
+    return null;
+  }
+  document.addEventListener("mouseover", e => {
+    const hit = resolve(e.target);
+    if (!hit) return;
+    if (popImg.getAttribute("src") !== hit.src) popImg.src = hit.src;
+    if (popLab) popLab.textContent = hit.label || "";
+    pop.classList.remove("hidden");
+    movePop(e.clientX, e.clientY);
+  });
+  document.addEventListener("mousemove", e => {
+    if (!pop.classList.contains("hidden")) movePop(e.clientX, e.clientY);
+  });
+  document.addEventListener("mouseout", e => {
+    if (!e.target.closest?.(SEL)) return;
+    const to = e.relatedTarget;
+    if (to && to.closest && to.closest(SEL)) return;  // moving to another preview
+    pop.classList.add("hidden");
+  });
 })();
 let currentJob = null, pollTimer = null, novels = [], watchId = null,
     qualityTouched = false, previewUrl = null, batchNote = "", jobsById = {}, jobsSig = null,
