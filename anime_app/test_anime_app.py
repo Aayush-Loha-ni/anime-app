@@ -709,6 +709,7 @@ class ComparisonTests(AnimeAppCase):
                        'id="watch-player"', 'id="delete-novel-btn"',
                        'id="studio-render"', 'id="studio-phase"',
                        'id="studio-scenes-body"', 'id="import-file"',
+                       'data-style-key', 'set-style-grid',
                        'id="studio-sub"', 'data-studio-panel="panel-studio-scenes"',
                        'data-studio-panel="panel-problems"',
                        'id="rename-novel-btn"', 'id="rename-row"',

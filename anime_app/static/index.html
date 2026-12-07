@@ -175,6 +175,7 @@
   .style-thumb img { width:84px; height:56px; object-fit:cover; border-radius:6px; display:block; }
   .style-thumb span { display:block; font-size:11px; text-align:center; margin-top:3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .style-thumb[aria-pressed="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
+  .set-style-grid { flex:1; min-width:0; margin-top:0; flex-wrap:wrap; overflow:visible; }
   .sbrow { display:flex; gap:10px; padding:var(--sp-3) var(--sp-1); border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px;
     content-visibility:auto; contain-intrinsic-size:auto 113px; }
   .sbrow img { width:144px; height:81px; object-fit:cover; border-radius:8px; background:var(--inset); flex:none; }
@@ -1432,6 +1433,11 @@ function renderSettings(schema, values) {
         const pairs = [["", "Automatic — choose a suitable track for me"], ...musicTracks.map(t => [t, t])];
         if (val && !musicTracks.includes(val)) pairs.push([val, `${val} (not found)`]);
         html += `<div class="set-row"><label for="${esc(id)}">${label}</label><select id="${esc(id)}" data-set="${esc(key)}">${opts(pairs, val || "")}</select>${hint}</div>`;
+      } else if (key === "animation_style") {
+        const curStyle = ANIM_STYLES.some(s => s.k === val) ? val : "cinematic";
+        html += `<div class="set-row"><label>${label}</label><div class="style-gallery set-style-grid" role="radiogroup" aria-label="Animation style">` +
+          ANIM_STYLES.map(s => `<button type="button" class="style-thumb" data-style-key="${s.k}" role="radio" aria-checked="${curStyle === s.k}" aria-pressed="${curStyle === s.k}" aria-label="Use ${esc(s.label)} style"><img src="${styleImgSrc(s.k)}" alt="" loading="lazy"><span>${esc(s.label)}</span></button>`).join("") +
+          `</div>${hint}</div>`;
       } else if (spec.type === "bool") {
         html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="checkbox" id="${esc(id)}" data-set="${esc(key)}" data-kind="bool"${val ? " checked" : ""} style="width:auto">${hint}</div>`;
       } else if (spec.type === "select") {
@@ -1476,6 +1482,16 @@ function renderSettings(schema, values) {
   form.querySelectorAll("[data-save-string]").forEach(btn => btn.onclick = () => {
     const el = form.querySelector(`[data-set="${btn.dataset.saveString}"][data-kind="string"]`);
     if (el) saveSetting(btn.dataset.saveString, el.value || "");
+  });
+  form.querySelectorAll("[data-style-key]").forEach(btn => btn.onclick = async () => {
+    const res = await saveSetting("animation_style", btn.dataset.styleKey);
+    if (res) {
+      form.querySelectorAll("[data-style-key]").forEach(b => {
+        const on = b === btn;
+        b.setAttribute("aria-pressed", on ? "true" : "false");
+        b.setAttribute("aria-checked", on ? "true" : "false");
+      });
+    }
   });
   const sSearch = form.querySelector("#settings-search");
   if (sSearch) sSearch.addEventListener("input", () => {
