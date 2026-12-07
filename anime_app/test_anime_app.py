@@ -644,6 +644,7 @@ class ComparisonTests(AnimeAppCase):
         (self.novel / "scenes" / "ch001.json").write_text(json.dumps([
             {"scene_number": 1, "narration": "Hello world",
              "shot_size": "close-up", "mood": "tense",
+             "animation_style": "noir",
              "characters": "aurore_lee nimrod"},
             {"scene_number": 2, "dialogue": "Hi there",
              "characters": ["aurore_lee"]},
@@ -661,6 +662,8 @@ class ComparisonTests(AnimeAppCase):
             self.assertTrue(s1["has_voice"])
             self.assertFalse(s1["has_clip"])
             self.assertEqual(s1["characters"], ["aurore_lee", "nimrod"])
+            self.assertEqual(s1["animation_style"], "noir")
+            self.assertEqual(s2["animation_style"], "")
             self.assertFalse(s2["has_still"])
             self.assertEqual(s2["line"], "Hi there")
 
@@ -672,6 +675,22 @@ class ComparisonTests(AnimeAppCase):
             self.assertEqual(r.status_code, 404)
             r = client.get("/api/novels/testnovel/chapters/99/scenes")
             self.assertEqual(r.status_code, 404)
+
+    def test_studio_view_is_native_no_embedded_dashboard(self):
+        # The Studio view must be native (readiness/problems/settings);
+        # the old embedded-dashboard iframe is gone for good.
+        with self.make_client() as client:
+            r = client.get("/")
+            self.assertEqual(r.status_code, 200)
+            html = r.text
+        self.assertNotIn('id="dash-frame"', html)
+        self.assertNotIn("8000/v3", html)
+        self.assertNotIn("Open Studio dashboard", html)
+        for marker in ('id="ready-check"', 'id="ready-approve-director"',
+                       'id="problems-refresh"', 'id="settings-form"',
+                       'id="preset-best"', 'id="vs-save"', 'id="tts-save"',
+                       'id="watch-player"', 'id="settings-status"'):
+            self.assertIn(marker, html)
 
     def _scenes_file(self, entries, chapter=1):
         (self.novel / "scenes" / f"ch{chapter:03d}.json").write_text(
