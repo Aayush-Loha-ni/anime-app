@@ -159,11 +159,12 @@
   .dot { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line2); color:var(--muted); margin-right:4px; }
   .dot.yes { color:#7CE8C3; border-color:rgba(16,185,129,.45); background:rgba(16,185,129,.12); }
   .dot.warn { color:var(--warn-txt); border-color:rgba(230,178,60,.45); }
-  /* Settings form rows (schema-driven, native Studio view) */
-  .set-row { display:flex; align-items:center; gap:10px; margin:8px 0; flex-wrap:wrap; }
-  .set-row label { width:250px; flex:none; margin:0; }
-  .set-row .hint { margin:0; }
-  .set-row select, .set-row input[type=text], .set-row input[type=number] { width:280px; max-width:100%; flex:none; }
+  /* Embedded studio dashboard */
+  .dash-window { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--inset); }
+  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:var(--panel2); border-bottom:1px solid var(--line); }
+  .dash-addr { flex:1; text-align:center; font-size:12px; color:var(--dim); background:var(--inset);
+    border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-family:ui-monospace,Consolas,monospace; }
+  .dash-window iframe { display:block; width:100%; height:calc(100vh - 152px); min-height:560px; border:0; background:var(--inset); }
   .set-group { margin-top:18px; }
   .render-card { display:flex; flex-direction:column; }
   .render-card pre.log { flex:1; min-height:150px; }
@@ -228,7 +229,7 @@
       <a href="#/create" data-view="create" class="active" title="Create (1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create<kbd>1</kbd></a>
       <a href="#/storyboard" data-view="storyboard" title="Storyboard (2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard<kbd>2</kbd></a>
       <a href="#/history" data-view="history" title="History (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>3</kbd></a>
-      <a href="#/studio" data-view="studio" title="Studio (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio<kbd>4</kbd></a>
+      <a href="#/studio" data-view="studio" title="Studio dashboard (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio dashboard<kbd>4</kbd></a>
       <a href="#/connect" data-view="connect" title="Connect models (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>5</kbd></a>
     </nav>
     <div class="side-spacer"></div>
@@ -250,6 +251,7 @@
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       </button>
+      <a class="dlbtn small" href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener">Open Studio dashboard</a>
     </div>
 <main>
   <section class="view" data-view="create" tabindex="-1">
@@ -354,52 +356,16 @@
     </section>
   </div>
   </section>
-  <section class="view" data-view="studio" tabindex="-1"><div class="view-narrow">
+  <section class="view" data-view="studio" tabindex="-1">
     <section class="panel" id="panel-dashboard">
-      <h2>Readiness</h2>
-      <p id="ready-verdict" class="dim">Press “Check readiness” for the selected novel and chapter (top of the Create tab). It can take a little while.</p>
-      <div id="ready-hints" class="dim" style="white-space:pre-line;margin-top:6px" aria-live="polite"></div>
-      <div class="row" style="margin-top:10px">
-        <button id="ready-check" class="small btn-solid">Check readiness</button>
-        <button id="ready-approve-rights" class="small">Confirm rights</button>
-        <button id="ready-approve-director" class="small">Confirm director plan</button>
-        <button id="ready-approve-all" class="small">Confirm both</button>
+      <h2>Studio dashboard <a href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener" class="dim">open full-screen</a></h2>
+      <p class="dim">The full pipeline dashboard (episode, progress, readiness, scenes, watch, problems, settings) runs on :8000 with its left-side menu, in the same plum/violet theme as this app. If the frame is blank, press Start services in the Connect models view.</p>
+      <div class="dash-window">
+        <div class="dash-chrome"><span class="dash-addr">127.0.0.1:8000/v3 — Studio</span></div>
+        <iframe id="dash-frame" title="Studio dashboard" src="http://127.0.0.1:8000/v3/"></iframe>
       </div>
-      <p id="ready-approvals" class="dim" style="white-space:pre-line;margin-top:10px"></p>
-      <p class="hint">Rights: “I confirm I may adapt this novel and use this voice.” Director plan: approves this chapter's director plan file for rendering.</p>
     </section>
-    <section class="panel" id="panel-problems" style="margin-top:16px">
-      <h2>Problems<span class="sp"></span><button id="problems-refresh" class="small">Refresh problems</button><button id="problems-resolve" class="small btn-ghost">Resolve blocking issues</button></h2>
-      <div id="problems-list" class="dim" style="white-space:pre-line" aria-live="polite">Press “Refresh problems” to check for problems. This can take up to a minute when a maker tool is down.</div>
-    </section>
-    <section class="panel" id="panel-settings" style="margin-top:16px">
-      <h2>Settings<span class="sp"></span><button id="settings-reload" class="small">Reload settings</button></h2>
-      <div class="row">
-        <button id="preset-fast" class="small">Fast draft</button>
-        <button id="preset-balanced" class="small">Balanced (recommended)</button>
-        <button id="preset-best" class="small">Best quality</button>
-      </div>
-      <p class="hint">Fast draft = quickest, softer picture, smaller files · Balanced = good quality without very long waits · Best quality = slowest and sharpest</p>
-      <p id="settings-status" class="dim" role="status"></p>
-      <div id="settings-form"><p class="dim">Loading settings…</p></div>
-      <details style="margin-top:14px">
-        <summary class="dim" style="cursor:pointer">Per-character voice speed &amp; pronunciations</summary>
-        <div class="row" style="margin-top:10px">
-          <input type="text" id="vs-name" placeholder="Character name" aria-label="Character name">
-          <input type="number" id="vs-speed" value="1" min="0.5" max="2" step="0.05" style="width:96px;flex:none" aria-label="Speed">
-          <button id="vs-save" class="small">Add/Set voice speed</button>
-        </div>
-        <p id="vs-current" class="dim">Character speeds: none set</p>
-        <div class="row">
-          <input type="text" id="tts-written" placeholder="Written (e.g. Talia)" aria-label="Written word">
-          <input type="text" id="tts-spoken" placeholder="Spoken as (e.g. TAH-lee-ah)" aria-label="Spoken as">
-          <button id="tts-save" class="small">Add/Set pronunciation</button>
-        </div>
-        <p id="tts-current" class="dim">Pronunciations: none set</p>
-        <p class="hint">How the voice should say a word — the written form is swapped for the spoken form before recording. A character's own speed wins over the episode speed (Create tab), which wins over the global speed here.</p>
-      </details>
-    </section>
-  </div></section>
+  </section>
   <section class="view" data-view="connect" tabindex="-1"><div class="connect-grid">
     <section class="panel" id="panel-connect">
       <h2>Connect models</h2>
@@ -514,7 +480,7 @@ const VIEW_TITLES = {
   create: ["Create", "Novel chapter → YouTube episode"],
   storyboard: ["Storyboard", "Scenes and stills"],
   history: ["History", "Jobs and finished episodes"],
-  studio: ["Studio", "Readiness, problems & settings"],
+  studio: ["Studio dashboard", "Pipeline dashboard (:8000)"],
   connect: ["Connect models", "Services, voice and first-run setup"],
 };
 function viewFromHash(h) {
@@ -532,9 +498,6 @@ function showView(name, focus) {
   if ($("topbar-crumb")) $("topbar-crumb").textContent = t[1];
   try { if (location.hash !== "#/" + name) history.replaceState(null, "", "#/" + name); } catch (e) {}
   window.scrollTo(0, 0);
-  if (name === "studio" && $("settings-form") && !$("settings-form").dataset.loaded) {
-    loadSettings();
-  }
   if (focus) { const v = document.querySelector(`[data-view="${name}"].view`); if (v) try { v.focus({ preventScroll: true }); } catch (e) { v.focus(); } }
 }
 document.querySelectorAll(".nav a[data-view]").forEach(a => a.addEventListener("click", e => {
@@ -567,13 +530,13 @@ const COMMANDS = [
   { label: "Go to Create", hint: "1", run: () => showView("create", true) },
   { label: "Go to Storyboard", hint: "2", run: () => showView("storyboard", true) },
   { label: "Go to History", hint: "3", run: () => showView("history", true) },
-  { label: "Go to Studio", hint: "4", run: () => showView("studio", true) },
+  { label: "Go to Studio dashboard", hint: "4", run: () => showView("studio", true) },
   { label: "Go to Connect models", hint: "5", run: () => showView("connect", true) },
   { label: "Generate episode", run: () => { showView("create", true); $("generate").focus(); } },
   { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
   { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },
   { label: "Start services", hint: "5", run: () => { showView("connect", true); const b = $("su-start"); if (b) b.focus(); } },
-  { label: "Open Studio (readiness & settings)", hint: "4", run: () => showView("studio", true) },
+  { label: "Open Studio dashboard", hint: "4", run: () => showView("studio", true) },
   { label: "Play voice preview", run: () => { showView("connect", false); const b = $("preview-btn"); if (b) b.click(); } },
 ];
 let cmdkIdx = 0, cmdkFiltered = COMMANDS, cmdkReturn = null;
@@ -647,7 +610,6 @@ function fillChapters(novelId) {
   $("novel-style").textContent = n && n.style ? ("look: " + n.style) : "";
   $("generate").disabled = !sel.value ||
     ["queued", "running"].includes(currentJob && currentJob.status);
-  resetReadiness();
   refreshStoryboard();
 }
 function fmtDur(j) {
@@ -999,383 +961,6 @@ async function refreshSettings() {
     $("settings-summary").textContent = "Settings (live from pipeline server): " + (bits.join(" · ") || "—");
   } catch (e) { $("settings-summary").textContent = "Settings: pipeline server not responding (open the Studio tab to see details)"; }
 }
-// ---- Native Studio view (readiness / problems / settings) -----------------
-// Talks to the pipeline server API through this app's /api/pipeline proxy —
-// the same endpoints the old embedded dashboard used, no iframe needed.
-const EXPERT_KEYS = new Set(["still_width", "still_height", "encode_crf", "burn_crf", "h3_steps",
-  "image_cfg", "image_seed_base", "face_check_enabled", "face_check_max_reframes",
-  "caption_safe_margin_v", "lufs_target"]);
-const SETTING_LABELS = {
-  animation_style: {cinematic: "Cinematic anime", "retro-cel": "Retro 90s cel", painterly: "Painterly light", gothic: "Dark gothic", noir: "Ink noir", soft: "Soft watercolor"},
-  platform: {youtube: "YouTube (wide)", landscape: "Wide screen (16:9)", tiktok: "TikTok (tall)", reels: "Reels (tall)", shorts: "Shorts (tall)", vertical: "Tall phone video"},
-  lipsync_engine: {echo: "Animate a still picture so it talks", latentsync: "Adjust the lips in an existing clip", s2v: "Speech-to-video fallback"},
-  quality: {fast: "Fast draft", final: "Final (best quality)"},
-};
-const SETTING_PRESETS = {
-  "Fast draft": {quality: "fast", encode_crf: 23, burn_crf: 21, voice_speed: 1.1},
-  "Balanced": {quality: "fast", encode_crf: 20, burn_crf: 18, voice_speed: 1.0},
-  "Best quality": {quality: "final", encode_crf: 18, burn_crf: 16, voice_speed: 1.0},
-};
-let musicTracks = null;
-async function pipeJson(path, opts, timeoutMs) {
-  const ms = timeoutMs || 60000;
-  const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), ms);
-  let r;
-  try {
-    r = await fetch(path, { ...(opts || {}), signal: ctl.signal });
-  } catch (e) {
-    throw new Error(e.name === "AbortError" ? `timed out after ${Math.round(ms / 1000)}s` : (e.message || "network error"));
-  } finally { clearTimeout(timer); }
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
-    const det = Array.isArray(d.detail) ? d.detail.map(x => (x && x.msg) || "invalid request").join("; ") : (d.detail || r.statusText);
-    const err = new Error(det);
-    err.status = r.status;
-    throw err;
-  }
-  return d;
-}
-function pipelineDown(e) {
-  if (e && e.status === 429) return " (the pipeline server is rate-limiting — wait a minute and retry)";
-  return (e && e.status >= 500) || /Failed to fetch|NetworkError|network error|timed out/i.test(String((e && e.message) || e))
-    ? " (is the pipeline server on :8000 running? Start services in Connect models.)" : "";
-}
-function syncCreateFromSettings(key, effective) {
-  // Keep Create-tab controls in step with Studio saves (quality/platform/
-  // subtitles are applied per-render from the Create controls themselves).
-  if (key === "quality" && ["fast", "final"].includes(effective)) {
-    $("quality").value = effective; qualityTouched = false; syncSegs();
-  } else if (key === "platform") {
-    const tall = ["tiktok", "reels", "shorts", "vertical"].includes(String(effective || "").toLowerCase());
-    $("platform").value = tall ? "tiktok" : (effective === "landscape" ? "landscape" : "youtube");
-  } else if (key === "subtitles") {
-    $("ov-subtitles").value = effective ? "1" : "0"; syncSegs();
-  }
-  refreshSettings();
-  primeOverridesFromSettings();
-  refreshHealth();
-}
-function settingStatusText(key, res) {
-  let shown = res && res.effective;
-  if (shown && typeof shown === "object") {
-    shown = Object.entries(shown).map(([k, v]) => key === "tts_replacements" ? `${k} → ${v}` : `${k} ${v}×`).join(", ") || "none set";
-  }
-  let t = res && res.clamped ? `Saved. Adjusted to the nearest safe value: ${shown}.` : `Saved. New value: ${shown}.`;
-  if (res && res.live_applied === false) t += " It applies to the next episode you start — the one rendering now keeps its old settings.";
-  return t;
-}
-async function saveSetting(key, value) {
-  const st = $("settings-status");
-  try {
-    const res = await pipeJson("/api/pipeline/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key, value }) });
-    const text = settingStatusText(key, res);
-    if (st) st.textContent = text;
-    toast(text, "ok");
-    syncCreateFromSettings(key, res && res.effective);
-    return res;
-  } catch (e) {
-    const text = `${key}: failed — ${e.message}${pipelineDown(e)}`;
-    if (st) st.textContent = text;
-    toast(text, "err");
-    return null;
-  }
-}
-function updateVsCurrent(vs) {
-  const el = $("vs-current"); if (!el) return;
-  const entries = vs && typeof vs === "object" ? Object.entries(vs) : [];
-  el.textContent = entries.length ? "Character speeds: " + entries.map(([k, v]) => `${k} ${v}×`).join(", ") : "Character speeds: none set";
-}
-function updateTtsCurrent(repls) {
-  const el = $("tts-current"); if (!el) return;
-  const entries = repls && typeof repls === "object" ? Object.entries(repls) : [];
-  el.textContent = entries.length ? "Pronunciations: " + entries.map(([k, v]) => `${k} → ${v}`).join(", ") : "Pronunciations: none set";
-}
-function renderSettings(schema, values) {
-  const form = $("settings-form"); if (!form) return;
-  const groups = new Map(), expert = [];
-  for (const spec of schema || []) {
-    if (!spec || !spec.key) continue;
-    if (EXPERT_KEYS.has(spec.key)) expert.push(spec);
-    else {
-      const g = spec.group || "Other";
-      if (!groups.has(g)) groups.set(g, []);
-      groups.get(g).push(spec);
-    }
-  }
-  if (expert.length) groups.set("Expert", expert);
-  const opts = (pairs, cur) => pairs.map(([v, l]) => `<option value="${esc(v)}"${String(cur) === String(v) ? " selected" : ""}>${esc(l)}</option>`).join("");
-  let html = "";
-  for (const [group, specs] of groups) {
-    html += `<div class="set-group"><h3 style="margin:0 0 6px">${esc(group)}${group === "Expert" ? " settings" : ""}</h3>`;
-    for (const spec of specs) {
-      const key = spec.key, val = values ? values[key] : undefined, label = esc(spec.label || key);
-      const hint = spec.hint ? ` <span class="hint">${esc(spec.hint)}</span>` : "";
-      const id = `set-${key}`;
-      if (key === "voice_speed") {
-        const pairs = [[0.9, "Slower"], [1, "Normal"], [1.1, "A bit faster"], [1.25, "Faster"]];
-        const cur = parseFloat(val);
-        if (!Number.isNaN(cur) && !pairs.some(p => p[0] === cur)) pairs.push([cur, `Custom (${val}×)`]);
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><select id="${esc(id)}" data-set="${esc(key)}" data-kind="float">${opts(pairs, pairs.some(p => p[0] === cur) ? cur : 1)}</select>${hint}</div>`;
-      } else if (key === "platform") {
-        const tall = ["tiktok", "reels", "shorts", "vertical"].includes(String(val || "").toLowerCase());
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><select id="${esc(id)}" data-set="${esc(key)}">${opts([["youtube", "Wide — YouTube & TV"], ["tiktok", "Tall — TikTok, Reels & Shorts"]], tall ? "tiktok" : "youtube")}</select>${hint}</div>`;
-      } else if (key === "music_track" && musicTracks) {
-        const pairs = [["", "Automatic — choose a suitable track for me"], ...musicTracks.map(t => [t, t])];
-        if (val && !musicTracks.includes(val)) pairs.push([val, `${val} (not found)`]);
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><select id="${esc(id)}" data-set="${esc(key)}">${opts(pairs, val || "")}</select>${hint}</div>`;
-      } else if (spec.type === "bool") {
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="checkbox" id="${esc(id)}" data-set="${esc(key)}" data-kind="bool"${val ? " checked" : ""} style="width:auto">${hint}</div>`;
-      } else if (spec.type === "select") {
-        const labels = SETTING_LABELS[key] || {};
-        const pairs = (spec.options || []).map(o => [o, labels[o] || o]);
-        const cur = (spec.options || []).includes(val) ? val : (spec.options && spec.options[0]);
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><select id="${esc(id)}" data-set="${esc(key)}">${opts(pairs, cur)}</select>${hint}</div>`;
-      } else if (spec.type === "int" || spec.type === "float") {
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="number" id="${esc(id)}" data-set="${esc(key)}" data-kind="${spec.type}" value="${esc(val ?? "")}"${spec.min !== undefined ? ` min="${esc(spec.min)}"` : ""}${spec.max !== undefined ? ` max="${esc(spec.max)}"` : ""} step="${spec.type === "int" ? 1 : 0.05}">${hint}</div>`;
-      } else if (spec.type === "string") {
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="text" id="${esc(id)}" data-set="${esc(key)}" data-kind="string" value="${esc(val ?? "")}"><button type="button" class="small" data-save-string="${esc(key)}">Save</button>${hint}</div>`;
-      } else {
-        html += `<div class="set-row"><span class="dim">${esc(key)}: ${esc(val ?? "—")}</span>${hint}</div>`;
-      }
-    }
-    html += `</div>`;
-  }
-  form.innerHTML = html || '<p class="dim">No settings returned by the pipeline server.</p>';
-  form.querySelectorAll("[data-set]").forEach(el => {
-    el.addEventListener("change", async () => {
-      const key = el.dataset.set, kind = el.dataset.kind;
-      let v = el.value;
-      if (kind === "bool") v = el.checked;
-      else if (kind === "float" || kind === "int") {
-        const n = Number(el.value);
-        if (el.value.trim() === "" || Number.isNaN(n)) {
-          toast(`${key}: enter a number.`, "err");
-          loadSettings();
-          return;
-        }
-        v = kind === "int" ? Math.trunc(n) : n;
-      }
-      else if (kind === "string") return;  // saved by its button
-      const res = await saveSetting(key, v);
-      // reflect server-clamped values back into the control
-      if (res && (kind === "int" || kind === "float") && res.effective !== undefined && res.effective !== null && typeof res.effective !== "object") {
-        el.value = res.effective;
-      }
-    });
-  });
-  form.querySelectorAll("[data-save-string]").forEach(btn => btn.onclick = () => {
-    const el = form.querySelector(`[data-set="${btn.dataset.saveString}"][data-kind="string"]`);
-    if (el) saveSetting(btn.dataset.saveString, el.value || "");
-  });
-}
-async function loadSettings() {
-  const st = $("settings-status");
-  try {
-    const [data, tracksRes] = await Promise.all([
-      pipeJson("/api/pipeline/settings"),
-      fetch("/api/pipeline/music/tracks").then(r => r.ok ? r.json() : {}).catch(() => ({})),
-    ]);
-    musicTracks = Array.isArray(tracksRes.tracks) ? tracksRes.tracks : null;
-    renderSettings(data.schema || [], data.values || {});
-    updateVsCurrent(data.values && data.values.voice_speeds);
-    updateTtsCurrent(data.values && data.values.tts_replacements);
-    const f = $("settings-form");
-    if (f) f.dataset.loaded = "1";
-    if (st) st.textContent = "Settings loaded.";
-    return true;
-  } catch (e) {
-    if (st) st.textContent = `Settings failed to load: ${e.message}${pipelineDown(e)}`;
-    return false;
-  }
-}
-async function applyPreset(name) {
-  const st = $("settings-status");
-  try {
-    const res = await pipeJson("/api/pipeline/settings/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values: SETTING_PRESETS[name] }) });
-    let t = `Preset applied: ${name} — settings saved.`;
-    if (res && res.clamped) t += " Some values were adjusted to the nearest safe value.";
-    if (res && res.live_applied === false) t += " It applies to the next episode you start — the one rendering now keeps its old settings.";
-    if (st) st.textContent = t;
-    toast(t, "ok");
-    syncCreateFromSettings("quality", SETTING_PRESETS[name].quality);
-    await loadSettings();
-  } catch (e) {
-    const t = `Preset not applied: ${e.message}${pipelineDown(e)}`;
-    if (st) st.textContent = t;
-    toast(t, "err");
-  }
-}
-if ($("settings-reload")) $("settings-reload").onclick = async () => {
-  const ok = await loadSettings();
-  toast(ok ? "Settings reloaded." : "Settings failed to load — see the Settings panel.", ok ? "ok" : "err");
-};
-if ($("preset-fast")) $("preset-fast").onclick = () => applyPreset("Fast draft");
-if ($("preset-balanced")) $("preset-balanced").onclick = () => applyPreset("Balanced");
-if ($("preset-best")) $("preset-best").onclick = () => applyPreset("Best quality");
-if ($("vs-save")) $("vs-save").onclick = async () => {
-  const name = $("vs-name").value.trim(), speed = parseFloat($("vs-speed").value);
-  if (!name) { toast("voice_speeds: give a character name first.", "err"); return; }
-  if (Number.isNaN(speed)) { toast("voice_speeds: speed must be a number.", "err"); return; }
-  const res = await saveSetting("voice_speeds", { [name]: speed });
-  if (res) await loadSettings();  // reload from disk: effective can be stale mid-render
-};
-if ($("tts-save")) $("tts-save").onclick = async () => {
-  const written = $("tts-written").value.trim(), spoken = $("tts-spoken").value.trim();
-  if (!written) { toast("tts_replacements: give the written word first.", "err"); return; }
-  if (!spoken) { toast("tts_replacements: give how it should be spoken first.", "err"); return; }
-  const res = await saveSetting("tts_replacements", { [written]: spoken });
-  if (res) await loadSettings();  // reload from disk: effective can be stale mid-render
-};
-// Readiness (preflight + approvals)
-let readyGen = 0;
-function resetReadiness() {
-  readyGen++;  // invalidate any check still in flight for the old selection
-  const verdict = $("ready-verdict"); if (!verdict) return;
-  verdict.className = "dim";
-  verdict.textContent = "Press “Check readiness” for the selected novel and chapter.";
-  const h = $("ready-hints"), a = $("ready-approvals");
-  if (h) h.textContent = "";
-  if (a) a.textContent = "";
-  ["ready-approve-rights", "ready-approve-director", "ready-approve-all"].forEach(id => { const b = $(id); if (b) b.disabled = false; });
-}
-function plainApprovalDetail(text) {
-  return String(text || "")
-    .replace(/^BLOCKER:\s*/, "")
-    .replaceAll("approved: False", "not yet confirmed")
-    .replaceAll("approved: True", "confirmed")
-    .replace(/ch(\d+)_director\.json not found/g, (_, n) => `director plan for chapter ${parseInt(n, 10)} not found yet`);
-}
-function renderReady(pf, ctx) {
-  const verdict = $("ready-verdict"), hints = $("ready-hints"), appr = $("ready-approvals");
-  if (!verdict) return;
-  const ready = !!pf.ready;
-  const where = ctx && ctx.title ? `${ctx.title} › Chapter ${ctx.ch}` : `Chapter ${ctx ? ctx.ch : "?"}`;
-  verdict.textContent = (ready ? `Ready ✔ — ${where} — press “Generate episode” (Create tab)`
-                                : `Not ready yet — ${where} — fix the ✘ items below`);
-  verdict.className = ready ? "okmsg" : "err";
-  hints.textContent = (pf.hints && pf.hints.length ? pf.hints.map(h => "- " + h).join("\n") : "- No blockers found.");
-  const labels = { rights: "Story & voice rights", director: "Director plan" };
-  const seen = {};
-  appr.textContent = (pf.approvals || []).map(a => {
-    seen[a.item] = !!a.ok;
-    const extra = (a.blockers && a.blockers.length ? a.blockers.map(plainApprovalDetail).join("; ") : plainApprovalDetail(a.detail || ""));
-    return `${a.ok ? "✔" : "✘"} ${labels[a.item] || a.item}${extra ? ": " + extra : ""}`;
-  }).join("\n");
-  const bR = $("ready-approve-rights"), bD = $("ready-approve-director"), bA = $("ready-approve-all");
-  if (bR) bR.disabled = !!seen.rights;
-  if (bD) bD.disabled = !!seen.director;
-  if (bA && seen.rights !== undefined && seen.director !== undefined) bA.disabled = !!(seen.rights && seen.director);
-}
-async function checkReadiness() {
-  const novel = $("novel").value, chRaw = $("chapter").value, ch = parseInt(chRaw || "1", 10);
-  const verdict = $("ready-verdict"), btn = $("ready-check");
-  if (!novel || !chRaw || Number.isNaN(ch)) {
-    if (verdict) { verdict.className = "err"; verdict.textContent = "Pick a novel and chapter first (Create tab), then check readiness."; }
-    return;
-  }
-  const gen = ++readyGen;
-  const found = (novels || []).find(n => n.id === novel);
-  const ctx = { novel, ch, title: found ? found.title : novel };
-  if (verdict) { verdict.className = "dim"; verdict.textContent = "Checking readiness… (can take a little while)"; }
-  if (btn) btn.disabled = true;
-  try {
-    const pf = await pipeJson(`/api/pipeline/preflight?chapter=${ch}&novel=${encodeURIComponent(novel)}`, undefined, 240000);
-    if (gen !== readyGen) return;  // selection changed mid-check; verdict would be stale
-    renderReady(pf, ctx);
-    toast(pf.ready ? "Ready ✔" : "Not ready yet — see Studio → Readiness.", pf.ready ? "ok" : "err");
-  } catch (e) {
-    if (gen !== readyGen) return;
-    if (verdict) { verdict.className = "err"; verdict.textContent = "Check failed: " + e.message + pipelineDown(e); }
-    const h = $("ready-hints"), a = $("ready-approvals");
-    if (h) h.textContent = "";
-    if (a) a.textContent = "";
-    ["ready-approve-rights", "ready-approve-director", "ready-approve-all"].forEach(id => { const b = $(id); if (b) b.disabled = false; });
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-async function approveItem(item) {
-  const novel = $("novel").value, ch = parseInt($("chapter").value || "1", 10);
-  const ids = ["ready-approve-rights", "ready-approve-director", "ready-approve-all"];
-  ids.forEach(id => { const b = $(id); if (b) b.disabled = true; });
-  try {
-    const res = await pipeJson("/api/pipeline/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ item, chapter: ch, novel }) });
-    const why = res.ok
-      ? (item === "rights" ? "Confirmed — rights saved." : "Confirmed — director plan saved.")
-      : (res.reason || (res.blockers && res.blockers.length ? res.blockers.map(plainApprovalDetail).join("; ") : "Not confirmed."));
-    toast(why, res.ok ? "ok" : "err");
-  } catch (e) { toast(e.message + pipelineDown(e), "err"); }
-  ids.forEach(id => { const b = $(id); if (b) b.disabled = false; });
-  checkReadiness();
-}
-if ($("ready-check")) $("ready-check").onclick = checkReadiness;
-if ($("ready-approve-rights")) $("ready-approve-rights").onclick = () => approveItem("rights");
-if ($("ready-approve-director")) $("ready-approve-director").onclick = () => approveItem("director");
-if ($("ready-approve-all")) $("ready-approve-all").onclick = async () => {
-  const novel = $("novel").value, ch = parseInt($("chapter").value || "1", 10);
-  const ids = ["ready-approve-rights", "ready-approve-director", "ready-approve-all"];
-  ids.forEach(id => { const b = $(id); if (b) b.disabled = true; });
-  try {
-    const res = await pipeJson("/api/pipeline/approve-all", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chapters: [ch], novel }) });
-    const n = (res.approved_director || []).length;
-    toast(res.ok ? `Confirmed: rights saved, and ${n} director plan(s) approved.` : "Not confirmed.", res.ok ? "ok" : "err");
-  } catch (e) { toast(e.message + pipelineDown(e), "err"); }
-  ids.forEach(id => { const b = $(id); if (b) b.disabled = false; });
-  checkReadiness();
-};
-// Problems (status errors + issues feed + audit hints)
-function isProblemLine(line) {
-  if (typeof line !== "string") return false;
-  const u = line.toUpperCase();
-  if (/\bPASS\b/.test(u) || u.includes("GATE OK")) return false;
-  return ["ERROR", "FAILED", "[FAIL]", ": FAIL", "[WARN]", "BLOCKER", "CRASH"].some(m => u.includes(m));
-}
-async function refreshProblems() {
-  const list = $("problems-list"); if (!list) return;
-  list.textContent = "Checking… (can take up to a minute when a maker tool is down)";
-  const lines = [];
-  const get = async p => { try { return await pipeJson(p, undefined, 120000); } catch (e) { return { _error: e.message }; } };
-  const [st, iss, aud] = await Promise.all([
-    get("/api/pipeline/status"),
-    get("/api/pipeline/issues"),
-    get("/api/pipeline/audit"),
-  ]);
-  if (st._error) lines.push(`- Could not reach the running status: ${st._error}`);
-  else {
-    const seen = new Set();
-    for (const e of (Array.isArray(st.errors) ? st.errors : [])) {
-      if (!isProblemLine(e)) continue;
-      const k = String(e).replace(/^\d{2}:\d{2}:\d{2}\s+/, "").trim();
-      if (seen.has(k)) continue;
-      seen.add(k);
-      lines.push(`- ${e}`);
-    }
-    const phase = st.progress && st.progress.phase;
-    if (!["done", "stopped", "idle", null, undefined].includes(phase)) {
-      for (const c of (Array.isArray(st.crash) ? st.crash : []).slice(-4)) lines.push(`- crash: ${c}`);
-    }
-  }
-  if (iss._error) lines.push(`- issues feed: ${iss._error} — wait a minute, then press Refresh problems again`);
-  else for (const i of (Array.isArray(iss.issues) ? iss.issues : [])) if (i && i.severity === "critical" && !i.resolved) lines.push(`- Needs fixing: ${i.symptom} → ${i.action}`);
-  if (aud._error) lines.push(`- audit feed: ${aud._error}`);
-  else for (const f of (Array.isArray(aud.findings) ? aud.findings : []).slice(0, 8)) if (f && (f.level === "error" || f.level === "warn")) lines.push(`- next: ${f.message} → ${f.action}`);
-  list.textContent = lines.length ? lines.join("\n") : "No problems found.";
-}
-if ($("problems-refresh")) $("problems-refresh").onclick = async () => {
-  const b = $("problems-refresh");
-  if (b) b.disabled = true;
-  try { await refreshProblems(); toast("Problems refreshed.", "ok"); }
-  finally { if (b) b.disabled = false; }
-};
-if ($("problems-resolve")) $("problems-resolve").onclick = async () => {
-  try {
-    const r = await api("/api/issues/resolve-native", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-    const d = await r.json().catch(() => ({}));
-    toast(`Cleared ${d.cleared ?? 0} blocking issue(s) natively.`, "ok");
-    refreshProblems();
-  } catch (e) { toast(e.message, "err"); }
-};
 $("preview-btn").onclick = async () => {
   $("preview-error").textContent = "";
   $("preview-btn").disabled = true;
@@ -1390,7 +975,7 @@ $("preview-btn").onclick = async () => {
   finally { $("preview-btn").disabled = false; }
 };
 $("novel").onchange = e => fillChapters(e.target.value);
-$("chapter").onchange = () => { resetReadiness(); refreshStoryboard(); };
+$("chapter").onchange = () => refreshStoryboard();
 $("sb-refresh").onclick = () => refreshStoryboard();
 
 // Connect-models wizard (installed copies): detect -> apply -> start.

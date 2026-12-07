@@ -676,21 +676,18 @@ class ComparisonTests(AnimeAppCase):
             r = client.get("/api/novels/testnovel/chapters/99/scenes")
             self.assertEqual(r.status_code, 404)
 
-    def test_studio_view_is_native_no_embedded_dashboard(self):
-        # The Studio view must be native (readiness/problems/settings);
-        # the old embedded-dashboard iframe is gone for good.
+    def test_studio_view_embeds_dashboard_with_left_menu(self):
+        # Studio tab embeds the :8000 dashboard (left-side menu, same theme
+        # as the app); the temporary native panels are gone.
         with self.make_client() as client:
             r = client.get("/")
             self.assertEqual(r.status_code, 200)
             html = r.text
-        self.assertNotIn('id="dash-frame"', html)
-        self.assertNotIn("8000/v3", html)
-        self.assertNotIn("Open Studio dashboard", html)
-        for marker in ('id="ready-check"', 'id="ready-approve-director"',
-                       'id="problems-refresh"', 'id="settings-form"',
-                       'id="preset-best"', 'id="vs-save"', 'id="tts-save"',
-                       'id="watch-player"', 'id="settings-status"'):
-            self.assertIn(marker, html)
+        self.assertIn('id="dash-frame"', html)
+        self.assertIn("8000/v3", html)
+        self.assertNotIn('id="settings-form"', html)
+        self.assertNotIn('id="ready-check"', html)
+        self.assertIn('id="watch-player"', html)
 
     def _scenes_file(self, entries, chapter=1):
         (self.novel / "scenes" / f"ch{chapter:03d}.json").write_text(
