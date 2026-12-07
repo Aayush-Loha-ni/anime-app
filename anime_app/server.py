@@ -46,7 +46,7 @@ HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
-APP_VERSION = "2.3.0"  # bump at release time; /api/update/check compares against this
+APP_VERSION = "2.4.0"  # bump at release time; /api/update/check compares against this
 
 # pipeline_server imports pipeline.* + json_util from the scripts dir; put it
 # on sys.path once so by-path pipeline modules (rights, publisher, release
@@ -1284,7 +1284,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         # This root's config first (clients.engine_config is pinned to
         # clients.py's own tree); fall back to it when this root has none.
         root_cfg = setup_mod._root_config(Path(root)) if root else {}
-        pub_cfg = (root_cfg or clients.engine_config()).get("publish") or {}
+        _full_cfg = root_cfg or clients.engine_config()
+        try:
+            pub_cfg = _pipeline_module("publisher").effective_publish_cfg(_full_cfg)
+        except Exception:
+            pub_cfg = _full_cfg.get("publish") or {}
         if not pub_cfg.get("enabled"):
             raise HTTPException(409, "publishing is disabled in config.json "
                                      "(publish.enabled=false) -- use the kit")

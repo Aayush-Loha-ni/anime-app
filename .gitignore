@@ -93,3 +93,6 @@ cosy-server/variants33/direct/
 installer/build/
 dist/
 anime_app/hermes-skill/scripts/config.json
+# Dashboard token files (runtime state, never source)
+tokens.json
+tokens.json.lock

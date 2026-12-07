@@ -45,9 +45,10 @@ _FORMAT = """{
 class ReferenceImageSelector:
     """Selects the most relevant reference images for a frame."""
 
-    def __init__(self, ollama_url: str, model: str):
+    def __init__(self, ollama_url: str, model: str, api_key=None):
         self.ollama_url = ollama_url
         self.model = model
+        self.api_key = api_key
 
     def _b64(self, path: str) -> str:
         with open(path, "rb") as f:
@@ -119,7 +120,8 @@ class ReferenceImageSelector:
             from json_util import oai_chat
             txt = oai_chat(self.ollama_url, self._messages(
                 frame_description, available,
-                list(zip(candidate_paths, candidate_texts))), timeout=120)
+                list(zip(candidate_paths, candidate_texts))), timeout=120,
+                model=self.model, api_key=self.api_key)
             m = __import__("re").search(r"\{.*\}", txt, flags=__import__("re").DOTALL)
             if not m:
                 return 0, "no JSON in response"
@@ -143,7 +145,7 @@ class ReferenceImageSelector:
         txt = oai_chat(self.ollama_url, [
             {"role": "system", "content": "Select the most relevant image indices for this frame description. Reply ONLY valid JSON with a 'indices' integer array."},
             {"role": "user", "content": f"Frame:\n{desc}\n\nImages:\n{human}\n\nSelect up to {max_ref} most relevant indices as JSON: {{\"indices\": []}}"}],
-            timeout=60)
+            timeout=60, model=self.model, api_key=self.api_key)
         max_ref = max(0, max_ref)
         m = _re.search(r"\{.*\}", txt, flags=_re.DOTALL)
         try:

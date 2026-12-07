@@ -40,12 +40,23 @@ def _cfg_url(cfg, key, default):
     return cfg.get(key) or default  # key present-but-null must not build "None/..." URLs
 
 
-def _probe(url, timeout=2.5):
+def _llm_base_url(cfg):
+    # Callers append /v1/...; hosted bases are pasted WITH /v1 — strip once.
+    base = str(_cfg_url(cfg, 'llm_url', 'http://127.0.0.1:8080')).rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+def _probe(url, timeout=2.5, headers=None):
     try:
-        r = httpx.get(url, timeout=timeout)
+        r = httpx.get(url, timeout=timeout, headers=headers)
         return r.status_code, r
     except Exception as e:
         return None, e
+
+
+def _bearer(cfg, key="llm_api_key"):
+    k = cfg.get(key) or ""
+    return {"Authorization": f"Bearer {k}"} if k else None
 
 
 def health(cfg=None):
@@ -53,14 +64,15 @@ def health(cfg=None):
     cfg = engine_config() if cfg is None else cfg
     out = {}
 
-    code, r = _probe(f"{_cfg_url(cfg, 'llm_url', 'http://127.0.0.1:8080')}/v1/models")
+    code, r = _probe(f"{_llm_base_url(cfg)}/v1/models",
+                     headers=_bearer(cfg))
     model_ids = []
     if code == 200:
         try:
             model_ids = [m.get("id") for m in r.json().get("data", [])]
         except Exception:
             pass
-    out["llm"] = {"ok": code == 200, "url": _cfg_url(cfg, 'llm_url', 'http://127.0.0.1:8080'),
+    out["llm"] = {"ok": code == 200, "url": _llm_base_url(cfg),
                   "models": model_ids,
                   "detail": "" if code == 200 else f"GET /v1/models -> {code or 'unreachable'}"}
 
@@ -68,22 +80,41 @@ def health(cfg=None):
     out["comfyui"] = {"ok": code == 200, "url": _cfg_url(cfg, 'comfyui_url', 'http://localhost:8188'),
                       "detail": "" if code == 200 else f"GET /system_stats -> {code or 'unreachable'}"}
 
-    code, r = _probe(f"{_cfg_url(cfg, 'tts_url', 'http://localhost:5003')}/health")
-    tts = {"ok": False, "url": _cfg_url(cfg, 'tts_url', 'http://localhost:5003'), "loaded": False, "stale": None,
-           "detail": f"GET /health -> {code or 'unreachable'}"}
-    if code == 200:
-        try:
-            body = r.json()
-            tts["loaded"] = bool(body.get("loaded"))
-            tts["stale"] = body.get("stale")
-            tts["engine"] = body.get("engine")
-            # Producer gate: status ok AND loaded AND not stale (ref changed).
-            tts["ok"] = body.get("status") == "ok" and tts["loaded"] and not tts["stale"]
-            tts["detail"] = "ok" if tts["ok"] else (
-                "ref.json changed since TTS start (stale) -- restart TTS"
-                if tts["stale"] else "TTS model not loaded yet")
-        except Exception as e:
-            tts["detail"] = f"/health unparsable: {e}"
+    if str(cfg.get("tts_provider", "local") or "local") == "local":
+        code, r = _probe(f"{_cfg_url(cfg, 'tts_url', 'http://localhost:5003')}/health")
+        tts = {"ok": False, "url": _cfg_url(cfg, 'tts_url', 'http://localhost:5003'), "loaded": False, "stale": None,
+               "detail": f"GET /health -> {code or 'unreachable'}"}
+        if code == 200:
+            try:
+                body = r.json()
+                tts["loaded"] = bool(body.get("loaded"))
+                tts["stale"] = body.get("stale")
+                tts["engine"] = body.get("engine")
+                # Producer gate: status ok AND loaded AND not stale (ref changed).
+                tts["ok"] = body.get("status") == "ok" and tts["loaded"] and not tts["stale"]
+                tts["detail"] = "ok" if tts["ok"] else (
+                    "ref.json changed since TTS start (stale) -- restart TTS"
+                    if tts["stale"] else "TTS model not loaded yet")
+            except Exception as e:
+                tts["detail"] = f"/health unparsable: {e}"
+    else:
+        # Hosted TTS: probe the API's models listing with its own auth;
+        # anything but a 200 is reported down (no silent ok from config).
+        if str(cfg.get("tts_provider") or "") == "elevenlabs":
+            probe_url = "https://api.elevenlabs.io/v1/models"
+            headers = {"xi-api-key": cfg.get("tts_api_key") or ""} if cfg.get("tts_api_key") else None
+        else:
+            base = str(cfg.get("tts_api_url") or "").rstrip("/")
+            probe_url = f"{base}/models" if base else ""
+            headers = _bearer(cfg, "tts_api_key")
+        if not probe_url:
+            tts = {"ok": False, "url": "", "loaded": False, "stale": False,
+                   "detail": "tts_api_url not configured"}
+        else:
+            code, _r = _probe(probe_url, headers=headers)
+            tts = {"ok": code == 200, "url": probe_url, "loaded": code == 200,
+                   "stale": False,
+                   "detail": "ok" if code == 200 else f"GET /models -> {code or 'unreachable'}"}
     out["tts"] = tts
 
     ffmpeg = shutil.which(str(cfg.get("ffmpeg") or "ffmpeg"))
@@ -102,16 +133,48 @@ def health(cfg=None):
                         "detail": "" if code == 200 else "pipeline dashboard :8000 not responding"}
 
     out["quality"] = cfg.get("quality", "fast")
-    out["ok"] = out["llm"]["ok"] and out["comfyui"]["ok"] and out["tts"]["ok"] and out["ffmpeg"]["ok"]
+    # ComfyUI is required only when a still/video provider resolves to it
+    # (both default there when unset, so local-default behavior is unchanged);
+    # hosted fal/openai-compatible stills+video make a dead ComfyUI irrelevant.
+    # The comfyui pill above still reports the raw probe either way.
+    comfy_needed = (str(cfg.get("image_provider") or "comfyui") == "comfyui"
+                    or str(cfg.get("video_provider") or "comfyui") == "comfyui")
+    out["ok"] = (out["llm"]["ok"] and (out["comfyui"]["ok"] or not comfy_needed)
+                 and out["tts"]["ok"] and out["ffmpeg"]["ok"])
     return out
 
 
 def tts_synth(text, speed=1.0, cfg=None, timeout=300):
     """One preview line through the real TTS server. Returns WAV bytes."""
     cfg = engine_config() if cfg is None else cfg
-    url = f"{_cfg_url(cfg, 'tts_url', 'http://localhost:5003')}/cosy"
-    r = httpx.post(url, json={"text": text[:600], "speed": float(speed)},
-                   timeout=httpx.Timeout(timeout, connect=10.0))
+    provider = str(cfg.get("tts_provider", "local") or "local")
+    if provider == "openai-compatible":
+        base = str(cfg.get("tts_api_url") or "").rstrip("/")
+        if not base:
+            raise ValueError("tts_api_url is not configured "
+                             "(Settings -> APIs -> Voice API URL)")
+        payload = {"model": cfg.get("tts_api_model") or "tts-1",
+                   "input": text[:600],
+                   "voice": cfg.get("tts_voice") or "alloy",
+                   "response_format": "wav"}
+        if "together" not in base.lower():
+            payload["speed"] = float(speed)
+        r = httpx.post(f"{base}/audio/speech", json=payload,
+                       headers=_bearer(cfg, "tts_api_key"),
+                       timeout=httpx.Timeout(timeout, connect=10.0))
+    elif provider == "elevenlabs":
+        voice = str(cfg.get("tts_voice") or "").strip()
+        headers = {"xi-api-key": cfg.get("tts_api_key") or ""} if cfg.get("tts_api_key") else None
+        r = httpx.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=wav_24000",
+            json={"text": text[:600],
+                  "model_id": cfg.get("tts_api_model") or "eleven_multilingual_v2",
+                  "voice_settings": {"speed": float(speed)}},
+            headers=headers, timeout=httpx.Timeout(timeout, connect=10.0))
+    else:
+        url = f"{_cfg_url(cfg, 'tts_url', 'http://localhost:5003')}/cosy"
+        r = httpx.post(url, json={"text": text[:600], "speed": float(speed)},
+                       timeout=httpx.Timeout(timeout, connect=10.0))
     r.raise_for_status()
     return r.content
 
@@ -174,7 +237,8 @@ def llm_publish_copy(title, chapter_excerpt, cfg=None, timeout=120):
         '{"title": "...", "description": "...", "hashtags": ["...", ...]}')
     try:
         r = httpx.post(
-            f"{_cfg_url(cfg, 'llm_url', 'http://127.0.0.1:8080')}/v1/chat/completions",
+            f"{_llm_base_url(cfg)}/v1/chat/completions",
+            headers=_bearer(cfg),
             json={"model": cfg.get("llm_model"), "stream": False,
                   "temperature": 0.7, "max_tokens": 600,
                   "messages": [{"role": "user", "content": prompt}]},

@@ -1491,6 +1491,81 @@ SETTINGS_SCHEMA = [
              "the face, hair, wardrobe and lighting carry across cuts. ON = "
              "fewer identity jumps; OFF = slightly faster.",
      "type": "bool"},
+    # Hosted APIs (optional): each service falls back to its local default
+    # when its provider key is unset/comfyui/local, so local-only installs
+    # are unaffected. Placed last in the schema: renderSettings appends the
+    # client-side Expert group after every schema group, so APIs still
+    # renders before Expert.
+    {"key": "llm_url", "group": "APIs", "label": "Script LLM URL",
+     "hint": "Local llama.cpp http://127.0.0.1:8080 or hosted base ending /v1.",
+     "type": "string"},
+    {"key": "llm_model", "group": "APIs", "label": "Script LLM model",
+     "hint": "Model name sent to the LLM URL above; leave blank for the local model's default.",
+     "type": "string"},
+    {"key": "llm_api_key", "group": "APIs", "label": "Script LLM API key",
+     "hint": "Stored only in config.json on this machine; leave blank for local.",
+     "type": "string"},
+    {"key": "vlm_api_model", "group": "APIs", "label": "Vision model (hosted)",
+     "hint": "Optional hosted vision model; blank uses the script LLM model.",
+     "type": "string"},
+    {"key": "image_provider", "group": "APIs", "label": "Image provider",
+     "hint": "ComfyUI = local stills. fal or an OpenAI-compatible API = hosted stills.",
+     "type": "select", "options": ["comfyui", "openai-compatible", "fal"]},
+    {"key": "image_api_url", "group": "APIs", "label": "Image API URL",
+     "hint": "Base URL for an openai-compatible image API (the /images/generations path is added); unused by ComfyUI and fal.",
+     "type": "string"},
+    {"key": "image_api_key", "group": "APIs", "label": "Image API key",
+     "hint": "Stored only in config.json on this machine; leave blank for ComfyUI.",
+     "type": "string"},
+    {"key": "image_api_model", "group": "APIs", "label": "Image API model",
+     "hint": "Provider-specific; fal default is fal-ai/qwen-image.",
+     "type": "string"},
+    {"key": "video_provider", "group": "APIs", "label": "Video provider",
+     "hint": "ComfyUI = local motion clips. fal = hosted motion clips.",
+     "type": "select", "options": ["comfyui", "fal"]},
+    {"key": "video_api_url", "group": "APIs", "label": "Video API URL",
+     "hint": "fal queue base URL. Default https://queue.fal.run.",
+     "type": "string"},
+    {"key": "video_api_key", "group": "APIs", "label": "Video API key",
+     "hint": "Stored only in config.json on this machine. The same fal key can go here and in image_api_key.",
+     "type": "string"},
+    {"key": "video_api_model", "group": "APIs", "label": "Video API model",
+     "hint": "Default minimax/h3/image-to-video.",
+     "type": "string"},
+    {"key": "video_lipsync_model", "group": "APIs", "label": "Lip-sync model",
+     "hint": "Default fal-ai/echomimic-v3.",
+     "type": "string"},
+    {"key": "tts_provider", "group": "APIs", "label": "Voice (TTS) provider",
+     "hint": "Local = the cloned-voice server on this machine. Hosted = an API voice service.",
+     "type": "select", "options": ["local", "openai-compatible", "elevenlabs"]},
+    {"key": "tts_api_url", "group": "APIs", "label": "Voice API URL",
+     "hint": "Base URL for an openai-compatible TTS API; unused by the local server and ElevenLabs.",
+     "type": "string"},
+    {"key": "tts_api_key", "group": "APIs", "label": "Voice API key",
+     "hint": "Stored only in config.json on this machine; leave blank for local.",
+     "type": "string"},
+    {"key": "tts_api_model", "group": "APIs", "label": "Voice API model",
+     "hint": "Model name sent to the voice API (e.g. a TTS model id); blank uses the provider default.",
+     "type": "string"},
+    {"key": "tts_voice", "group": "APIs", "label": "Voice name / id",
+     "hint": "Provider voice name/id sent to the voice API.",
+     "type": "string"},
+    {"key": "publish_enabled", "group": "Publish", "label": "Auto-publish finished episodes",
+     "hint": "OFF by default. When ON, a finished episode uploads itself after the rights check passes. "
+              "Platform sign-in is separate: run `python -m pipeline.publisher auth youtube` (or instagram/tiktok) once, "
+              "and `auth upload-post` for facebook/x (linked inside Upload-Post). "
+              "Tokens are stored in ~/.anime_pipeline_publish.json, never in this app.",
+     "type": "bool"},
+    {"key": "publish_platforms", "group": "Publish", "label": "Publish platforms",
+     "hint": "Comma-separated: youtube, instagram, tiktok, facebook, x. Empty = publish nowhere even when enabled above.",
+     "type": "string"},
+    {"key": "publish_privacy", "group": "Publish", "label": "Publish privacy",
+     "hint": "Private is the safe default — only you can see it until you change it on the platform.",
+     "type": "select", "options": ["private", "unlisted", "public"]},
+    {"key": "publish_instagram_video_url", "group": "Publish", "label": "Instagram video URL",
+     "hint": "Instagram cannot receive the file directly — Meta fetches it from this public URL "
+              "(e.g. a cloudflared quick tunnel over the episode folder). Leave blank if not using Instagram.",
+     "type": "string"},
 ]
 
 
@@ -1502,6 +1577,23 @@ def _read_disk_config():
         return {}
 
 
+_SECRET_MASK = "********"
+
+
+def _is_secret_key(key):
+    return isinstance(key, str) and key.endswith("_api_key")
+
+
+def _redact_secret_values(values):
+    """*_api_key values never leave this server in responses (the settings
+    API is proxied to :8010 unauthenticated on loopback). A non-empty stored
+    key is reported as _SECRET_MASK; sending the mask back means 'keep'."""
+    if not isinstance(values, dict):
+        return values
+    return {k: (_SECRET_MASK if v else v) if _is_secret_key(k) else v
+            for k, v in values.items()}
+
+
 @app.get("/api/settings")
 async def api_settings_get():
     disk = _read_disk_config()
@@ -1509,7 +1601,7 @@ async def api_settings_get():
     values["voice_speeds"] = disk.get("voice_speeds", ep.CONFIG.get("voice_speeds", {}))
     values["tts_replacements"] = disk.get(
         "tts_replacements", ep.CONFIG.get("tts_replacements", {}))
-    return {"schema": SETTINGS_SCHEMA, "values": values}
+    return {"schema": SETTINGS_SCHEMA, "values": _redact_secret_values(values)}
 
 
 class SettingsReq(BaseModel):
@@ -1580,6 +1672,12 @@ async def api_settings_set(request: Request, req: SettingsReq):
     spec = next((s for s in SETTINGS_SCHEMA if s["key"] == req.key), None)
     if not spec:
         raise HTTPException(400, f"Setting '{req.key}' is not dashboard-editable")
+    if _is_secret_key(req.key) and req.value == _SECRET_MASK:
+        # Redacted placeholder round-tripped by the UI: keep the stored key.
+        kept = bool(_read_disk_config().get(req.key))
+        shown = _SECRET_MASK if kept else ""
+        return {"saved": {req.key: shown}, "live_applied": not _live_render(),
+                "effective": shown, "requested": shown, "clamped": False}
     v = req.value
     try:
         t = spec["type"]
@@ -1655,6 +1753,11 @@ async def api_settings_set(request: Request, req: SettingsReq):
             logging.getLogger("settings").warning(
                 "live settings update failed for %s: %s", req.key, e)
     effective = ep.CONFIG.get(req.key)
+    if _is_secret_key(req.key):
+        shown = _SECRET_MASK if v else v
+        return {"saved": {req.key: shown}, "live_applied": live_applied,
+                "effective": _SECRET_MASK if effective else effective,
+                "requested": shown, "clamped": effective != req.value}
     return {"saved": {req.key: v}, "live_applied": live_applied,
             "effective": effective, "requested": req.value,
             "clamped": effective != req.value}
@@ -1765,6 +1868,8 @@ async def api_settings_batch(request: Request, req: SettingsBatchReq):
         spec = specs.get(key)
         if not spec:
             raise HTTPException(400, f"Setting '{key}' is not dashboard-editable")
+        if _is_secret_key(key) and v == _SECRET_MASK:
+            continue  # redacted placeholder: keep the stored key
         cv = _clean_setting_value(spec, v)
         clean[key] = cv
         if cv != v:
@@ -1801,8 +1906,11 @@ async def api_settings_batch(request: Request, req: SettingsBatchReq):
             live_applied = False
             logging.getLogger("settings").warning(
                 "live settings update failed for batch: %s", e)
-    return {"saved": clean, "live_applied": live_applied, "applied": applied,
-            "requested": req.values, "clamped": clamped}
+    return {"saved": _redact_secret_values(clean),
+            "live_applied": live_applied,
+            "applied": _redact_secret_values(applied),
+            "requested": _redact_secret_values(req.values),
+            "clamped": clamped}
 
 
 @app.get("/api/music/tracks")

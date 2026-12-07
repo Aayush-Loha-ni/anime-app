@@ -257,15 +257,21 @@ def loads_json(text: str) -> object:
         return json.loads(cleaned)
 
 
-def oai_chat(base_url, messages, timeout=120, max_tokens=300, temperature=0.1):
+def oai_chat(base_url, messages, timeout=120, max_tokens=300, temperature=0.1,
+             model=None, api_key=None):
     """Chat completion against an OpenAI-compatible server (llama-server).
     Returns the assistant text; raises on HTTP/parse failure."""
     import urllib.request
     payload = {"messages": messages, "temperature": float(temperature),
                "max_tokens": int(max_tokens), "stream": False}
+    if model:
+        payload["model"] = model
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
                                  data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"},
+                                 headers=headers,
                                  method="POST")
     # Context manager: this is a long-lived dashboard process, and a leaked
     # socket per call is a real leak, not a CPython-refcounting detail.

@@ -1,0 +1,16 @@
+[package]
+name = "anime-creator"
+version = "2.4.0"
+edition = "2021"
+description = "Anime Creator desktop shell"
+authors = ["Anime Creator"]
+
+[lib]
+name = "anime_creator_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }

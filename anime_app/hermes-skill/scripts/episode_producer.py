@@ -542,6 +542,7 @@ _STILL_CFG_KEYS = (
     "sheet_anchor_denoise", "sheet_anchor_head_span", "sheet_anchor_head_frac",
     "animation_style", "width", "height", "platform",
     "still_width", "still_height",
+    "image_provider", "image_api_model",
 )
 # auto_tune is a DICT and is handled separately below: the still path reads
 # exactly one field of it (`auto_tune.image_steps`), while `auto_tune.history`
@@ -586,6 +587,12 @@ def _visual_fingerprint(scene, still_path=None):
         _h.update(b"\x00")
 
     for key in _STILL_CFG_KEYS:
+        # ponytail: the hosted-provider keys enter the hash only off-ComfyUI,
+        # so the default local fingerprint (and every cached still) is
+        # byte-identical until the provider actually changes.
+        if key in ("image_provider", "image_api_model") and str(
+                CONFIG.get("image_provider", "comfyui") or "comfyui") == "comfyui":
+            continue
         _feed(f"cfg:{key}", CONFIG.get(key))
     # Only the sampled field of auto_tune, not the dict and not its history.
     _auto = CONFIG.get("auto_tune")
@@ -1345,11 +1352,11 @@ def _comfy_output_filename(entry):
 
 
 # --- HTTP Helpers --------------------------------------------------
-def http_get(url, timeout=30):
+def http_get(url, timeout=30, headers=None):
     last = None
     for attempt in range(3):
         try:
-            req = urllib.request.Request(url)
+            req = urllib.request.Request(url, headers=headers or {})
             resp = urllib.request.urlopen(req, timeout=timeout)
             return loads_json(resp.read().decode("utf-8"))
         # http.client.IncompleteRead is NOT an OSError, so a body truncated in
@@ -1372,13 +1379,14 @@ class ComfyUIError(Exception):
         super().__init__(f"ComfyUI HTTP {code}: {body[:800]}")
 
 
-def http_post_json(url, payload, timeout=60):
+def http_post_json(url, payload, timeout=60, headers=None):
     body = json.dumps(payload).encode("utf-8")
     for attempt in range(3):
         try:
             req = urllib.request.Request(
                 url, data=body,
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json", **(headers or {})},
+                method="POST")
             resp = urllib.request.urlopen(req, timeout=timeout)
             return loads_json(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
@@ -1399,18 +1407,44 @@ def http_post_json(url, payload, timeout=60):
                 raise
 
 def _llm_base():
-    return (CONFIG.get("llm_url") or CONFIG.get("ollama_url")
+    base = (CONFIG.get("llm_url") or CONFIG.get("ollama_url")
             or "http://127.0.0.1:8080").rstrip("/")
+    # Callers append /v1/...; users paste hosted bases WITH /v1 (the schema
+    # hint and Connect preset both say so) — strip it once here.
+    return base[:-3] if base.endswith("/v1") else base
 
 
 def _llm_model():
     return CONFIG.get("llm_model") or CONFIG.get("ollama_model") or ""
 
 
+def _llm_hosted():
+    """True when llm_url points off-box (hosted/OpenAI-compatible API)."""
+    url = CONFIG.get("llm_url") or CONFIG.get("ollama_url") or ""
+    try:
+        host = (urlparse(str(url)).hostname or "").lower()
+    except Exception:
+        return False
+    return bool(host) and host not in ("127.0.0.1", "localhost", "::1")
+
+
+def _llm_auth_headers():
+    key = CONFIG.get("llm_api_key") or ""
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _llm_headers_kw():
+    # Only pass the kwarg when a key is set, so the default local call
+    # shape (and wire bytes) stay exactly as before.
+    h = _llm_auth_headers()
+    return {"headers": h} if h else {}
+
+
 def llm_health(timeout=5):
     """True when the OpenAI-compatible LLM server answers."""
     try:
-        r = http_get(f"{_llm_base()}/v1/models", timeout=timeout)
+        r = http_get(f"{_llm_base()}/v1/models", timeout=timeout,
+                     **_llm_headers_kw())
         return bool(r and (r.get("data") or r.get("object") == "list"))
     except Exception:
         return False
@@ -1439,7 +1473,8 @@ def llm_chat(messages, timeout=300, temperature=None, seed=None, max_tokens=4096
         payload["seed"] = _seed
     if max_tokens:
         payload["max_tokens"] = int(max_tokens)
-    result = http_post_json(f"{_llm_base()}/v1/chat/completions", payload, timeout=timeout)
+    result = http_post_json(f"{_llm_base()}/v1/chat/completions", payload,
+                            timeout=timeout, **_llm_headers_kw())
     try:
         _choice = result["choices"][0]
         _LAST_FINISH_REASON = str(_choice.get("finish_reason") or "?")
@@ -1492,7 +1527,8 @@ def _reference_selector():
     with _sel_lock:
         if not hasattr(_reference_selector, "_inst"):
             _reference_selector._inst = ReferenceImageSelector(
-                _llm_base(), _pick_vlm() or _llm_model())
+                _llm_base(), _pick_vlm() or _llm_model(),
+                api_key=CONFIG.get("llm_api_key") or None)
         return _reference_selector._inst
 
 
@@ -1500,7 +1536,8 @@ def _best_image_selector():
     with _sel_lock:
         if not hasattr(_best_image_selector, "_inst"):
             _best_image_selector._inst = BestImageSelector(
-                _llm_base(), _pick_vlm() or _llm_model())
+                _llm_base(), _pick_vlm() or _llm_model(),
+                api_key=CONFIG.get("llm_api_key") or None)
         return _best_image_selector._inst
 
 
@@ -2665,6 +2702,8 @@ def _wait_vram_drained(deadline_s=30, quiet_mib=256, quiet_polls=2):
 
 def unload_llm():
     """Stop the LLM server on :8080 so ComfyUI gets full VRAM (relaunch via watchdog/supervisor)."""
+    if _llm_hosted():
+        return True  # hosted API: nothing local to stop
     try:
         if _sibling_render_live():
             log("  [WARN] sibling render owns the machine — refusing LLM kill")
@@ -2691,7 +2730,8 @@ def unload_llm():
 def _serving_id():
     """Model id currently serving :8080 ('' when down). Profile-agnostic."""
     try:
-        r = http_get(f"{_llm_base()}/v1/models", timeout=5)
+        r = http_get(f"{_llm_base()}/v1/models", timeout=5,
+                     **_llm_headers_kw())
         ids = [m.get("id", "") for m in r.get("data", [])]
         return ids[0] if ids else ""
     except Exception:
@@ -2707,6 +2747,9 @@ def _vlm_id():
 def ensure_vlm():
     global _vlm_consecutive_failures
     """Swap the :8080 slot to the vision profile for grading phases."""
+    if _llm_hosted():
+        return bool(CONFIG.get("llm_vision_enabled", False)) and bool(
+            CONFIG.get("vlm_api_model") or _llm_model())
     if not bool(CONFIG.get("llm_vision_enabled", False)):
         return False
     if _pick_vlm():
@@ -2746,6 +2789,8 @@ def ensure_vlm():
 
 def stop_vlm():
     """Vacate the :8080 slot after grading (motion/TTS phases need the VRAM)."""
+    if _llm_hosted():
+        return True  # hosted API: nothing local to stop
     try:
         if not _is_vlm_serving():
             return True
@@ -2776,6 +2821,8 @@ def ensure_llm():
     render must be able to bring the model back itself, exactly when it
     needs it.
     """
+    if _llm_hosted():
+        return llm_health(timeout=5)
     if not llm_health(timeout=5):
         log("  [LLM] :8080 is down - starting the text model", 1)
         try:
@@ -3139,6 +3186,8 @@ def start_tts_server(wait_s=420):
     Reuses the same launch pair as the preflight service check (TTS_PYTHON /
     TTS_SERVER) instead of inventing a second launcher.
     """
+    if _tts_provider() != "local":
+        return True  # hosted TTS: nothing to spawn
     if check_tts_server():
         return True
     if not (TTS_SERVER.exists() and Path(TTS_PYTHON).exists()):
@@ -4701,6 +4750,243 @@ def _setting_key_for(scene_text, location=""):
     return "white_sky_city"
 
 
+def _lora_trigger_suffix(scene):
+    """LoRA trigger suffix the ComfyUI still prompt would carry, as ", tok...".
+
+    Hoisted out of build_workflow so the hosted still path sends the same
+    final prompt bytes ComfyUI would. Mirrors that code exactly: a usable
+    character LoRA on disk gates the token, the bible's lora_trigger (empty =
+    none) wins, else the global token only rides its configured owner's LoRA;
+    the novel style LoRA's own trigger always appends.
+    """
+    _is_qwen = "qwen" in str(CONFIG.get("checkpoint", "")).lower()
+    _trigger, _ck_found = None, None
+    for _cand in _lora_candidate_order(scene):
+        _hits = sorted(f for _d in _comfy_dirs("models")
+                       if (_d / "loras").exists()
+                       for f in (_d / "loras").glob(f"{_cand}*.safetensors"))
+        if _hits and _is_qwen:
+            _qwen_hits = [f for f in _hits if _lora_is_qwen(f)]
+            _hits = _qwen_hits or _hits
+        if _hits:
+            if _is_qwen and not _lora_is_qwen(_hits[-1]):
+                break  # SDXL-only LoRA on a Qwen DiT: comfy loads nothing
+            _ck_found = _cand
+            break
+    if _ck_found is not None:
+        _bib = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
+        _per = (_bib.get(_ck_found) or {}).get("lora_trigger")
+        if _per is not None:
+            _trigger = str(_per).strip() or None
+        else:
+            _owner = str(CONFIG.get("qwen_lora_trigger_owner", "") or "")
+            _trigger = (str(CONFIG.get("qwen_lora_trigger", "")).strip()
+                        if _owner and _ck_found == _owner else None)
+    suffix = f", {_trigger}" if _trigger else ""
+    _style_lora = _novel_style_lora()
+    if _style_lora and _style_lora.get("trigger"):
+        suffix += f", {_style_lora['trigger']}"
+    return suffix
+
+
+def _fal_key():
+    return CONFIG.get("video_api_key") or CONFIG.get("image_api_key") or ""
+
+
+def _fal_base():
+    return str(CONFIG.get("video_api_url") or "https://queue.fal.run").rstrip("/")
+
+
+def _fetch_bytes(url, timeout=300):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return r.read()
+
+
+def _fal_poll_result(submit, api_key, timeout_s=900, interval_s=5):
+    """Poll a fal queue submit (status_url/response_url verbatim) to a payload."""
+    status_url = submit.get("status_url")
+    response_url = submit.get("response_url")
+    headers = {"Authorization": f"Key {api_key}"} if api_key else {}
+    if not status_url:
+        if response_url:
+            return http_get(response_url, timeout=120, headers=headers)
+        raise RuntimeError(f"fal submit returned no status_url: {str(submit)[:200]}")
+    deadline = time.time() + max(1, int(timeout_s))
+    while True:
+        st = http_get(status_url, timeout=60, headers=headers)
+        status = str((st or {}).get("status") or "").upper()
+        if status in ("COMPLETED", "COMPLETE", "SUCCESS", "SUCCEEDED"):
+            if response_url:
+                return http_get(response_url, timeout=120, headers=headers)
+            return st
+        if status in ("ERROR", "FAILED", "FAILURE", "CANCELLED"):
+            raise RuntimeError(f"fal job failed: {str(st)[:300]}")
+        if time.time() >= deadline:
+            raise RuntimeError(f"fal job timed out after {int(timeout_s)}s")
+        time.sleep(interval_s)
+
+
+def _fal_media_url(result):
+    """First downloadable URL in a fal payload (video/images/url shapes)."""
+    if not isinstance(result, dict):
+        return None
+    for key in ("video", "videos", "image", "images", "output", "url", "file_url"):
+        v = result.get(key)
+        if isinstance(v, dict) and v.get("url"):
+            return v["url"]
+        if isinstance(v, list) and v and isinstance(v[0], dict) and v[0].get("url"):
+            return v[0]["url"]
+        if isinstance(v, str) and v.startswith("http"):
+            return v
+    return None
+
+
+def _fal_upload_file(path):
+    """Upload a local file to fal's CDN and return its public URL.
+
+    Verified against fal docs (fal-cdn page + JS SDK fall back chain):
+    1. POST rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3
+       (Authorization: Key <key>) {content_type, file_name}
+       -> {upload_url, file_url}; then PUT the raw bytes to upload_url.
+    2. Token fallback: POST rest.alpha.fal.ai/storage/auth/token
+       ?storage_type=fal-cdn-v3 -> {token, token_type, base_url}; then
+       POST {base_url}/files/upload with the raw bytes -> {access_url}.
+    """
+    path = Path(path)
+    key = _fal_key()
+    data = path.read_bytes()
+    _mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".webp": "image/webp", ".wav": "audio/wav", ".mp3": "audio/mpeg",
+             ".mp4": "video/mp4"}.get(path.suffix.lower(), "application/octet-stream")
+    auth = {"Authorization": f"Key {key}"} if key else {}
+    errors = []
+    try:
+        init = http_post_json(
+            "https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3",
+            {"content_type": _mime, "file_name": path.name}, timeout=60,
+            headers=auth)
+        upload_url, file_url = init.get("upload_url"), init.get("file_url")
+        if upload_url and file_url:
+            req = urllib.request.Request(
+                upload_url, data=data, headers={"Content-Type": _mime}, method="PUT")
+            with urllib.request.urlopen(req, timeout=600) as r:
+                r.read()
+            return file_url
+        errors.append(f"initiate reply missing upload_url/file_url: {str(init)[:120]}")
+    except Exception as e:
+        errors.append(str(e)[:160])
+    try:
+        tok = http_post_json(
+            "https://rest.alpha.fal.ai/storage/auth/token?storage_type=fal-cdn-v3",
+            {}, timeout=60, headers=auth)
+        base = str(tok.get("base_url") or "").rstrip("/")
+        token, ttype = tok.get("token"), tok.get("token_type") or "Bearer"
+        if base and token:
+            req = urllib.request.Request(
+                f"{base}/files/upload", data=data, method="POST",
+                headers={"Authorization": f"{ttype} {token}",
+                         "Content-Type": _mime,
+                         "X-Fal-File-Name": path.name})
+            with urllib.request.urlopen(req, timeout=600) as r:
+                body = loads_json(r.read().decode("utf-8"))
+            if body.get("access_url"):
+                return body["access_url"]
+            errors.append(f"upload reply missing access_url: {str(body)[:120]}")
+        else:
+            errors.append(f"token reply missing base_url/token: {str(tok)[:120]}")
+    except Exception as e:
+        errors.append(str(e)[:160])
+    raise RuntimeError(f"fal CDN upload failed for {path.name}: {'; '.join(errors)}")
+
+
+def _find_staged_input(name):
+    """Real path for a staged bare filename via the ComfyUI input dirs."""
+    if not name:
+        return None
+    p = Path(str(name))
+    if p.is_file():
+        return p
+    for d in _comfy_dirs("input"):
+        cand = d / p.name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _generate_still_api(prompt_text, negative, gen_w, gen_h, seed, save_prefix):
+    """Hosted still (openai-compatible / fal). Bare filename, or None on failure.
+
+    Callers keep their existing retry/None semantics: any API failure is
+    logged and returns None exactly like a failed ComfyUI submit.
+    """
+    try:
+        provider = str(CONFIG.get("image_provider", "comfyui") or "comfyui")
+        if provider == "fal":
+            key = CONFIG.get("image_api_key") or CONFIG.get("video_api_key") or ""
+            _auto = CONFIG.get("auto_tune") or {}
+            _steps = int(_auto.get("image_steps", 25)) if isinstance(_auto, dict) else 25
+            payload = {
+                "prompt": prompt_text,
+                "negative_prompt": negative,
+                "image_size": {"width": int(gen_w), "height": int(gen_h)},
+                "num_inference_steps": _steps,
+                "seed": int(seed),
+                "output_format": "png",
+                "num_images": 1,
+            }
+            model = str(CONFIG.get("image_api_model") or "fal-ai/qwen-image")
+            headers = {"Authorization": f"Key {key}"} if key else {}
+            submit = http_post_json(f"{_fal_base()}/{model}", payload,
+                                    timeout=120, headers=headers)
+            result = _fal_poll_result(
+                submit, key,
+                timeout_s=int(CONFIG.get("image_api_timeout", 900) or 900),
+                interval_s=5)
+            url = _fal_media_url(result)
+            if not url:
+                raise RuntimeError(f"fal still reply has no image url: {str(result)[:200]}")
+            data = _fetch_bytes(url)
+        else:  # openai-compatible (NO negative_prompt: that API has no such param)
+            key = CONFIG.get("image_api_key") or ""
+            base = str(CONFIG.get("image_api_url") or "").rstrip("/")
+            if not base:
+                raise RuntimeError("image_api_url not configured for openai-compatible provider")
+            size = ("1536x1024" if gen_w > gen_h else
+                    "1024x1536" if gen_h > gen_w else "1024x1024")
+            payload = {
+                "model": str(CONFIG.get("image_api_model") or "gpt-image-1"),
+                "prompt": prompt_text,
+                "size": size,
+                "n": 1,
+            }
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+            result = http_post_json(f"{base}/images/generations", payload,
+                                    timeout=300, headers=headers)
+            first = (result.get("data") or [{}])[0]
+            if first.get("b64_json"):
+                data = base64.b64decode(first["b64_json"])
+            elif first.get("url"):
+                data = _fetch_bytes(first["url"])
+            else:
+                raise RuntimeError(f"image reply has no b64_json/url: {str(result)[:200]}")
+    except Exception as e:
+        log(f"  [WARN] hosted still failed ({str(e)[:200]})")
+        return None
+    dirs = _comfy_dirs("output")
+    if not dirs:
+        log("  [WARN] hosted still: no ComfyUI output directory configured")
+        return None
+    try:
+        out_dir = dirs[0]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        name = f"{save_prefix}_00001_.png"
+        (out_dir / name).write_bytes(data)
+        return name
+    except Exception as e:
+        log(f"  [WARN] hosted still write failed ({str(e)[:200]})")
+        return None
+
+
 def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_offset=0,
                    framing=True):
     """Generate reference image for video creation. Cinematic anime style."""
@@ -4918,6 +5204,12 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         gen_w, gen_h = _sw, _sh
     seed = int(CONFIG.get("image_seed_base", 2000)) + chapter_num * 1000 + scene_num + seed_offset
 
+    if str(CONFIG.get("image_provider", "comfyui") or "comfyui") != "comfyui":
+        # Hosted still: same final prompt ComfyUI would send (LoRA trigger
+        # suffix included), negative only where the API accepts one.
+        return _generate_still_api(prompt_text + _lora_trigger_suffix(scene),
+                                   negative, gen_w, gen_h, seed, save_prefix)
+
     def build_workflow():
         # ponytail: character LoRA (edvyn ep5 proven: trigger + description
         # summons him on-model). Convention: models/loras/<key>*.safetensors.
@@ -4966,35 +5258,11 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
                 _model_ref, _clip_ref, _trigger = ["20", 0], ["20", 1], _ck
                 log(f"  LoRA: {_hits[-1].name} @ {_ls}", 2)
                 break
-        # Qwen native: the trigger is the LoRA's own token, not the file stem.
-        # ponytail: only when a LoRA actually loaded ("20" is that node).
-        # The configured token belongs to ONE character (ohwx_edvyn) and was
-        # being appended to every Qwen prompt — including scenes with no LoRA
-        # behind it, which dragged LoRA-less characters toward Edvyn's face.
-        if "20" in _extra:
-            # ponytail: the global trigger belongs to ONE character and must
-            # not ride another character's LoRA. Only Edvyn had a Qwen LoRA
-            # before, so "ohwx_edvyn" happened to be right; the moment a
-            # second character (ch11 unknown_man) got a LoRA, his scenes would
-            # have pulled Edvyn's trigger toward Edvyn's face. A bible
-            # `lora_trigger` (empty string = no trigger) overrides the global.
-            _bib = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
-            _per = (_bib.get(_ck) or {}).get("lora_trigger")
-            if _per is not None:
-                _trigger = str(_per).strip() or None
-            else:
-                # The configured token belongs to ONE character. Riding it on
-                # another character's LoRA buys nothing and pulls that shot
-                # toward the owner's face, so require an explicit owner.
-                _owner = str(CONFIG.get("qwen_lora_trigger_owner", "") or "")
-                _trigger = (str(CONFIG.get("qwen_lora_trigger", "")).strip()
-                            if _owner and _ck == _owner else None)
-        _ptest = prompt_text + (f", {_trigger}" if _trigger else "")
-        # A novel's style LoRA may carry its own trigger token; without it the
-        # adapter has nothing to key the style on.
-        _style_lora = _novel_style_lora()
-        if _style_lora and _style_lora.get("trigger"):
-            _ptest += f", {_style_lora['trigger']}"
+        # Trigger resolution hoisted to _lora_trigger_suffix (shared with the
+        # hosted still path): token only when a usable LoRA loaded above,
+        # bible lora_trigger wins, global token only for its configured
+        # owner, plus the style LoRA's own trigger. Same _ptest bytes.
+        _ptest = prompt_text + _lora_trigger_suffix(scene)
         if _is_qwen:
             wf = {
                 "1": ({"class_type": "UnetLoaderGGUF",
@@ -5099,6 +5367,8 @@ def sheet_seed(char_key):
     return 5000 + (keys.index(char_key) if char_key in keys else len(char_key)) * 17
 
 
+# ponytail: stays on ComfyUI even for hosted image_provider — sheets are
+# LoRA training images, out of scope for the hosted stills branch.
 def generate_character_sheet(char_key):
     """6-view character card for one character. Skips if the card exists.
 
@@ -5866,9 +6136,70 @@ def _h3_prompt(scene):
     return extend_motion_prompt(prompt, scene)
 
 
+def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=None,
+                          length=None, seed_offset=0, relay_frame=None):
+    """Hosted fal clip. Bare mp4 filename in the ComfyUI output dir.
+
+    Failures raise RuntimeError, exactly like a local _try_h3_clip failure,
+    so the caller's retry/fallback handling is unchanged. The continuity
+    relay frame is dropped: the hosted image-to-video endpoint takes the
+    one still.
+    """
+    try:
+        if width is None or height is None:
+            width, height = h3_dims()
+        still = _find_staged_input(image_path)
+        if still is None:
+            raise RuntimeError(f"fal H3: staged still not found in ComfyUI input dirs: {image_path}")
+        if relay_frame:
+            log("  [fal] continuity relay frame dropped for hosted clip", 2)
+        image_url = _fal_upload_file(still)
+        scene_num = scene.get("scene_number", 1)
+        seed = 9000 + chapter_num * 100 + scene_num + seed_offset
+        prefix = f"ch{chapter_num:03d}_h3{scene_num:02d}_{seed}_{uuid.uuid4().hex}"
+        fps = int(CONFIG.get("h3_fps", 24)) or 24
+        slot_s = (float(length) / fps) if length else scene_clip_seconds(scene)
+        payload = {
+            "prompt": _h3_prompt(scene),
+            "image_url": image_url,
+            "duration": 5 if slot_s <= 5 else 10,
+            "resolution": "768P" if int(width) >= 960 else "480P",
+            "seed": int(seed),
+        }
+        model = str(CONFIG.get("video_api_model") or "minimax/h3/image-to-video")
+        key = _fal_key()
+        headers = {"Authorization": f"Key {key}"} if key else {}
+        submit = http_post_json(f"{_fal_base()}/{model}", payload,
+                                timeout=120, headers=headers)
+        result = _fal_poll_result(
+            submit, key,
+            timeout_s=int(CONFIG.get("video_api_timeout", 900) or 900),
+            interval_s=5)
+        url = _fal_media_url(result)
+        if not url:
+            raise RuntimeError(f"fal H3 reply has no video url: {str(result)[:200]}")
+        data = _fetch_bytes(url)
+        dirs = _comfy_dirs("output")
+        if not dirs:
+            raise RuntimeError("fal H3: no ComfyUI output directory configured")
+        out_dir = dirs[0]
+        out_dir.mkdir(parents=True, exist_ok=True)
+        name = f"{prefix}.mp4"
+        (out_dir / name).write_bytes(data)
+        return name
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"fal H3 clip failed: {e}") from e
+
+
 def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, length=None,
                      seed_offset=0, relay_frame=None):
     """Generate H3 Ref2VA clip with quality tier + OOM fallback."""
+    if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal":
+        return _generate_h3_clip_fal(image_path, scene, chapter_num,
+                                     width=width, height=height, length=length,
+                                     seed_offset=seed_offset, relay_frame=relay_frame)
     # ponytail: remember whether the caller pinned the dims. The old
     # fallback re-called _try_h3_clip with the SAME width/height, so an OOM
     # at 1280x720 dropped steps and frames but kept the resolution that
@@ -6186,6 +6517,52 @@ def generate_lipsync_clip(still_name, wav_name, scene, chapter_num):
       falls back to echo until weights present. S2V collapses motion+lips
       into one audio-driven pass when it lands.
     """
+    if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal":
+        # Hosted lip-sync: returns a finished mp4 bare filename (the caller
+        # branches on the .mp4 suffix), or None to keep the still clip —
+        # the same failure contract as generate_echomimic_clip.
+        try:
+            still = _find_staged_input(still_name)
+            wav = _find_staged_input(wav_name)
+            if still is None or wav is None:
+                raise RuntimeError(
+                    f"fal lipsync: staged input not found ({still_name}, {wav_name})")
+            scene_num = scene.get("scene_number", 1)
+            seed = 7000 + chapter_num * 100 + scene_num
+            prefix = f"ch{chapter_num:03d}_echo{scene_num:02d}_{seed}_{uuid.uuid4().hex}"
+            mood = scene.get("mood", "neutral")
+            shot = _shot_norm(scene) or "close-up"
+            prompt_text = (f"Anime {shot} portrait, character speaking with natural "
+                           f"lip movement, subtle head motion, {mood} mood")
+            payload = {
+                "image_url": _fal_upload_file(still),
+                "audio_url": _fal_upload_file(wav),
+                "prompt": prompt_text,
+            }
+            model = str(CONFIG.get("video_lipsync_model") or "fal-ai/echomimic-v3")
+            key = _fal_key()
+            headers = {"Authorization": f"Key {key}"} if key else {}
+            submit = http_post_json(f"{_fal_base()}/{model}", payload,
+                                    timeout=120, headers=headers)
+            result = _fal_poll_result(
+                submit, key,
+                timeout_s=int(CONFIG.get("video_api_timeout", 900) or 900),
+                interval_s=5)
+            url = _fal_media_url(result)
+            if not url:
+                raise RuntimeError(f"fal lipsync reply has no video url: {str(result)[:200]}")
+            data = _fetch_bytes(url)
+            dirs = _comfy_dirs("output")
+            if not dirs:
+                raise RuntimeError("fal lipsync: no ComfyUI output directory configured")
+            out_dir = dirs[0]
+            out_dir.mkdir(parents=True, exist_ok=True)
+            name = f"{prefix}.mp4"
+            (out_dir / name).write_bytes(data)
+            return name
+        except Exception as e:
+            log(f"  [WARN] fal lipsync failed ({str(e)[:200]})")
+            return None
     engine = str(CONFIG.get("lipsync_engine", "echo")).lower()
     if engine == "echo" and not _echo_nodes_available():
         return None
@@ -6428,7 +6805,9 @@ def _vlm_clip_matches_still(clip_frame, still, scene):
             # Two 1024-token images is heavy vision prefill on a partial
             # offload; 120s timed out on a 5080. Runs once per clip and only
             # warns, so the wait is worth it.
-            timeout=420, max_tokens=180)
+            timeout=420, max_tokens=180,
+            model=_pick_vlm() or _llm_model(),
+            api_key=CONFIG.get("llm_api_key") or None)
         m = re.search(r"\{.*\}", txt or "", flags=re.DOTALL)
         if not m:
             return None, "unparseable"
@@ -6550,6 +6929,55 @@ def clip_frames(src_file):
     return sorted(src_file.parent.glob(base + "_*.png"))
 
 # --- TTS Engine (Qwen3-TTS clone server, single engine) -----------
+def _tts_provider():
+    return str(CONFIG.get("tts_provider", "local") or "local")
+
+
+def _tts_post(text, speed, character_name=None, timeout=300, url=None):
+    """One TTS synthesis attempt; returns WAV bytes, raises on HTTP error.
+
+    character_name is accepted for call-site symmetry (per-character speed
+    is already resolved by the caller into `speed`) and intentionally
+    unused: no provider here takes a per-character voice in this contract.
+    """
+    import requests
+    provider = _tts_provider()
+    if provider == "openai-compatible":
+        base = str(CONFIG.get("tts_api_url") or "").rstrip("/")
+        if not base:
+            raise RuntimeError("tts_api_url not configured for openai-compatible TTS")
+        payload = {
+            "model": str(CONFIG.get("tts_api_model") or "tts-1"),
+            "input": text,
+            "voice": str(CONFIG.get("tts_voice") or "alloy"),
+            "response_format": "wav",
+        }
+        # Together's speech endpoint has no speed parameter (it 400s on it).
+        if "together" not in base.lower():
+            payload["speed"] = float(speed)
+        key = CONFIG.get("tts_api_key") or ""
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        r = requests.post(f"{base}/audio/speech", json=payload,
+                          headers=headers, timeout=timeout)
+    elif provider == "elevenlabs":
+        voice = str(CONFIG.get("tts_voice") or "").strip()
+        key = CONFIG.get("tts_api_key") or ""
+        headers = {"xi-api-key": key} if key else {}
+        r = requests.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=wav_24000",
+            json={"text": text,
+                  "model_id": str(CONFIG.get("tts_api_model") or "eleven_multilingual_v2"),
+                  "voice_settings": {"speed": float(speed)}},
+            headers=headers, timeout=timeout)
+    else:
+        base = str(url or CONFIG.get("tts_url", "http://localhost:5003")).rstrip("/")
+        r = requests.post(f"{base}/cosy", json={"text": text, "speed": float(speed)},
+                          timeout=timeout)
+    if getattr(r, "status_code", 200) != 200:
+        raise requests.HTTPError(f"TTS HTTP {r.status_code}", response=r)
+    return r.content
+
+
 def check_tts_server():
     """Is the TTS server up AND speaking the reference we think it is?
 
@@ -6565,6 +6993,8 @@ def check_tts_server():
     /health now reports `stale`, so we can refuse instead. Refusing sends the
     caller down the restart path, which is the only thing that actually fixes it.
     """
+    if _tts_provider() != "local":
+        return True  # hosted TTS: no local server/health to probe
     try:
         tts_url = CONFIG.get("tts_url", "http://localhost:5003")
         result = http_get(f"{tts_url}/health", timeout=5)
@@ -6591,6 +7021,8 @@ def _stop_tts_server():
     clip phase degrades to still-pans. Only the process that owns the
     configured TTS port is touched — never a bare "kill python".
     """
+    if _tts_provider() != "local":
+        return True  # hosted TTS: nothing local to stop
     url = str(CONFIG.get("tts_url", "http://localhost:5003")).strip()
     port = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else "5003"
     if not port.isdigit():
@@ -6805,7 +7237,19 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         raise ValueError("voice speed must be positive and finite")
     if _sp != 1.0:
         log(f"  [INFO] voice speed {_sp:g} applied once by synthesis; assembly uses natural WAV timing", 2)
-    fingerprint = _tts_fingerprint(text, _sp)
+    if _tts_provider() != "local":
+        # Hosted TTS has no local ref file to fingerprint; the provider,
+        # endpoint, model, voice, text and rate fully determine the audio.
+        fingerprint = {
+            "provider": _tts_provider(),
+            "tts_api_url": CONFIG.get("tts_api_url"),
+            "tts_api_model": CONFIG.get("tts_api_model"),
+            "tts_voice": CONFIG.get("tts_voice"),
+            "text": text,
+            "rate": _sp,
+        }
+    else:
+        fingerprint = _tts_fingerprint(text, _sp)
     if _cache_matches(output_path, fingerprint):
         try:
             if output_path.with_suffix(".txt").read_text(encoding="utf-8") == text:
@@ -6855,21 +7299,21 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         _plan = _narrate.direct_all(_segs, base_rate=_sp)
         for _attempt in range(1, 4):
             if not _chunked:
-                response = requests.post(f"{tts_url}/cosy",
-                                         json={"text": _plan[0]["emphasised"],
-                                               "speed": _plan[0]["rate"]},
-                                         timeout=300)
-                if response.status_code in (502, 503) and _attempt < 3:
-                    time.sleep(5)
-                    continue
-                if response.status_code != 200:
-                    log(f"  [ERROR] CosyVoice server returned {response.status_code}")
+                try:
+                    _content = _tts_post(_plan[0]["emphasised"], _plan[0]["rate"],
+                                         character_name)
+                except Exception as e:
+                    _code = getattr(getattr(e, "response", None), "status_code", None)
+                    if _code in (502, 503) and _attempt < 3:
+                        time.sleep(5)
+                        continue
+                    log(f"  [ERROR] CosyVoice server returned {_code or str(e)[:80]}")
                     if _attempt < 3:
                         time.sleep(3)
                         continue
                     return False
                 with open(output_path, "wb") as f:
-                    f.write(response.content)
+                    f.write(_content)
                 if (_attempt < 3 and audio_duration(str(output_path)) < _floor
                         and len(text) > 40):
                     log(f"  [WARN] collapsed line ({len(text)} chars), "
@@ -6885,20 +7329,18 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 _ok = False
                 for _try in (1, 2):
                     try:
-                        r = requests.post(f"{tts_url}/cosy",
-                                          json={"text": _d["emphasised"],
-                                                "speed": _d["rate"]},
-                                          timeout=300)
+                        _content = _tts_post(_d["emphasised"], _d["rate"],
+                                             character_name)
                     except Exception as e:
                         _failed = f"segment {_i + 1} request failed: {e}"
                         break
-                    if r.status_code == 200 and r.content:
-                        _seg_wav.write_bytes(r.content)
+                    if _content:
+                        _seg_wav.write_bytes(_content)
                         _ok = audio_duration(str(_seg_wav)) > 0.1
                         if not _ok:
                             _failed = f"segment {_i + 1} came back silent"
                         break
-                    _failed = f"segment {_i + 1} HTTP {r.status_code}"
+                    _failed = f"segment {_i + 1} came back empty"
                     time.sleep(2)
                 if not _ok:
                     if _seg_wav.exists():
@@ -7152,12 +7594,9 @@ def generate_tts_passage(texts, paths, speed=1.0, tts_url=None):
         tmpdir = Path(_tf.mkdtemp(prefix="passage_"))
         raw = tmpdir / "passage.wav"
         try:
-            import requests
-            r = requests.post(f"{url}/cosy",
-                              json={"text": joined, "speed": speed},
-                              timeout=900)
-            if r.status_code == 200 and r.content:
-                raw.write_bytes(r.content)
+            _content = _tts_post(joined, speed, None, timeout=900, url=url)
+            if _content:
+                raw.write_bytes(_content)
                 y, sr = _P.read_wav(raw)
                 # Sanity: the passage must be roughly as long as the text implies.
                 # A collapsed request would otherwise split into N silent stubs.
@@ -9843,7 +10282,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
         # ponytail: H3 only (2026-09-25). Reuse prior H3-tagged caches.
         _eng = "h3"
-        existing_video = list(images_dir.glob(f"ch{chapter_num:03d}_{_eng}{scene_num:02d}.mp4"))
+        # fal: skip cache adoption — the cache is keyed by filename only, so
+        # a clip adopted here could be a local ComfyUI take and the hosted
+        # provider would never actually run (provider switch must regenerate).
+        existing_video = ([] if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal"
+                          else list(images_dir.glob(f"ch{chapter_num:03d}_{_eng}{scene_num:02d}.mp4")))
         _want_sec = scene_clip_seconds(scene)
         if existing_video:
             _ev = _newest(existing_video)
@@ -10239,14 +10682,15 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # phase, which is what the render already does scene-by-scene. Fatal only
     # if the owner flips echo_required on.
     _echo_wanted = bool(CONFIG.get("echo_enabled", True))
-    _echo_up = _echo_wanted and _echo_nodes_available()
+    _fal_lipsync = str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal"
+    _echo_up = _echo_wanted and (_fal_lipsync or _echo_nodes_available())
     if _echo_wanted and not _echo_up and CONFIG.get("echo_required", False):
         require_phase("lips", [("echo engine available", False)])
     log("\nPhase 5: Talking-head close-ups..." + ("" if _echo_up else " (skipped: EchoMimic pack not installed)"))
     echo_count = 0
     echo_shots = {_shot_norm({"shot_size": s})
                   for s in CONFIG.get("echo_shots", ["close-up", "medium"])}
-    if _echo_up and ensure_comfyui():
+    if _echo_up and (_fal_lipsync or ensure_comfyui()):
         for i, scene in enumerate(scenes):
             scene_num = scene.get("scene_number", i + 1)
             if should_stop():
@@ -10301,11 +10745,18 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             _scratch = Path(f"{clip_path}.echo_tmp.mp4")
             _echo_ok = False
             try:
-                _echo_ok = frames_to_clip(cand, _scratch, fps=int(CONFIG.get("echo_fps", 24)),
-                                          max_sec=float(scenes[i].get("_dur", 0) or 0) or None) \
-                    and _decode_ok(_scratch)
-                if _echo_ok:
-                    shutil.copy2(_scratch, clip_path)
+                if str(echo_src).lower().endswith(".mp4"):
+                    # fal lipsync returns a finished mp4, not a PNG sequence:
+                    # use it directly instead of frames_to_clip.
+                    if _decode_ok(cand):
+                        shutil.copy2(cand, clip_path)
+                        _echo_ok = True
+                else:
+                    _echo_ok = frames_to_clip(cand, _scratch, fps=int(CONFIG.get("echo_fps", 24)),
+                                              max_sec=float(scenes[i].get("_dur", 0) or 0) or None) \
+                        and _decode_ok(_scratch)
+                    if _echo_ok:
+                        shutil.copy2(_scratch, clip_path)
             finally:
                 try:
                     _scratch.unlink(missing_ok=True)
@@ -10490,10 +10941,14 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 # Lazy import on purpose: publisher pulls in httpx, and a box
                 # without httpx must not take the whole upgrade module set
                 # down through the top-of-file try/except ImportError.
-                if bool((CONFIG.get("publish") or {}).get("enabled", False)):
+                _pub_on = bool((CONFIG.get("publish") or {}).get("enabled", False)) \
+                    or CONFIG.get("publish_enabled") is True \
+                    or str(CONFIG.get("publish_enabled") or "").lower() \
+                    in ("1", "true", "yes", "on")
+                if _pub_on:
                     try:
-                        from pipeline.publisher import publish_package
-                        _pub = publish_package(_pkg, CONFIG["publish"], log=log)
+                        from pipeline.publisher import effective_publish_cfg, publish_package
+                        _pub = publish_package(_pkg, effective_publish_cfg(CONFIG), log=log)
                         _ok = [p for p, r in (_pub.get("results") or {}).items()
                                if isinstance(r, dict) and r.get("ok")]
                         if _ok:
@@ -10560,6 +11015,8 @@ def _is_vlm_serving():
     pass — vlm_available() was permanently False and every vision feature
     (face gate, still grading, final-frame review) silently no-opped.
     """
+    if _llm_hosted() and bool(CONFIG.get("llm_vision_enabled", False)):
+        return True  # hosted: no local profile to match against
     try:
         sid = _serving_id()
         if not sid:
@@ -10579,6 +11036,8 @@ def _pick_vlm():
     # robust across processes (no reliance on in-process flags alone).
     if not bool(CONFIG.get("llm_vision_enabled", False)):
         return None
+    if _llm_hosted():
+        return CONFIG.get("vlm_api_model") or _llm_model() or None
     try:
         if _is_vlm_serving():
             return _serving_id()
@@ -10830,7 +11289,9 @@ def vlm_grade_image(img_path, context="anime scene still"):
                     "crop; hair partly covering the face is normal styling, "
                     "NOT an issue)."},
                 oai_image_part(b64)]}],
-            timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200)
+            timeout=_VLM_GRADE_TIMEOUT_S, max_tokens=200,
+            model=_pick_vlm() or _llm_model(),
+            api_key=CONFIG.get("llm_api_key") or None)
         m = re.search(r"\{.*\}", txt, flags=re.DOTALL)
         if not m:
             # A model that answers "I can't grade that" HAS answered -- that is

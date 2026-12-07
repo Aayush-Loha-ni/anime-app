@@ -391,6 +391,264 @@ class StoreAndClientTests(AnimeAppCase):
         self.assertIn("ffmpeg", h)
 
 
+class HostedApiWiringTests(AnimeAppCase):
+    """Hosted-API providers: pipeline SETTINGS_SCHEMA 'APIs' group + the
+    clients.health overall-ok rule (ComfyUI required only for comfyui
+    image/video providers)."""
+
+    def test_settings_schema_has_apis_group(self):
+        # AST-extract the literal schema instead of importing
+        # pipeline_server (FastAPI app + producer import side effects):
+        # deterministic, offline, and touches no global state.
+        import ast
+        src = (jobs_mod.SCRIPTS / "pipeline_server.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        schema = next(
+            ast.literal_eval(node.value) for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "SETTINGS_SCHEMA"
+                    for t in node.targets))
+        by_key = {s["key"]: s for s in schema}
+        selects = {
+            "image_provider": ["comfyui", "openai-compatible", "fal"],
+            "video_provider": ["comfyui", "fal"],
+            "tts_provider": ["local", "openai-compatible", "elevenlabs"],
+        }
+        strings = ["llm_url", "llm_model", "llm_api_key", "vlm_api_model",
+                   "image_api_url", "image_api_key", "image_api_model",
+                   "video_api_url", "video_api_key", "video_api_model",
+                   "video_lipsync_model", "tts_api_url", "tts_api_key",
+                   "tts_api_model", "tts_voice"]
+        for key in list(selects) + strings:
+            self.assertIn(key, by_key, key)
+            self.assertEqual(by_key[key]["group"], "APIs", key)
+            self.assertTrue(by_key[key].get("label"), key)
+        for key, options in selects.items():
+            self.assertEqual(by_key[key]["type"], "select", key)
+            self.assertEqual(by_key[key]["options"], options, key)
+        for key in strings:
+            self.assertEqual(by_key[key]["type"], "string", key)
+        self.assertIn("127.0.0.1:8080", by_key["llm_url"]["hint"])
+        self.assertIn("/v1", by_key["llm_url"]["hint"])
+        self.assertIn("config.json", by_key["llm_api_key"]["hint"])
+        self.assertIn("fal-ai/qwen-image", by_key["image_api_model"]["hint"])
+        self.assertIn("queue.fal.run", by_key["video_api_url"]["hint"])
+        self.assertIn("image_api_key", by_key["video_api_key"]["hint"])
+        self.assertIn("minimax/h3/image-to-video", by_key["video_api_model"]["hint"])
+        self.assertIn("fal-ai/echomimic-v3", by_key["video_lipsync_model"]["hint"])
+        self.assertIn("voice", by_key["tts_voice"]["hint"].lower())
+
+    def test_health_comfy_required_only_for_comfyui_providers(self):
+        class _Resp:
+            def __init__(self, body):
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        def fake_probe(url, timeout=2.5, headers=None):
+            if url.endswith("/system_stats"):
+                return None, RuntimeError("comfy down")
+            if url.endswith("/v1/models"):
+                return 200, _Resp({"data": [{"id": "m"}]})
+            if url.endswith("/health"):
+                return 200, _Resp({"status": "ok", "loaded": True, "stale": False})
+            return None, RuntimeError("down")
+
+        cases = [
+            ({"image_provider": "fal", "video_provider": "fal"}, True),
+            ({"image_provider": "comfyui", "video_provider": "comfyui"}, False),
+            ({}, False),  # unset providers default to comfyui (local default)
+        ]
+        for cfg_extra, expected_ok in cases:
+            cfg = {"ffmpeg": "ffmpeg", **cfg_extra}
+            with mock.patch.object(clients, "engine_config", return_value=cfg), \
+                    mock.patch.object(clients, "_probe", side_effect=fake_probe), \
+                    mock.patch.object(clients.shutil, "which", return_value="ffmpeg"), \
+                    mock.patch.object(clients.subprocess, "run",
+                                      return_value=mock.Mock(
+                                          stdout="ffmpeg version test\n")):
+                h = clients.health()
+            self.assertFalse(h["comfyui"]["ok"], cfg_extra)  # pill reports raw probe
+            self.assertEqual(h["ok"], expected_ok, cfg_extra)
+            self.assertTrue(h["llm"]["ok"] and h["tts"]["ok"] and h["ffmpeg"]["ok"], cfg_extra)
+
+
+class PublishSettingsTests(AnimeAppCase):
+    """Publish settings: flat publish_* keys in the schema 'Publish' group +
+    pipeline.publisher.effective_publish_cfg folding them over the nested
+    config['publish'] dict (nested-only configs unchanged)."""
+
+    def _schema_by_key(self):
+        import ast
+        src = (jobs_mod.SCRIPTS / "pipeline_server.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        schema = next(
+            ast.literal_eval(node.value) for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "SETTINGS_SCHEMA"
+                    for t in node.targets))
+        return {s["key"]: s for s in schema}
+
+    def test_settings_schema_has_publish_group(self):
+        by_key = self._schema_by_key()
+        expected = {
+            "publish_enabled": "bool",
+            "publish_platforms": "string",
+            "publish_privacy": "select",
+            "publish_instagram_video_url": "string",
+        }
+        for key, typ in expected.items():
+            self.assertIn(key, by_key, key)
+            self.assertEqual(by_key[key]["group"], "Publish", key)
+            self.assertEqual(by_key[key]["type"], typ, key)
+            self.assertTrue(by_key[key].get("label"), key)
+        self.assertEqual(by_key["publish_privacy"]["options"],
+                         ["private", "unlisted", "public"])
+        self.assertIn("facebook", by_key["publish_platforms"]["hint"])
+        self.assertIn("publisher auth", by_key["publish_enabled"]["hint"])
+
+    def _load_publisher(self):
+        import importlib.util
+        scripts = str(jobs_mod.SCRIPTS)
+        added = scripts not in sys.path
+        if added:
+            sys.path.insert(0, scripts)
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "pipeline_publisher_under_test",
+                jobs_mod.SCRIPTS / "pipeline" / "publisher.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        finally:
+            if added:
+                sys.path.remove(scripts)
+
+    def test_effective_publish_cfg_folds_flat_over_nested(self):
+        pub = self._load_publisher()
+        nested = {"enabled": False, "platforms": [],
+                  "privacy": "private", "instagram": {"video_url": ""}}
+        self.assertEqual(pub.effective_publish_cfg({"publish": nested}), nested)
+        self.assertEqual(pub.effective_publish_cfg({}), {})
+        self.assertEqual(pub.effective_publish_cfg(None), {})
+        flat = {
+            "publish": nested,
+            "publish_enabled": True,
+            "publish_platforms": "YouTube, instagram, tiktok,facebook,x",
+            "publish_privacy": "PUBLIC",
+            "publish_instagram_video_url": "https://example.invalid/ep.mp4",
+        }
+        out = pub.effective_publish_cfg(flat)
+        self.assertTrue(out["enabled"])
+        self.assertEqual(out["platforms"],
+                         ["youtube", "instagram", "tiktok", "facebook", "x"])
+        self.assertEqual(out["privacy"], "public")
+        self.assertEqual(out["instagram"]["video_url"],
+                         "https://example.invalid/ep.mp4")
+        # nested dict must not be mutated by the fold
+        self.assertEqual(nested["instagram"]["video_url"], "")
+
+    def _publish_pkg(self):
+        video = self.tmp / "ep.mp4"
+        video.write_bytes(b"fake-mp4")
+        return {"video_path": str(video), "chapter": 1,
+                "release_report": {"verdict": "READY"},
+                "metadata": {"title_options": ["T"], "description": "D",
+                             "tags": []}}
+
+    def test_facebook_x_without_upload_post_creds_fail_per_platform(self):
+        pub = self._load_publisher()
+        out = pub.publish_package(
+            self._publish_pkg(),
+            {"enabled": True, "platforms": ["facebook", "x"],
+             "privacy": "public"},
+            pkg_dir=str(self.tmp), creds_path=str(self.tmp / "no-creds.json"),
+            log=lambda m: None)
+        for plat in ("facebook", "x"):
+            self.assertFalse(out["results"][plat]["ok"], plat)
+            self.assertIn("upload_post", out["results"][plat]["error"], plat)
+
+    def test_facebook_x_upload_post_multipart_shape(self):
+        pub = self._load_publisher()
+        creds_path = self.tmp / "creds.json"
+        creds_path.write_text(
+            '{"upload_post": {"api_key": "K", "user": "U"}}', encoding="utf-8")
+        seen = {}
+
+        class _Resp:
+            status_code = 200
+            text = "{}"
+
+            def json(self):
+                return {"status": "completed"}
+
+        class _FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, headers=None, data=None, files=None):
+                seen["url"] = url
+                seen["headers"] = headers
+                seen["data"] = data
+                seen["files"] = files
+                return _Resp()
+
+            def get(self, url, headers=None, params=None):
+                seen["status_params"] = params
+                return _Resp()
+
+        with mock.patch.object(pub.httpx, "Client", _FakeClient), \
+                mock.patch.object(pub.time, "sleep", lambda *a: None):
+            out = pub.publish_package(
+                self._publish_pkg(),
+                {"enabled": True, "platforms": ["facebook", "x"],
+                 "privacy": "public"},
+                pkg_dir=str(self.tmp), creds_path=str(creds_path),
+                log=lambda m: None)
+        self.assertTrue(out["results"]["facebook"]["ok"], out)
+        self.assertTrue(out["results"]["x"]["ok"], out)
+        self.assertIn("/api/upload", seen["url"])
+        self.assertEqual(seen["headers"]["Authorization"], "Apikey K")
+        form = dict(seen["data"])
+        self.assertEqual(form["user"], "U")
+        self.assertEqual(
+            sorted(v for k, v in seen["data"] if k == "platform[]"),
+            ["facebook", "x"])
+        self.assertEqual(seen["files"]["video"][0], "ep.mp4")
+        self.assertEqual(seen["status_params"]["request_id"],
+                         form["request_id"])
+
+    def test_aggregator_refused_unless_privacy_public(self):
+        pub = self._load_publisher()
+        out = pub.publish_package(
+            self._publish_pkg(),
+            {"enabled": True, "platforms": ["facebook"],
+             "privacy": "private"},
+            pkg_dir=str(self.tmp), creds_path=str(self.tmp / "no-creds.json"),
+            log=lambda m: None)
+        self.assertFalse(out["results"]["facebook"]["ok"])
+        self.assertIn("publish publicly", out["results"]["facebook"]["error"])
+
+    def test_package_without_release_report_is_blocked(self):
+        pub = self._load_publisher()
+        pkg = self._publish_pkg()
+        del pkg["release_report"]
+        out = pub.publish_package(
+            pkg, {"enabled": True, "platforms": ["youtube"],
+                  "privacy": "private"},
+            pkg_dir=str(self.tmp), creds_path=str(self.tmp / "no-creds.json"),
+            log=lambda m: None)
+        self.assertEqual(out.get("blocked"), "NO_RELEASE_REPORT")
+        self.assertEqual(out["results"], {})
+
+
 class SingletonAndForeignRenderTests(AnimeAppCase):
     """Plan #2 (singleton before boot recovery) and #1 (foreign renders
     count as active). Dead pid 999999999: OpenProcess fails with
@@ -844,7 +1102,7 @@ class ComparisonTests(AnimeAppCase):
                        'data-studio-panel="panel-problems"',
                        'id="rename-novel-btn"', 'id="rename-row"',
                        'id="style-gallery"', 'id="style-preview-create"',
-                       'id="studio-scene-style-img"'):
+                       'id="studio-scene-style-img"', 'id="api-preset-hosted"'):
             self.assertIn(marker, html)
 
     def test_style_reference_images_route(self):

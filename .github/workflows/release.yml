@@ -27,7 +27,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -51,6 +51,25 @@ jobs:
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           Write-Host "version=$v"
+
+      - name: Check version stamps agree with the release version
+        shell: powershell
+        run: |
+          $want = "${{ steps.ver.outputs.version }}"
+          $code = (Select-String -Path anime_app/server.py -Pattern 'APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          $tauri = (Get-Content desktop-tauri/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($code -ne $want -or $tauri -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri" }
+
+      - name: Build embedded-python sidecar
+        shell: powershell
+        run: python desktop-tauri/scripts/build_sidecar.py
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Tauri shell (no bundle; Inno stages it)
+        shell: powershell
+        run: cargo build --release --manifest-path desktop-tauri/src-tauri/Cargo.toml
 
       - name: Build installer and portable ZIP
         shell: powershell

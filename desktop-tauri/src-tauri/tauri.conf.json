@@ -1,0 +1,43 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Anime Creator",
+  "version": "2.4.0",
+  "identifier": "com.aayus.animecreator",
+  "build": {
+    "frontendDist": "../frontend",
+    "devUrl": "http://127.0.0.1:8010",
+    "beforeDevCommand": {
+      "script": "python -m uvicorn server:app --host 127.0.0.1 --port 8010",
+      "cwd": "../anime_app",
+      "wait": false
+    }
+  },
+  "app": {
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "externalBin": [
+      "binaries/anime-server"
+    ],
+    "resources": {
+      "../dist-sidecar/python": "python",
+      "../dist-sidecar/anime_app": "anime_app"
+    },
+    "category": "Utility",
+    "shortDescription": "Anime Creator desktop app",
+    "longDescription": "Anime Creator: create anime episodes locally with your LLM, ComfyUI and voice services, in a native desktop window.",
+    "publisher": "Anime Creator",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/256x256.png",
+      "icons/icon.ico"
+    ]
+  }
+}

@@ -303,7 +303,7 @@
       <div class="svc" id="svc-tts"><span class="sdot"></span><span class="sname">TTS :5003</span></div>
       <div class="svc" id="svc-ffmpeg"><span class="sdot"></span><span class="sname">ffmpeg</span></div>
     </div>
-    <div class="side-foot">Local pipeline · v2.3.0 <a id="update-note" href="#" target="_blank" rel="noopener" style="display:none;color:var(--acc2);text-decoration:none"></a></div>
+    <div class="side-foot">Local pipeline · v2.4.0 <a id="update-note" href="#" target="_blank" rel="noopener" style="display:none;color:var(--acc2);text-decoration:none"></a></div>
   </aside>
   <div class="mainwrap">
     <div class="topbar">
@@ -543,6 +543,12 @@
       <p id="su-msg" class="err"></p>
       <div class="row" style="margin-top:6px">
         <button id="su-resolve" class="small">Resolve blocking issues</button>
+      </div>
+      <h2 style="margin-top:18px">API models (optional)</h2>
+      <p class="dim">Hosted APIs replace the local models per service (script, stills, video, voice). Keys live in Settings → APIs and are stored only on this machine; leave them blank to stay local.</p>
+      <div class="row" style="margin-top:6px">
+        <button id="api-preset-hosted" class="small">Use hosted APIs (OpenRouter + fal + Together)</button>
+        <button id="api-preset-local" class="small">Use local models</button>
       </div>
       <h2 style="margin-top:18px">First-run downloads</h2>
       <p class="dim">Missing pieces download into the folders the wizard detects. ComfyUI models are large; guide-only items link to their source.</p>
@@ -1561,7 +1567,8 @@ function renderSettings(schema, values) {
       } else if (spec.type === "int" || spec.type === "float") {
         html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="number" id="${esc(id)}" data-set="${esc(key)}" data-kind="${spec.type}" value="${esc(val ?? "")}"${spec.min !== undefined ? ` min="${esc(spec.min)}"` : ""}${spec.max !== undefined ? ` max="${esc(spec.max)}"` : ""} step="${spec.type === "int" ? 1 : 0.05}">${hint}</div>`;
       } else if (spec.type === "string") {
-        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="text" id="${esc(id)}" data-set="${esc(key)}" data-kind="string" value="${esc(val ?? "")}"><button type="button" class="small" data-save-string="${esc(key)}">Save</button>${hint}</div>`;
+        const inputType = key.endsWith("_api_key") ? "password" : "text";
+        html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="${inputType}"${inputType === "password" ? ' autocomplete="off"' : ""} id="${esc(id)}" data-set="${esc(key)}" data-kind="string" value="${esc(val ?? "")}"><button type="button" class="small" data-save-string="${esc(key)}">Save</button>${hint}</div>`;
       } else {
         html += `<div class="set-row"><span class="dim">${esc(key)}: ${esc(val ?? "—")}</span>${hint}</div>`;
       }
@@ -2129,6 +2136,28 @@ $("su-start").onclick = async () => {
   } catch (e) { $("su-msg").className = "err"; $("su-msg").textContent = e.message; }
   finally { btn.disabled = false; }
 };
+// API-model presets: one tap swaps every service's provider in Settings → APIs.
+async function applyApiPreset(values, label) {
+  const presetBtns = [$("api-preset-hosted"), $("api-preset-local")].filter(Boolean);
+  if (presetBtns.some(b => b.disabled)) return;  // guard double-clicks
+  presetBtns.forEach(b => b.disabled = true);
+  try {
+    await pipeJson("/api/pipeline/settings/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values }) });
+    toast(`${label} preset applied — settings saved.`, "ok");
+    refreshSettings();
+    refreshHealth();
+  } catch (e) {
+    toast(`${label} preset not applied: ${e.message}${pipelineDown(e)}`, "err");
+  } finally {
+    presetBtns.forEach(b => b.disabled = false);
+  }
+}
+if ($("api-preset-hosted")) $("api-preset-hosted").onclick = () => applyApiPreset(
+  { llm_url: "https://openrouter.ai/api/v1", image_provider: "fal", video_provider: "fal", tts_provider: "openai-compatible", tts_api_url: "https://api.together.ai/v1" },
+  "Hosted APIs");
+if ($("api-preset-local")) $("api-preset-local").onclick = () => applyApiPreset(
+  { llm_url: "http://127.0.0.1:8080", image_provider: "comfyui", video_provider: "comfyui", tts_provider: "local" },
+  "Local models");
 $("quality").onchange = () => qualityTouched = true;
 
 // Episode preset strip (Create): quality + voice-speed override in one tap.

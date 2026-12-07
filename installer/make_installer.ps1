@@ -87,6 +87,27 @@ $yamlPath = Join-Path $Staging 'anime_app\hermes-skill\scripts\pipeline\config.y
 if (Test-Path $yamlPath) {
     Write-Utf8NoBom $yamlPath (HomeToken (Get-Content $yamlPath -Raw))
 }
+# Desktop shell (Tauri): when built (cargo release + build_sidecar.py), stage
+# AnimeCreator.exe + embedded CPython runtime beside anime_app; shortcuts then
+# launch the native window. Absent build -> shortcuts fall back to the
+# pywebview bat launcher. CI always builds it; local runs may skip.
+$tauriExe = Join-Path $Root 'desktop-tauri\target\release\anime-creator.exe'
+$sidecarPython = Join-Path $Root 'desktop-tauri\dist-sidecar\python'
+$HasTauri = (Test-Path $tauriExe) -and (Test-Path $sidecarPython)
+if ($HasTauri) {
+    Copy-Item $tauriExe (Join-Path $Staging 'AnimeCreator.exe')
+    Copy-Tree $sidecarPython (Join-Path $Staging 'python') @('__pycache__') @('*.pyc')
+    $sidecarExe = Join-Path $Root 'desktop-tauri\src-tauri\binaries\anime-server-x86_64-pc-windows-msvc.exe'
+    if (Test-Path $sidecarExe) { Copy-Item $sidecarExe (Join-Path $Staging 'anime-server-x86_64-pc-windows-msvc.exe') }
+    # The staged sidecar copy sits outside python/, so it needs the runtime
+    # DLLs beside it to load at all (fallback spawn path in lib.rs).
+    foreach ($dll in (Get-ChildItem $sidecarPython -Filter '*.dll' -File)) {
+        Copy-Item $dll.FullName (Join-Path $Staging $dll.Name)
+    }
+    Write-Host "Staged Tauri desktop shell (AnimeCreator.exe + embedded python)"
+} else {
+    Write-Warning "Tauri build not found -- shortcuts will use run_app_desktop.bat. Build with: python desktop-tauri/scripts/build_sidecar.py; cargo build --release --manifest-path desktop-tauri/src-tauri/Cargo.toml"
+}
 Copy-Tree (Join-Path $Root 'rules') (Join-Path $Staging 'rules')
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Staging 'cosy-server') | Out-Null
@@ -178,6 +199,14 @@ function Tokenize-Deep($o) {
     }
 }
 $null = Tokenize-Deep $cfg
+# Never ship the build machine's secrets: drop every *_api_key / publish_*
+# flat key from the template, and force nested publish off.
+foreach ($p in @($cfg.PSObject.Properties)) {
+    if ($p.Name -like '*_api_key' -or $p.Name -like 'publish_*') {
+        $cfg.PSObject.Properties.Remove($p.Name)
+    }
+}
+if ($cfg.publish) { $cfg.publish.enabled = $false }
 Write-Utf8NoBom (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json') `
     ($cfg | ConvertTo-Json -Depth 12)
 
@@ -212,7 +241,9 @@ if ($SetupExe) {
         }
     }
     if ($iscc) {
-        & $iscc (Join-Path $Here 'AnimeApp.iss') "/DSourceDir=$Staging" "/DOutDir=$OutDir" "/DAppVersion=$Version"
+        $isccArgs = @((Join-Path $Here 'AnimeApp.iss'), "/DSourceDir=$Staging", "/DOutDir=$OutDir", "/DAppVersion=$Version")
+        if ($HasTauri) { $isccArgs += "/DHasTauriExe=1" }
+        & $iscc @isccArgs
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed (rc=$LASTEXITCODE)" }
         Write-Host "Setup.exe built in $OutDir"
     } else {

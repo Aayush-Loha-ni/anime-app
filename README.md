@@ -13,14 +13,15 @@ Grab the latest from [Releases](https://github.com/Aayush-Loha-ni/anime-creator/
 
 **You need on the machine** (the app connects to these; models are never bundled — they're tens of GB):
 
-- Windows 10/11, Python 3.11+ on PATH (tick "Add python.exe to PATH")
+- Windows 10/11 — the desktop app bundles its own Python runtime, so no Python install is needed
 - [ffmpeg](https://ffmpeg.org/download.html) on PATH (`winget install Gyan.FFmpeg.Shared`)
 - llama.cpp (`llama-server.exe`) with a script-model GGUF in `~/llama-server/models/`
 - ComfyUI (Desktop recommended) with a Qwen-Image stills model + MiniMax H3 video model
 - Optional voice stack: run `install.bat --tts` once (several GB), add your reference clip + transcript
 
-**First run:** run `install.bat` (once), then `run_app.bat` — the app opens at
-<http://127.0.0.1:8010/>. In **Connect models**: Detect → Apply settings → Start services.
+**First run:** launch Anime Creator from its shortcut (or `AnimeCreator.exe` in the
+folder) — a native desktop window opens on the local app at <http://127.0.0.1:8010/>.
+In **Connect models**: Detect → Apply settings → Start services.
 Status dots turn green as each model loads (1–4 min cold). Then create a novel, add
 chapters, and press **Generate**.
 
@@ -37,7 +38,7 @@ chapters, and press **Generate**.
 - **Studio** — Episode, Progress (phase steps + live log), Scenes table, Readiness
   (one-click preflight with rights/director approvals), and Problems diagnostics
   with one-click native resolution. Left sub-menu jumps between panels.
-- **Settings** — all 31 pipeline settings grouped (Video/Voice/Audio/Look/Advanced/Expert)
+- **Settings** — all pipeline settings grouped (Video/Voice/Audio/Look/Advanced/APIs/Publish/Expert)
   with search, one-click presets (Fast draft / Balanced / Best quality), per-character
   voice speeds and pronunciations, and a **visual animation-style picker**.
 - **Animation styles (7)** — Cinematic, Retro 90s cel, Painterly, Dark gothic, Ink noir,
@@ -45,9 +46,17 @@ chapters, and press **Generate**.
   pipeline itself; hover any thumbnail in Create/Storyboard/Studio/Settings to see it big.
 - **Connect models** — first-run detection wizard for llama.cpp/ComfyUI/TTS, model
   downloads, voice preview and narrator-voice change, cost tracking, update checks.
+- **Desktop app** — native window (Tauri) with an embedded Python runtime; attaches to a
+  running instance or starts its own, and stops it when the window closes.
+- **Hosted APIs (optional)** — Settings → APIs swaps any service to a hosted provider:
+  OpenAI-compatible LLM, fal/OpenAI-compatible stills + clips, hosted TTS. One-click
+  presets in Connect models; keys stay in your local config and render as password fields.
+- **Publish** — Settings → Publish (off by default, rights-gated): YouTube, Instagram and
+  TikTok natively; Facebook and X via an Upload-Post account you link. Sign-in tokens live
+  in `~/.anime_pipeline_publish.json`, never in the app.
 - Light/dark themes (follows your OS on first run), `Ctrl+K` command palette,
-  keyboard shortcuts `1–6`, fully local — nothing leaves your machine except an
-  optional update check and whatever *you* publish.
+  keyboard shortcuts `1–6`, fully local by default — nothing leaves your machine except an
+  optional update check, hosted APIs you opt into, and whatever *you* publish.
 
 ## How it works
 
