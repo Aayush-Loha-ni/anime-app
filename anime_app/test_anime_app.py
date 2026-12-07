@@ -676,20 +676,23 @@ class ComparisonTests(AnimeAppCase):
             r = client.get("/api/novels/testnovel/chapters/99/scenes")
             self.assertEqual(r.status_code, 404)
 
-    def test_studio_view_embeds_dashboard_with_left_menu(self):
-        # Studio tab embeds the :8000 dashboard (left-side menu, same theme
-        # as the app); the temporary native panels are gone.
+    def test_studio_and_settings_are_native_single_sidebar(self):
+        # One app sidebar, no nested dashboard: Studio (readiness/problems)
+        # and Settings are native tabs; no iframe or full-screen text.
         with self.make_client() as client:
             r = client.get("/")
             self.assertEqual(r.status_code, 200)
             html = r.text
-        self.assertIn('id="dash-frame"', html)
-        self.assertIn("8000/v3", html)
-        # exactly one dashboard entry point: the Studio tab (no top-bar button)
-        self.assertNotIn(">Open Studio dashboard</a>", html)
-        self.assertNotIn('id="settings-form"', html)
-        self.assertNotIn('id="ready-check"', html)
-        self.assertIn('id="watch-player"', html)
+        self.assertNotIn("<iframe", html)
+        self.assertNotIn("8000/v3", html)
+        self.assertNotIn("open full-screen", html)
+        for marker in ('data-view="create"', 'data-view="storyboard"',
+                       'data-view="history"', 'data-view="studio"',
+                       'data-view="settings"', 'data-view="connect"',
+                       'id="ready-check"', 'id="problems-refresh"',
+                       'id="settings-form"', 'id="preset-best"',
+                       'id="watch-player"'):
+            self.assertIn(marker, html)
 
     def _scenes_file(self, entries, chapter=1):
         (self.novel / "scenes" / f"ch{chapter:03d}.json").write_text(
