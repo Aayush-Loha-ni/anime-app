@@ -133,7 +133,7 @@ if (Test-Path (Join-Path $Root 'LICENSE')) {
 } else {
     Write-Warning "LICENSE missing at repo root -- not staged"
 }
-foreach ($f in 'install.bat', 'run_app.bat', 'requirements.txt', 'requirements-tts.txt', 'README-INSTALL.md') {
+foreach ($f in 'install.bat', 'run_app.bat', 'run_app_desktop.bat', 'requirements.txt', 'requirements-tts.txt', 'README-INSTALL.md') {
     Copy-Item (Join-Path $Here $f) (Join-Path $Staging $f)
 }
 

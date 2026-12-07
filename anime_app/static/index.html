@@ -89,6 +89,7 @@
   .theme-btn { display:grid; place-items:center; width:34px; height:34px; border-radius:8px; background:var(--inset); border:1px solid var(--line); color:var(--muted); cursor:pointer; flex:none; }
   .theme-btn:hover { color:var(--txt); border-color:var(--line2); background:var(--inset); }
   .theme-btn svg { width:17px; height:17px; }
+  .theme-btn.keepawake-on { color:var(--acc-hi); }
   .theme-btn .icon-sun { display:none; }
   :root[data-theme="light"] .theme-btn .icon-sun { display:block; }
   :root[data-theme="light"] .theme-btn .icon-moon { display:none; }
@@ -309,6 +310,9 @@
       <div><h2 id="topbar-title">Create</h2><div class="crumb" id="topbar-crumb">Novel chapter → YouTube episode</div></div>
       <div class="sp"></div>
       <button type="button" id="cmdk-trigger" class="cmdk-trigger" title="Jump to a view or action (Ctrl+K)"><span class="cmdk-label">Jump to…</span><kbd>Ctrl K</kbd></button>
+      <button type="button" id="keepawake-toggle" class="theme-btn keepawake-on" aria-pressed="true" aria-label="Keep screen awake while rendering" title="Keep screen awake while rendering">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/><path d="M12.9 6.4 10.7 9.9h1.9l-1.8 3.4" fill="currentColor" stroke="none"/></svg>
+      </button>
       <button type="button" id="theme-toggle" class="theme-btn" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
@@ -762,6 +766,62 @@ if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
   const th = document.documentElement.dataset.theme === "light" ? "light" : "dark";
   const m = document.cookie.match(/studio_theme=(light|dark)/);
   if (!m || m[1] !== th) syncStudioTheme(true);
+})();
+// Keep-awake toggle: preference persists client-side and syncs to the server
+// (which owns the OS sleep inhibitor, applied only while a render runs).
+(function initKeepAwake() {
+  const btn = $("keepawake-toggle"); if (!btn) return;
+  let saved = null;
+  try { saved = localStorage.getItem("anime-app-keepawake"); } catch (e) {}
+  let on = saved !== "0";  // default on, matching the server default
+  function apply(v) {
+    on = !!v;
+    btn.classList.toggle("keepawake-on", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+  function persist(v) {
+    try { localStorage.setItem("anime-app-keepawake", v ? "1" : "0"); } catch (e) {}
+  }
+  async function sync(v) {
+    const r = await api("/api/settings/keepawake", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !!v }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (typeof d.enabled !== "boolean") throw new Error("unexpected keep-awake response");
+    return d.enabled;  // server truth wins
+  }
+  apply(on);
+  let loadGen = 0, userInteracted = false;
+  async function pullServerState() {
+    const gen = ++loadGen;
+    try {
+      const r = await api("/api/settings/keepawake");
+      const d = await r.json().catch(() => ({}));
+      if (gen !== loadGen || userInteracted) return;  // stale flight or user already acted
+      if (typeof d.enabled === "boolean") { apply(d.enabled); persist(d.enabled); }
+    } catch (e) { /* server unreachable: keep the persisted local state */ }
+  }
+  pullServerState();
+  window.addEventListener("storage", e => { if (e.key === "anime-app-keepawake") pullServerState(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pullServerState(); });
+  let syncBusy = false;
+  btn.addEventListener("click", async () => {
+    if (syncBusy) return;
+    syncBusy = true;
+    userInteracted = true;
+    const prev = on, next = !on;
+    apply(next); persist(next);
+    try {
+      const serverOn = await sync(next);
+      apply(serverOn); persist(serverOn);
+      toast(serverOn ? "Keep-awake on — screen stays awake during renders (from the next render if one is already running)."
+                     : "Keep-awake off — applies from the next render (a running render stays awake).");
+    } catch (e) {
+      apply(prev); persist(prev);
+      toast("Could not update keep-awake setting: " + (e.message || e), "err");
+    } finally { syncBusy = false; }
+  });
 })();
 // Command palette (Ctrl/Cmd+K).
 const COMMANDS = [

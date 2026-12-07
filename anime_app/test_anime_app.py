@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # anime_app/ on path
 
 import clients
 import jobs as jobs_mod
+import keepawake
 import server as server_mod
 from jobs import JobStore
 
@@ -233,6 +234,135 @@ class JobLifecycleTests(AnimeAppCase):
         job = self.poll_job(self.store, job["id"], timeout=30)
         self.assertEqual(job["status"], "failed", job)
         self.assertIn("without writing a new episode", job.get("error") or "")
+
+    def test_keepawake_disabled_noops_and_reenable(self):
+        def fake_start():
+            keepawake._active = True
+            return True
+
+        def fake_stop():
+            keepawake._active = False
+
+        try:
+            keepawake.set_enabled(False)
+            self.assertFalse(keepawake.is_enabled())
+            with mock.patch.object(keepawake, "_start_os",
+                                   side_effect=fake_start) as started, \
+                 mock.patch.object(keepawake, "_stop_os",
+                                   side_effect=fake_stop) as stopped:
+                keepawake.acquire()
+                keepawake.release()
+                keepawake.release()  # below zero: no-op, never raises
+                self.assertEqual(keepawake._count, 0)
+                started.assert_not_called()
+                stopped.assert_not_called()
+
+                keepawake.set_enabled(True)
+                self.assertTrue(keepawake.is_enabled())
+                keepawake.acquire()
+                keepawake.acquire()
+                self.assertEqual(started.call_count, 1)  # refcounted
+                keepawake.release()
+                stopped.assert_not_called()  # still held by second acquire
+                keepawake.release()
+                keepawake.release()  # below zero again: no-op
+                self.assertEqual(stopped.call_count, 1)
+                self.assertEqual(keepawake._count, 0)
+        finally:
+            while keepawake._count > 0:
+                keepawake.release()
+            keepawake._home_tid = None
+            keepawake.set_enabled(True)  # global state: never pollute others
+
+    def test_keepawake_settings_endpoint(self):
+        try:
+            with self.make_client() as client:
+                r = client.post("/api/settings/keepawake",
+                                json={"enabled": False})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json(), {"enabled": False})
+                self.assertFalse(keepawake.is_enabled())
+                r = client.post("/api/settings/keepawake",
+                                json={"enabled": True})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json(), {"enabled": True})
+                self.assertTrue(keepawake.is_enabled())
+        finally:
+            keepawake.set_enabled(True)  # global state: never pollute others
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows thread semantics")
+    def test_keepawake_foreign_thread_cannot_leak_inhibition(self):
+        import threading as _threading
+        saved = (keepawake._enabled, keepawake._count, keepawake._active,
+                 keepawake._os_on, keepawake._owner_tid, keepawake._home_tid,
+                 keepawake._pending, keepawake._kernel32, keepawake._proc)
+
+        class FakeK:
+            def __init__(self):
+                self.calls = []
+
+            def SetThreadExecutionState(self, flags):
+                self.calls.append((_threading.get_ident(), flags))
+                return 1
+
+        fake = FakeK()
+        worker_done = _threading.Event()
+        release_evt = _threading.Event()
+        worker_tid = []
+        errors = []
+
+        def worker():
+            try:
+                keepawake.acquire()
+                worker_tid.append(_threading.get_ident())
+                release_evt.wait(10)
+                keepawake.release()
+            except Exception as e:  # pragma: no cover - failure signal
+                errors.append(e)
+            finally:
+                worker_done.set()
+
+        th = _threading.Thread(target=worker, daemon=True)
+        try:
+            keepawake._kernel32 = fake
+            keepawake._home_tid = None
+            keepawake._pending = False
+            keepawake._os_on = False
+            keepawake._active = False
+            keepawake._count = 0
+            keepawake.set_enabled(True)
+            th.start()
+            for _ in range(100):
+                if keepawake._os_on:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(keepawake._os_on)
+            wt = worker_tid[0]
+            main_tid = _threading.get_ident()
+            # Foreign disable: logical off, OS inhibition deferred to owner.
+            keepawake.set_enabled(False)
+            self.assertFalse(keepawake._active)
+            self.assertTrue(keepawake._os_on)
+            # Foreign enable: deferred (pending), no OS call from this thread.
+            keepawake.set_enabled(True)
+            self.assertEqual([c for c in fake.calls if c[0] == main_tid], [])
+            release_evt.set()
+            self.assertTrue(worker_done.wait(5))
+            th.join(5)
+            self.assertEqual(errors, [])
+            self.assertFalse(keepawake._os_on)
+            self.assertEqual(keepawake._count, 0)
+            self.assertTrue(all(c[0] == wt for c in fake.calls), fake.calls)
+        finally:
+            release_evt.set()
+            th.join(5)
+            while keepawake._count > 0:
+                keepawake.release()
+            keepawake.set_enabled(True)
+            (keepawake._enabled, keepawake._count, keepawake._active,
+             keepawake._os_on, keepawake._owner_tid, keepawake._home_tid,
+             keepawake._pending, keepawake._kernel32,
+             keepawake._proc) = saved
 
 
 class StoreAndClientTests(AnimeAppCase):
@@ -725,6 +855,15 @@ class ComparisonTests(AnimeAppCase):
                             r.headers["content-type"])
             self.assertTrue(len(r.content) > 0)
             self.assertEqual(client.get("/static/styles/evil.jpg").status_code, 404)
+
+    def test_desktop_bad_port_fails_cleanly(self):
+        import subprocess as _sp
+        desktop = Path(__file__).resolve().parent / "desktop.py"
+        env = dict(os.environ, ANIME_APP_PORT="99999")
+        r = _sp.run([sys.executable, str(desktop), "--smoke"],
+                    capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_delete_novel_removes_folder(self):
         with self.make_client() as client:

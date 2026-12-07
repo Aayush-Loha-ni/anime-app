@@ -19,3 +19,5 @@ slowapi>=0.1.9
 nicegui>=3,<4
 # MCP server (anime_app/mcp_server.py, stdio transport for agents).
 mcp>=1.0
+# Desktop window (anime_app/desktop.py; system WebView2/WKWebView/WebKitGTK).
+pywebview>=4,<7

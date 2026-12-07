@@ -29,6 +29,8 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+import keepawake
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SCRIPTS = HERE / "hermes-skill" / "scripts"
@@ -441,6 +443,7 @@ class JobStore:
         self.token_bucket_loader = token_bucket_loader
         self._lock = threading.Lock()
         self._procs = {}
+        self._keepawake_held = False  # worker-thread only; released in _loop
         self._stop = threading.Event()
         self._singleton_fh = None
         self._singleton_path = self.db_path.with_name(
@@ -826,6 +829,15 @@ class JobStore:
                                  error=f"worker error: {e}",
                                  finished_at=time.time(),
                                  only_status=("running",))
+            finally:
+                # Every _run exit path after a successful Popen (completion,
+                # failure, cancel returns, propagated exceptions) lands here.
+                if getattr(self, "_keepawake_held", False):
+                    self._keepawake_held = False
+                    try:
+                        keepawake.release()
+                    except Exception:
+                        pass  # keepalive must never affect the job
 
     def _claim_next(self):
         with self._lock, self._conn() as c:
@@ -1043,6 +1055,10 @@ class JobStore:
                         pass
                 raise
             self._procs[job_id] = proc
+            try:
+                self._keepawake_held = bool(keepawake.acquire())
+            except Exception:
+                pass  # keepalive must never affect the job
             sync.start()
             last_tail_write = [0.0]
 

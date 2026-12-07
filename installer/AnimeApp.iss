@@ -33,8 +33,8 @@ UninstallDisplayName=Anime Creator
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Anime Creator"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
-Name: "{autodesktop}\Anime Creator"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
+Name: "{autoprograms}\Anime Creator"; Filename: "{app}\run_app_desktop.bat"; WorkingDir: "{app}"
+Name: "{autodesktop}\Anime Creator"; Filename: "{app}\run_app_desktop.bat"; WorkingDir: "{app}"
 
 [UninstallDelete]
 ; Only the regenerable dependency tree (GBs). User data under {app}
@@ -54,5 +54,5 @@ Filename: "{app}\install.bat"; Parameters: "--no-pause"; \
 Filename: "{app}\install.bat"; Parameters: "--tts --no-pause"; \
   Description: "Install dependencies + TTS voice stack (several GB)"; \
   Flags: postinstall skipifsilent unchecked
-Filename: "{app}\run_app.bat"; \
+Filename: "{app}\run_app_desktop.bat"; \
   Description: "Launch Anime Creator"; Flags: nowait postinstall skipifsilent unchecked

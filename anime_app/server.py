@@ -34,6 +34,7 @@ except ImportError:  # starlette >= 0.37 renamed it
     from starlette.background import BackgroundTask as Background
 
 import clients
+import keepawake
 import ledger as ledger_mod
 import setup as setup_mod
 import voice as voice_mod
@@ -245,6 +246,10 @@ class PublishReq(BaseModel):
 
 class DownloadReq(BaseModel):
     item: str
+
+
+class KeepAwakeReq(BaseModel):
+    enabled: bool
 
 
 def _get_novel_or_404(novel_id, root=None):
@@ -549,6 +554,15 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     @app.get("/api/health")
     def health():
         return clients.health()
+
+    @app.get("/api/settings/keepawake")
+    def keepawake_get():
+        return {"enabled": keepawake.is_enabled()}
+
+    @app.post("/api/settings/keepawake")
+    def keepawake_setting(req: KeepAwakeReq):
+        keepawake.set_enabled(req.enabled)
+        return {"enabled": keepawake.is_enabled()}
 
     @app.get("/api/setup/status")
     def setup_status():

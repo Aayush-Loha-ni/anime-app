@@ -44,10 +44,10 @@ where ffmpeg >nul 2>&1 || echo [warn] ffmpeg is not on PATH - video assembly nee
 rem Pass the install dir via the environment, not inline single quotes:
 rem an apostrophe in %~dp0 would terminate the PowerShell string early.
 set "APPDIR=%~dp0"
-powershell -NoProfile -NonInteractive -Command "try { $s=(New-Object -ComObject WScript.Shell).CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'),'Anime Creator.lnk')); $s.TargetPath=Join-Path $env:APPDIR 'run_app.bat'; $s.WorkingDirectory=$env:APPDIR; $s.Save() } catch { exit 1 }" >nul 2>&1 || echo [warn] desktop shortcut skipped
+powershell -NoProfile -NonInteractive -Command "try { $s=(New-Object -ComObject WScript.Shell).CreateShortcut([IO.Path]::Combine([Environment]::GetFolderPath('Desktop'),'Anime Creator.lnk')); $s.TargetPath=Join-Path $env:APPDIR 'run_app_desktop.bat'; $s.WorkingDirectory=$env:APPDIR; $s.Save() } catch { exit 1 }" >nul 2>&1 || echo [warn] desktop shortcut skipped
 
 echo.
-echo Done. Now run run_app.bat, open http://127.0.0.1:8010/ and use "Connect models".
+echo Done. Now run run_app_desktop.bat (desktop window) or run_app.bat (browser), then use "Connect models".
 if not defined NOPAUSE pause
 exit /b 0
 
