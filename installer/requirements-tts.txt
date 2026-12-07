@@ -6,3 +6,13 @@
 torch>=2.0
 qwen-tts
 soundfile>=0.12
+# Voice tooling staged by make_installer.ps1 (cosy-server prep/install/
+# hybrid/score scripts, run by anime_app/voice.py): whisper transcription
+# (prep_ref/install_ref/score_voice/pick_ref/rerank), librosa resampling +
+# onnxruntime UTMOS + transformers WavLM SIM + huggingface_hub download
+# (score_voice family). scipy arrives as a librosa dependency.
+openai-whisper
+librosa
+onnxruntime
+transformers
+huggingface_hub

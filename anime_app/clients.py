@@ -116,6 +116,20 @@ def tts_synth(text, speed=1.0, cfg=None, timeout=300):
     return r.content
 
 
+def dash_request(method, path, json_body=None, params=None, timeout=120):
+    """One synchronous call to the bundled dashboard API (/api/<path>).
+    Returns (status, body) with body parsed JSON or {detail: text}.
+    Raises httpx.HTTPError on transport failure for the caller to map."""
+    r = httpx.request(method, f"{DASHBOARD_URL}/api/{path}",
+                      json=json_body, params=params,
+                      timeout=httpx.Timeout(timeout, connect=10))
+    try:
+        body = r.json()
+    except Exception:
+        body = {"detail": r.text[:500]}
+    return r.status_code, body
+
+
 def apply_quality(quality, cfg=None):
     """Best-effort: set fast/final via the dashboard's engine endpoint.
 

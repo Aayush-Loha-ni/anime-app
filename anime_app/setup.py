@@ -23,6 +23,7 @@ import glob as _glob
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -191,6 +192,19 @@ def detect(root=None, cfg=None, home=None):
                 if str((Path(c["cwd"]) / "output").resolve()) in wanted:
                     comfy_headless = c
                     break
+    if comfy_headless is None:
+        # Portable layout (what the first-run downloader installs):
+        # ~/ComfyUI/ComfyUI_windows_portable/{ComfyUI/main.py,
+        # python_embeded/python.exe} -- same headless recipe, own python.
+        for main_py in (home / "ComfyUI" / "ComfyUI_windows_portable"
+                        / "ComfyUI" / "main.py",
+                        home / "ComfyUI" / "ComfyUI" / "main.py"):
+            py = main_py.parent.parent / "python_embeded" / "python.exe"
+            if main_py.is_file() and py.is_file():
+                comfy_headless = {"python": str(py),
+                                  "main_py": str(main_py),
+                                  "cwd": str(main_py.parent)}
+                break
 
     return {
         "llama_exe": _first_existing([
@@ -328,6 +342,49 @@ def _apply_unlocked(root=None, fields=None, home=None):
     return cfg, warnings
 
 
+def _python_process_rows():
+    """CIM rows (ProcessId/Name/CommandLine) for python* processes.
+    [] on any failure -- callers must treat that as 'unknown', never as
+    proof a process exists."""
+    if os.name != "nt":
+        return []
+    ps = ("(Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\")"
+          " | Select-Object ProcessId, Name, CommandLine"
+          " | ConvertTo-Json -Compress")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                            "-Command", ps],
+                           capture_output=True, text=True, timeout=30)
+        data = json.loads(r.stdout or "[]")
+        if isinstance(data, dict):
+            return [data]
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def comfy_process_exists(rows=None):
+    """True if a python* process already runs ComfyUI (its command line
+    carries ComfyUI + main.py -- watchdog.bat's match). A cold model scan
+    (nothing listening on :8188 yet, past every cooldown) must stand
+    down instead of double-spawning. `rows` injects CIM-shaped dicts for
+    tests; None queries CIM for real. Any lookup failure reads False
+    here, and callers spawn as before -- this guard only ever
+    suppresses a spawn on positive evidence."""
+    if rows is None:
+        rows = _python_process_rows()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("Name") or "").lower()
+        cmd = str(row.get("CommandLine") or "")
+        if name.startswith("python") \
+                and re.search(r"comfyui", cmd, re.I) \
+                and re.search(r"main\.py", cmd, re.I):
+            return True
+    return False
+
+
 _detached = []  # retain Popen objects: discarding a running one warns on GC
 
 
@@ -366,14 +423,15 @@ _start_lock = threading.Lock()
 
 
 def start_services(root=None, want=None, cfg=None, spawn=None, health_fn=None,
-                   home=None):
+                   home=None, comfy_exists_fn=None):
     # Health-probe-then-spawn is check-then-act: two concurrent starts
     # (double-click, two tabs) would both see "down" and launch twice.
     # The lock serializes the whole probe+spawn sequence in-process.
     with _start_lock:
         return _start_services_locked(root=root, want=want, cfg=cfg,
                                       spawn=spawn, health_fn=health_fn,
-                                      home=home)
+                                      home=home,
+                                      comfy_exists_fn=comfy_exists_fn)
 
 
 def _svc_ok(health, name):
@@ -381,8 +439,19 @@ def _svc_ok(health, name):
     return bool(svc.get("ok")) if isinstance(svc, dict) else False
 
 
+def _comfy_already(comfy_exists_fn):
+    """Positive-evidence-only guard: True solely when the (injectable)
+    exists-check returns True. Its failure reads False -> spawn as
+    before, so a broken CIM query can never wedge startup."""
+    fn = comfy_exists_fn or comfy_process_exists
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
 def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
-                           health_fn=None, home=None):
+                           health_fn=None, home=None, comfy_exists_fn=None):
     """Start the wanted down-services once. Healthy ones are skipped --
     never relaunch a serving model (the bind-race zombie lesson)."""
     root = Path(root) if root else ROOT
@@ -439,6 +508,10 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
     if want.get("comfyui"):
         if _svc_ok(health, "comfyui"):
             result["skipped"].append({"service": "comfyui", "reason": "already serving"})
+        elif _comfy_already(comfy_exists_fn):
+            # Cold scan in flight (process up, port not listening yet):
+            # spawning again would double-start ComfyUI. Stand down.
+            result["skipped"].append({"service": "comfyui", "reason": "already starting"})
         elif (root / ".comfy_launch.json").is_file() \
                 and (root / "comfy_launch.ps1").is_file():
             run("comfyui", ["powershell", "-NoProfile", "-NonInteractive",
@@ -468,3 +541,336 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
             result["errors"].append({"service": "dashboard", "error":
                 f"dashboard missing: {scripts / 'pipeline_server.py'}"})
     return result
+
+
+# ---------------------------------------------------------------------------
+# First-run downloader (plan #17): pinned upstream sources, resumable,
+# checksum-or-refuse. Models are downloaded into the dirs detect() already
+# probes; nothing is bundled into release assets. Guide-only entries are
+# for files whose canonical source could not be pinned confidently.
+# ---------------------------------------------------------------------------
+import hashlib
+import posixpath
+import zipfile
+
+import httpx
+
+_DOWNLOADS = {}
+_DL_LOCK = threading.Lock()
+
+_SCRIPT_MODEL_SHA256 = ("16ac77307f74d9a49b812b93018772cbeebf9e8b160ad85763"
+                        "fc1eb61c1451e7")
+
+
+def _shared_models_root(home):
+    shared = home / "AppData" / "Local" / "Comfy-Desktop" / "ComfyUI-Shared"
+    if (shared / "models").is_dir():
+        return shared / "models"
+    return home / "ComfyUI" / "ComfyUI_windows_portable" / "ComfyUI" / "models"
+
+
+def download_manifest(root=None, cfg=None, home=None):
+    root = Path(root) if root else ROOT
+    home = Path(home) if home else Path.home()
+    cfg = _root_config(root) if cfg is None else cfg
+    models_dir = home / "llama-server" / "models"
+    smodels = _shared_models_root(home)
+
+    def _base(key, fallback):
+        return Path(str(cfg.get(key) or fallback)).name
+
+    def _hf(repo, path, dest):
+        return {"kind": "hf-file", "repo": repo, "path": path,
+                "url": f"https://huggingface.co/{repo}/resolve/main/{path}",
+                "dest": str(dest)}
+
+    items = [
+        {"id": "llama-bin", "label": "llama.cpp (CUDA build)",
+         "kind": "github-zip", "repo": "ggml-org/llama.cpp",
+         "asset_contains": "win-cuda", "suffix": ".zip",
+         "dest_dir": str(home / "llama-server" / "llama-cpp"),
+         "present": (home / "llama-server" / "llama-cpp"
+                     / "llama-server.exe").is_file()},
+        {"id": "script-model", "label": "Script LLM (Gemma 26B heretic IQ4_XS, ~13 GB)",
+         **_hf("mradermacher/gemma-4-26B-A4B-it-uncensored-heretic-i1-GGUF",
+               "gemma-4-26B-A4B-it-uncensored-heretic.i1-IQ4_XS.gguf",
+               models_dir / _base("llm_gguf",
+                                  "gemma-4-26B-A4B-it-ultra-uncensored-heretic.i1-IQ4_XS.gguf")),
+         "sha256": _SCRIPT_MODEL_SHA256},
+        {"id": "vlm-model", "label": "Vision model Qwen3-VL 8B Q4_K_M (optional, ~4.7 GB)",
+         **_hf("Qwen/Qwen3-VL-8B-Instruct-GGUF",
+               "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+               models_dir / _base("llm_vlm_gguf", "Qwen3VL-8B-Instruct-Q4_K_M.gguf"))},
+        {"id": "vlm-mmproj", "label": "Vision projector mmproj F16 (~1.1 GB)",
+         **_hf("Qwen/Qwen3-VL-8B-Instruct-GGUF",
+               "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+               models_dir / _base("llm_vlm_mmproj", "mmproj-Qwen3VL-8B-Instruct-F16.gguf"))},
+        {"id": "comfyui", "label": "ComfyUI portable (NVIDIA, ~1.9 GB)",
+         "kind": "github-archive", "repo": "comfyanonymous/ComfyUI",
+         "asset_contains": "ComfyUI_windows_portable_nvidia", "suffix": ".7z",
+         "dest_dir": str(home / "ComfyUI"),
+         "present": (home / "ComfyUI" / "ComfyUI_windows_portable"
+                     / "ComfyUI" / "main.py").is_file()},
+        {"id": "qwen-image", "label": "Qwen-Image-2.1 stills model Q6_K (~5.8 GB)",
+         **_hf("unsloth/Qwen-Image-2.1-GGUF", "qwen-image-2.1-Q6_K.gguf",
+               smodels / "diffusion_models" / _base("checkpoint", "qwen_image_2.1_Q6_K.gguf"))},
+        {"id": "h3-model", "label": "MiniMax H3 Ref2VA int8 motion model (~19.5 GB)",
+         **_hf("Comfy-Org/MiniMax-H3",
+               "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+               smodels / "diffusion_models" / _base("h3_final_checkpoint", "minimax_h3_ref2va_pruned_int8_convrot.safetensors"))},
+        {"id": "h3-text-encoder", "label": "H3 text encoder (nvfp4)",
+         **_hf("Comfy-Org/MiniMax-H3",
+               "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+               smodels / "text_encoders" / _base("h3_text_encoder", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"))},
+        {"id": "h3-video-vae", "label": "H3 video VAE (int8)",
+         **_hf("Comfy-Org/MiniMax-H3",
+               "vae/minimax_h3_video_vae_int8_convrot.safetensors",
+               smodels / "vae" / _base("h3_vae", "minimax_h3_video_vae_int8_convrot.safetensors"))},
+        {"id": "h3-audio-vae", "label": "H3 audio VAE",
+         **_hf("Comfy-Org/MiniMax-H3",
+               "vae/minimax_h3_audio_vae_fp32.safetensors",
+               smodels / "vae" / _base("h3_audio_vae", "minimax_h3_audio_vae_fp32.safetensors"))},
+        {"id": "h3-turbo-lora", "label": "H3 turbo LoRA (4-step)",
+         **_hf("Comfy-Org/MiniMax-H3",
+               "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+               smodels / "loras" / _base("h3_turbo_lora", "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors"))},
+        {"id": "qwen-vae", "label": "Qwen-Image VAE (manual)",
+         "kind": "guide", "filename": _base("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors"),
+         "dest": str(smodels / "vae" / _base("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors")),
+         "url": "https://huggingface.co/Comfy-Org/Qwen-Image/tree/main/split_files/vae",
+         "note": "Upstream file is qwen_image_vae.safetensors -- rename it to the config name on download."},
+        {"id": "qwen-text-encoder", "label": "Qwen-Image text encoder (manual)",
+         "kind": "guide", "filename": _base("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors"),
+         "dest": str(smodels / "text_encoders" / _base("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors")),
+         "url": "https://huggingface.co/city96/Qwen-Image-GGUF/tree/main",
+         "note": "Pick the matching GGUF text-encoder file from the repo and place it at the target path."},
+    ]
+    for it in items:
+        if "present" not in it:
+            dest = it.get("dest")
+            try:
+                it["present"] = bool(dest) and Path(dest).is_file() \
+                    and Path(dest).stat().st_size > 0
+            except OSError:  # deleted between is_file and stat
+                it["present"] = False
+    return items
+
+
+def _hf_sha256(repo, path):
+    """Best-effort sha256 (LFS oid) for an HF file; None on any failure."""
+    try:
+        r = httpx.get(f"https://huggingface.co/api/models/{repo}/tree/main"
+                      "?recursive=true", timeout=30)
+        for e in r.json():
+            if e.get("path") == path and isinstance(e.get("lfs"), dict):
+                return e["lfs"].get("oid")
+    except Exception:
+        pass
+    return None
+
+
+def _github_latest_asset(repo, contains, suffix):
+    r = httpx.get(f"https://api.github.com/repos/{repo}/releases/latest",
+                  headers={"Accept": "application/vnd.github+json"}, timeout=30)
+    r.raise_for_status()
+    out = []
+    for a in r.json().get("assets", []):
+        name = a.get("name") or ""
+        if contains in name and name.lower().endswith(suffix):
+            digest = str(a.get("digest") or "")
+            sha = digest.split(":", 1)[-1] if digest.startswith("sha256:") else None
+            out.append({"url": a.get("browser_download_url"), "name": name,
+                        "sha256": sha})
+    # A contains-match can span architectures (llama.cpp ships both
+    # win-cuda-x64 and win-cuda-arm64 zips whose contents overwrite each
+    # other on extraction). When x64 assets match, they are the only ones
+    # this Windows target can run -- drop the rest instead of extracting
+    # whichever happened to sort last.
+    x64 = [a for a in out if "x64" in a["name"].lower()]
+    return x64 or out
+
+
+def _resolve_files(item):
+    """[(url, dest_path, sha256|None)] for a manifest item."""
+    kind = item["kind"]
+    if kind == "hf-file":
+        return [(item["url"], Path(item["dest"]),
+                 item.get("sha256") or _hf_sha256(item["repo"], item["path"]))]
+    if kind == "github-zip":
+        dest_dir = Path(item["dest_dir"])
+        return [(a["url"], dest_dir / a["name"], a.get("sha256"))
+                for a in _github_latest_asset(item["repo"],
+                                              item["asset_contains"],
+                                              item["suffix"])]
+    if kind == "github-archive":
+        dest_dir = Path(item["dest_dir"])
+        return [(a["url"], dest_dir / a["name"], a.get("sha256"))
+                for a in _github_latest_asset(item["repo"],
+                                              item["asset_contains"],
+                                              item["suffix"])]
+    return []
+
+
+def _default_stream(url, headers):
+    resp = httpx.stream("GET", url, headers=headers, follow_redirects=True,
+                        timeout=httpx.Timeout(connect=10, read=300))
+    return resp
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_archive_listing(text):
+    """Reject zip-slip members in a tar listing before `tar -xf`:
+    absolute paths, drive letters, and `..` segments in member names,
+    plus absolute/`..`-escaping link targets (`name -> target` lines,
+    checked relative to the member's own directory)."""
+    for line in (text or "").splitlines():
+        entry = line.strip()
+        if not entry:
+            continue
+        name, _, target = entry.partition(" -> ")
+        n = name.replace("\\", "/")
+        if n.startswith("/") or re.match(r"[A-Za-z]:/", n) \
+                or ".." in n.split("/"):
+            raise ValueError(f"unsafe archive entry: {entry!r}")
+        t = target.strip().replace("\\", "/")
+        if t:
+            if t.startswith("/") or re.match(r"[A-Za-z]:/", t):
+                raise ValueError(f"unsafe archive link target: {entry!r}")
+            joined = posixpath.normpath(
+                posixpath.join(posixpath.dirname(n), t))
+            if joined == ".." or joined.startswith("../"):
+                raise ValueError(f"unsafe archive link target: {entry!r}")
+
+
+def _extract_zip_safe(zip_path, dest_dir):
+    """Extract a downloaded zip, refusing any member that would land
+    outside dest_dir (zipfile already sanitizes names; this makes the
+    guarantee ours and covers absolute/drive-letter members)."""
+    dest_root = Path(dest_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as z:
+        for m in z.infolist():
+            target = (dest_root / m.filename).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"unsafe zip member: {m.filename!r}")
+        z.extractall(dest_root)
+
+
+def _download_worker(item, files, stream_factory, state):
+    def _set(**kw):
+        with _DL_LOCK:
+            state.update(kw)
+
+    try:
+        total_all = 0
+        for url, dest, sha in files:
+            dest = Path(dest)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            part = dest.with_name(dest.name + ".part")
+            have = part.stat().st_size if part.is_file() else 0
+            headers = {"Range": f"bytes={have}-"} if have else {}
+            _set(downloaded=have)
+            resp_cm = stream_factory(url, headers)
+            with resp_cm as resp:
+                if have and resp.status_code != 206:
+                    have = 0  # server ignored Range: restart clean
+                elif have and resp.status_code == 206:
+                    # A 206 at the wrong offset would splice two partial
+                    # downloads; restart clean when the server says where
+                    # it actually started. (No Content-Range header: trust
+                    # the 206, as before.)
+                    m = re.match(r"bytes (\d+)-",
+                                 resp.headers.get("content-range", ""))
+                    if m and int(m.group(1)) != have:
+                        have = 0
+                total = resp.headers.get("content-length")
+                total_all = (int(total) + have) if total and str(total).isdigit() else None
+                _set(total=total_all)
+                with open(part, "ab" if have else "wb") as f:
+                    done = have
+                    for chunk in resp.iter_bytes(1024 * 1024):
+                        f.write(chunk)
+                        done += len(chunk)
+                        _set(downloaded=done)
+            if sha:
+                got = _sha256_file(part)
+                if got.lower() != str(sha).lower():
+                    part.unlink(missing_ok=True)
+                    raise ValueError(
+                        f"checksum mismatch for {dest.name} "
+                        f"(got {got[:16]}…, want {str(sha)[:16]}…) -- deleted, retry")
+            os.replace(part, dest)
+        kind = item["kind"]
+        if kind == "github-zip":
+            dest_dir = Path(item["dest_dir"])
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for _url, dest, _sha in files:
+                _extract_zip_safe(dest, dest_dir)
+        elif kind == "github-archive":
+            tar = shutil.which("tar")
+            if not tar:
+                raise RuntimeError("tar not found -- extract the .7z manually "
+                                   f"into {item['dest_dir']}")
+            for _url, dest, _sha in files:
+                # Validate member names before extraction (zip-slip);
+                # `tar -tf` lists names only, so link targets are not
+                # shown here -- on Windows bsdtar cannot mint symlinks
+                # without privilege, and member-name escapes are the
+                # reachable vector for these archives.
+                listing = subprocess.run([tar, "-tf", str(dest)],
+                                         check=True, capture_output=True,
+                                         text=True, timeout=600)
+                _check_archive_listing(listing.stdout)
+                subprocess.run([tar, "-xf", str(dest), "-C",
+                                str(Path(item["dest_dir"]))],
+                               check=True, capture_output=True, timeout=1800)
+        _set(state="done", error=None)
+    except Exception as e:
+        _set(state="failed", error=str(e))
+
+
+def start_download(item_id, root=None, home=None, cfg=None, _stream_factory=None):
+    """Start (or report) a download job. Raises KeyError for unknown ids,
+    ValueError for guide-only items, RuntimeError when already running."""
+    items = {it["id"]: it for it in download_manifest(root=root, cfg=cfg, home=home)}
+    if item_id not in items:
+        raise KeyError(item_id)
+    item = items[item_id]
+    if item["kind"] == "guide":
+        raise ValueError("guidance-only item -- download it manually from its page")
+    with _DL_LOCK:
+        cur = _DOWNLOADS.get(item_id)
+        if cur and cur.get("state") == "running":
+            raise RuntimeError(f"{item_id} is already downloading")
+        state = {"item": item_id, "state": "running", "downloaded": 0,
+                 "total": None, "error": None}
+        _DOWNLOADS[item_id] = state
+    try:
+        files = _resolve_files(item)
+    except Exception as e:
+        # State was set to "running" under the lock above; without this
+        # the item would be wedged as downloading forever (every retry
+        # 409s) whenever upstream resolution failed (network, API).
+        with _DL_LOCK:
+            state.update(state="failed",
+                         error=f"could not resolve download source: {e}")
+        return state
+    if not files:
+        state.update(state="failed", error="no downloadable asset found upstream")
+        return state
+    factory = _stream_factory or _default_stream
+    threading.Thread(target=_download_worker, args=(item, files, factory, state),
+                     daemon=True, name=f"dl-{item_id}").start()
+    return state
+
+
+def download_statuses():
+    with _DL_LOCK:
+        return [dict(s) for s in _DOWNLOADS.values()]

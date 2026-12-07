@@ -17,3 +17,5 @@ slowapi>=0.1.9
 # <4: mount_v3 targets the 3.x API (dev-verified on 3.17.1); a future major
 # could break the mount silently (the dashboard only prints a warning).
 nicegui>=3,<4
+# MCP server (anime_app/mcp_server.py, stdio transport for agents).
+mcp>=1.0

@@ -4,7 +4,9 @@
 
 .DESCRIPTION
   Stages code only -- anime_app + hermes-skill/scripts + rules +
-  cosy-server/server.py + launchers -- into build\staging\AnimeApp, generates
+  cosy-server/server.py + the curated voice-tooling scripts (prep/install/
+  hybrid/score family, scripts only) + launchers -- into
+  build\staging\AnimeApp, generates
   hermes-skill/scripts/config.template.json from the live config.json with
   __HOME__/__ROOT__ tokens (the first-run wizard substitutes them), then
   zips it to dist\AnimeApp-Portable.zip. With -SetupExe, also compiles
@@ -72,7 +74,7 @@ if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
-    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', '*.pyc', 'test_*.py')
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py')
 Copy-Tree (Join-Path $Root 'hermes-skill\scripts') (Join-Path $Staging 'hermes-skill\scripts') `
     @('__pycache__', '.pytest_cache') @('*.pyc', 'config.json', 'test_*.py', 'gen_heldout.py')
 # pipeline/config.yaml ships verbatim and carries the dev machine's
@@ -87,6 +89,18 @@ Copy-Tree (Join-Path $Root 'rules') (Join-Path $Staging 'rules')
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Staging 'cosy-server') | Out-Null
 Copy-Item (Join-Path $Root 'cosy-server\server.py') (Join-Path $Staging 'cosy-server\server.py')
+# Curated voice tooling (B1, anime_app/voice.py runs these as subprocesses):
+# scripts only -- still NO ref.json, ref wavs, or other cosy-server state.
+foreach ($f in 'prep_ref.py', 'install_ref.py', 'build_hybrid.py', 'render_hybrid.py',
+               'score_voice.py', 'compare_refs.py', 'pick_ref.py', 'rerank.py',
+               'rescore_wer.py', 'voice_diag.py', 'verify_voice.py') {
+    $src = Join-Path $Root "cosy-server\$f"
+    if (Test-Path $src) {
+        Copy-Item $src (Join-Path $Staging "cosy-server\$f")
+    } else {
+        Write-Warning "voice script missing, not staged: $f"
+    }
+}
 $refExample = @'
 {
   "text": "REPLACE_WITH_EXACT_TRANSCRIPT_OF_YOUR_REFERENCE_CLIP",
@@ -99,7 +113,24 @@ $refExample = @'
 Write-Utf8NoBom (Join-Path $Staging 'cosy-server\ref.json.example') $refExample
 
 Copy-Item (Join-Path $Root 'comfy_launch.ps1') (Join-Path $Staging 'comfy_launch.ps1')
+
+# LoRA dataset staging + training wrappers (plan #10 decision: scripts ship,
+# training EXECUTION stays a manual dev-machine step -- ai-toolkit and its
+# venv are not bundled; see README-INSTALL).
+New-Item -ItemType Directory -Force -Path (Join-Path $Staging '_jobs') | Out-Null
+foreach ($f in 'stage_style_dataset.py', 'stage_character_dataset.py',
+               'stage_dataset_from_stills.py', 'train_style_lora.py',
+               'train_lora.py') {
+    $src = Join-Path $Root "_jobs\$f"
+    if (Test-Path $src) { Copy-Item $src (Join-Path $Staging "_jobs\$f") }
+    else { Write-Warning "missing _jobs\$f -- skipped" }
+}
 Copy-Item (Join-Path $Root 'app.config') (Join-Path $Staging 'app.config') -ErrorAction SilentlyContinue
+if (Test-Path (Join-Path $Root 'LICENSE')) {
+    Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $Staging 'LICENSE')
+} else {
+    Write-Warning "LICENSE missing at repo root -- not staged"
+}
 foreach ($f in 'install.bat', 'run_app.bat', 'requirements.txt', 'requirements-tts.txt', 'README-INSTALL.md') {
     Copy-Item (Join-Path $Here $f) (Join-Path $Staging $f)
 }

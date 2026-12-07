@@ -222,12 +222,17 @@ class JobLifecycleTests(AnimeAppCase):
 
 class StoreAndClientTests(AnimeAppCase):
     def test_boot_recovery_marks_running_interrupted(self):
+        # The singleton lock (plan #2) requires the first store to stop
+        # before a second opens the same db -- that ordering is also
+        # what makes the sweep safe to run here.
         store = JobStore(db_path=self.tmp / "j.db", root=self.root,
                          progress_file=self.progress, stop_file=self.stop_file)
         job = store.create("testnovel", 1)
         store._update(job["id"], status="running")
+        store.close()
         store2 = JobStore(db_path=self.tmp / "j.db", root=self.root,
                           progress_file=self.progress, stop_file=self.stop_file)
+        self.store = store2  # tearDown stops it (releases the singleton)
         self.assertEqual(store2.get(job["id"])["status"], "interrupted")
 
     def test_health_never_raises_when_services_down(self):
@@ -239,6 +244,65 @@ class StoreAndClientTests(AnimeAppCase):
         self.assertFalse(h["comfyui"]["ok"])
         self.assertFalse(h["tts"]["ok"])
         self.assertIn("ffmpeg", h)
+
+
+class SingletonAndForeignRenderTests(AnimeAppCase):
+    """Plan #2 (singleton before boot recovery) and #1 (foreign renders
+    count as active). Dead pid 999999999: OpenProcess fails with
+    ERROR_INVALID_PARAMETER, deterministically 'no such process'."""
+
+    def _store(self, db="j.db"):
+        return JobStore(db_path=self.tmp / db, root=self.root,
+                        progress_file=self.progress, stop_file=self.stop_file)
+
+    def test_second_store_same_db_raises_and_leaves_running_job(self):
+        self.store = self._store()
+        job = self.store.create("testnovel", 1)
+        self.store._update(job["id"], status="running")
+        with self.assertRaises(RuntimeError) as ctx:
+            self._store()
+        # Names the holder pid, and the refused boot sweep must NOT have
+        # marked the live instance's running job interrupted.
+        self.assertIn(str(os.getpid()), str(ctx.exception))
+        self.assertEqual(self.store.get(job["id"])["status"], "running")
+
+    def test_after_stop_new_store_works_and_stop_is_idempotent(self):
+        first = self._store()
+        first.stop()
+        first.stop()  # idempotent
+        first.close()  # close == stop, also idempotent
+        self.store = self._store()
+        job = self.store.create("testnovel", 1)
+        self.assertEqual(job["status"], "queued")
+
+    def test_dead_pid_lock_file_is_stolen(self):
+        lock = self.tmp / "j.db.singleton"
+        lock.write_text("999999999", encoding="utf-8")
+        with self.assertLogs("jobs", level="WARNING") as logs:
+            self.store = self._store()
+        self.assertTrue(any("stealing" in m for m in logs.output), logs.output)
+        # Pid rewritten to the new holder.
+        self.assertEqual(int(lock.read_text().strip()), os.getpid())
+
+    def test_has_active_sees_foreign_render_pid_and_lock(self):
+        self.store = self._store()
+        self.assertFalse(self.store.has_active())
+        # Dead pid file: stale pid files must not read as a live render.
+        (self.root / "render.pid").write_text("999999999", encoding="utf-8")
+        self.assertFalse(self.store.has_active())
+        # Live pid (ours stands in for the foreign producer): active,
+        # even with zero jobs in this store.
+        (self.root / "render.pid").write_text(str(os.getpid()), encoding="utf-8")
+        self.assertTrue(self.store.has_active())
+        (self.root / "render.pid").unlink()
+        (self.root / "render.lock").write_text(str(os.getpid()), encoding="utf-8")
+        self.assertTrue(self.store.has_active())
+        # Released lock = truncated to empty (producer's idle state).
+        (self.root / "render.lock").write_text("", encoding="utf-8")
+        self.assertFalse(self.store.has_active())
+        # Garbage content: parse failure skipped, never raises.
+        (self.root / "render.lock").write_text("not-a-pid", encoding="utf-8")
+        self.assertFalse(self.store.has_active())
 
 
 class HardeningTests(AnimeAppCase):
@@ -572,9 +636,9 @@ class ComparisonTests(AnimeAppCase):
                 "novel": "testnovel", "chapter": 1, "end_chapter": 0})
             self.assertEqual(r.status_code, 422)
             r = client.post("/api/jobs", json={
-                "novel": "testnovel", "chapter": 1, "end_chapter": 100})
+                "novel": "testnovel", "chapter": 1, "end_chapter": 500})
             self.assertEqual(r.status_code, 422)
-            self.assertIn("25", r.json()["detail"])
+            self.assertIn("200", r.json()["detail"])
 
     def test_scenes_status_and_still_serving(self):
         (self.novel / "scenes" / "ch001.json").write_text(json.dumps([
@@ -686,14 +750,15 @@ class ComparisonTests(AnimeAppCase):
                 "novel": "nope", "chapter": 5, "end_chapter": 1})
             self.assertEqual(r.status_code, 422)
             r = client.post("/api/jobs", json={
-                "novel": "testnovel", "chapter": 99, "end_chapter": 200})
+                "novel": "testnovel", "chapter": 99, "end_chapter": 300})
             self.assertEqual(r.status_code, 422)
-            # Cap counts the span: 1..100 is too large even though only
-            # chapters 1 and 3 exist in it.
+            # Cap counts the span: 1..500 is too large even though only
+            # chapters 1 and 3 exist in it (cap raised 25 -> 200 once the
+            # token bucket landed in the worker, per plan #9 sequencing).
             r = client.post("/api/jobs", json={
-                "novel": "testnovel", "chapter": 1, "end_chapter": 100})
+                "novel": "testnovel", "chapter": 1, "end_chapter": 500})
             self.assertEqual(r.status_code, 422)
-            self.assertIn("100", r.json()["detail"])
+            self.assertIn("500", r.json()["detail"])
 
     def test_batch_quality_and_equal_endpoints(self):
         self._extra_chapters(2, 3)
@@ -1104,7 +1169,8 @@ class SetupTests(AnimeAppCase):
 
         setup_mod.start_services(root=root, want={"comfyui": True},
                                  cfg={"comfy_exe": str(gui)},
-                                 spawn=fake_spawn, health_fn=health, home=home)
+                                 spawn=fake_spawn, health_fn=health, home=home,
+                                 comfy_exists_fn=lambda: False)
         self.assertEqual(calls[0][0][2:], ["--listen", "127.0.0.1",
                                            "--port", "8188"])
         self.assertTrue(calls[0][0][1].endswith("main.py"))
@@ -1132,7 +1198,8 @@ class SetupTests(AnimeAppCase):
                                                       "comfyui": True,
                                                       "dashboard": True},
                                      cfg=cfg, spawn=fake_spawn,
-                                     health_fn=health, home=home)
+                                     health_fn=health, home=home,
+                                     comfy_exists_fn=lambda: False)
         self.assertEqual(r["started"], ["llama", "comfyui"])
         self.assertEqual([s["service"] for s in r["skipped"]],
                          ["tts", "dashboard"])
@@ -1145,7 +1212,8 @@ class SetupTests(AnimeAppCase):
         (root / "comfy_launch.ps1").write_text("# stub", encoding="utf-8")
         calls.clear()
         setup_mod.start_services(root=root, want={"comfyui": True}, cfg=cfg,
-                                 spawn=fake_spawn, health_fn=health, home=home)
+                                 spawn=fake_spawn, health_fn=health, home=home,
+                                 comfy_exists_fn=lambda: False)
         self.assertEqual(calls[0][0][0], "powershell")
 
         # Missing llama files -> guided error, no spawn.
@@ -1296,6 +1364,41 @@ class SetupTests(AnimeAppCase):
         d = setup_mod.detect(root=root, cfg={"llm_gguf": "models/rel.gguf"},
                              home=home)
         self.assertEqual(d["llm_gguf"], str(root / "models" / "rel.gguf"))
+
+    def test_comfy_process_exists_matcher_and_start_guard(self):
+        import setup as setup_mod
+        rows = [
+            {"ProcessId": 11, "Name": "python.exe",
+             "CommandLine": r'"C:\ComfyUI\standalone-env\python.exe" '
+                            r'C:\ComfyUI\ComfyUI\main.py --port 8188'},
+            {"ProcessId": 12, "Name": "python.exe",
+             "CommandLine": "python.exe other_tool.py"},
+            {"ProcessId": 13, "Name": "notepad.exe",
+             "CommandLine": r"notepad C:\ComfyUI\main.py"},
+        ]
+        self.assertTrue(setup_mod.comfy_process_exists(rows=rows[:1]))
+        self.assertTrue(setup_mod.comfy_process_exists(rows=rows))
+        self.assertFalse(setup_mod.comfy_process_exists(rows=rows[1:]))
+        self.assertFalse(setup_mod.comfy_process_exists(rows=[]))
+
+        # Guard in start_services: process already starting -> skipped,
+        # no spawn, even though the port is not healthy yet.
+        root, home = self._setup_world()
+        comfy_exe = home / "comfy.exe"
+        comfy_exe.write_bytes(b"x")
+        calls = []
+
+        def fake_spawn(cmd, cwd, log):
+            calls.append(cmd)
+            return object()
+
+        r = setup_mod.start_services(
+            root=root, want={"comfyui": True}, cfg={"comfy_exe": str(comfy_exe)},
+            spawn=fake_spawn, health_fn=lambda c: {"comfyui": {"ok": False}},
+            home=home, comfy_exists_fn=lambda: True)
+        self.assertEqual(calls, [])
+        self.assertEqual(r["skipped"],
+                         [{"service": "comfyui", "reason": "already starting"}])
 
     def test_start_services_partial_health_and_tts_ref_preflight(self):
         root, home = self._setup_world()
@@ -1492,22 +1595,30 @@ class ParityTests(AnimeAppCase):
 
         class FakeResp:
             status_code = 200
-            content = b'{"ok": true}'
             headers = {"content-type": "application/json"}
+
+            def aiter_bytes(self):
+                async def gen():
+                    yield b'{"ok": true}'
+                return gen()
+
+            async def aclose(self):
+                pass
 
         class FakeClient:
             seen = {}
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def request(self, method, url, params=None, content=None,
+            def build_request(self, method, url, params=None, content=None,
                               headers=None):
-                FakeClient.seen = {"method": method, "url": url}
+                FakeClient.seen = {"method": method, "url": url,
+                                   "params": params}
+                return object()
+
+            async def send(self, req, stream=False):
                 return FakeResp()
+
+            async def aclose(self):
+                pass
 
         with mock.patch.object(server_mod.httpx, "AsyncClient",
                                lambda **kw: FakeClient()), \
@@ -1518,7 +1629,7 @@ class ParityTests(AnimeAppCase):
             self.assertTrue(FakeClient.seen["url"].endswith("/api/status"))
 
         class BoomClient(FakeClient):
-            async def request(self, *a, **kw):
+            async def send(self, *a, **kw):
                 raise _httpx.ConnectError("refused")
 
         with mock.patch.object(server_mod.httpx, "AsyncClient",
@@ -1527,6 +1638,73 @@ class ParityTests(AnimeAppCase):
             r = client.get("/api/pipeline/status")
             self.assertEqual(r.status_code, 502)
             self.assertIn("dashboard", r.json()["detail"])
+
+    def test_pipeline_proxy_closes_client_on_failure_and_strips_length(self):
+        import httpx as _httpx
+        closed = []
+
+        class FakeResp:
+            status_code = 200
+            headers = {"content-type": "application/json",
+                       "content-length": "9999",
+                       "content-encoding": "gzip",
+                       "x-keep": "yes"}
+
+            def aiter_bytes(self):
+                async def gen():
+                    yield b'{"ok": true}'
+                return gen()
+
+            async def aclose(self):
+                closed.append("resp")
+
+        class FakeClient:
+            seen_headers = {}
+
+            def build_request(self, method, url, params=None, content=None,
+                              headers=None):
+                FakeClient.seen_headers = dict(headers or {})
+                return object()
+
+            async def send(self, req, stream=False):
+                return FakeResp()
+
+            async def aclose(self):
+                closed.append("client")
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: FakeClient()), \
+             self.make_client() as client:
+            r = client.get("/api/pipeline/status",
+                           headers={"Range": "bytes=0-10"})
+            self.assertEqual(r.status_code, 200, r.text)
+            # Range is forwarded (media seek through the proxy works)...
+            self.assertEqual(FakeClient.seen_headers.get("range"),
+                             "bytes=0-10")
+            # ...but the upstream compressed length never is (httpx may
+            # decode the body, which would truncate the response).
+            self.assertNotIn("content-length", r.headers)
+            self.assertNotIn("content-encoding", r.headers)
+            self.assertEqual(r.headers.get("x-keep"), "yes")
+            # Upstream + client closed after streaming (finally + bg).
+            self.assertIn("client", closed)
+            self.assertIn("resp", closed)
+
+        class BoomClient(FakeClient):
+            async def send(self, *a, **kw):
+                raise _httpx.ConnectError("refused")
+
+            async def aclose(self):
+                closed.append("boom-client")
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: BoomClient()), \
+             self.make_client() as client:
+            r = client.get("/api/pipeline/status")
+            self.assertEqual(r.status_code, 502)
+            # The send-failure path closes its client (no pool leak per
+            # dashboard-down poll).
+            self.assertIn("boom-client", closed)
 
     def test_api_platform_validation_and_continue_endpoint(self):
         with self.make_client() as client:
@@ -1709,22 +1887,29 @@ class ParityTests(AnimeAppCase):
 
         class FakeResp:
             status_code = 200
-            content = b'{"ok": true}'
             headers = {"content-type": "application/json",
                        "set-cookie": "dashboard=secret",
                        "x-keep": "yes"}
 
+            def aiter_bytes(self):
+                async def gen():
+                    yield b'{"ok": true}'
+                return gen()
+
+            async def aclose(self):
+                pass
+
         class FakeClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def request(self, method, url, params=None, content=None,
+            def build_request(self, method, url, params=None, content=None,
                               headers=None):
                 seen["params"] = params
+                return object()
+
+            async def send(self, req, stream=False):
                 return FakeResp()
+
+            async def aclose(self):
+                pass
 
         with mock.patch.object(server_mod.httpx, "AsyncClient",
                                lambda **kw: FakeClient()), \
@@ -1741,20 +1926,27 @@ class ParityTests(AnimeAppCase):
 
         class FakeResp:
             status_code = 200
-            content = b"{}"
             headers = {"content-type": "application/json"}
 
+            def aiter_bytes(self):
+                async def gen():
+                    yield b"{}"
+                return gen()
+
+            async def aclose(self):
+                pass
+
         class FakeClient:
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                return False
-
-            async def request(self, method, url, params=None, content=None,
+            def build_request(self, method, url, params=None, content=None,
                               headers=None):
                 calls.append(url)
+                return object()
+
+            async def send(self, req, stream=False):
                 return FakeResp()
+
+            async def aclose(self):
+                pass
 
         with mock.patch.object(server_mod.httpx, "AsyncClient",
                                lambda **kw: FakeClient()), \
@@ -1776,11 +1968,289 @@ class ParityTests(AnimeAppCase):
             self.assertEqual(r.json()["jobs"][0]["quality"], "final")
 
 
+class TokenBucketTests(AnimeAppCase):
+    """Plan #6: app jobs spend through pipeline/tokens.py semantics.
+    The fake mirrors the real module's shape (status/spend->(ok,bal)/
+    grant/balance), injected via token_bucket_loader."""
+
+    class FakeBucket:
+        def __init__(self, balance=10, enabled=True, render_cost=2):
+            self.bal = balance
+            self._enabled = enabled
+            self._cost = render_cost
+            self.spends = []
+            self.grants = []
+
+        def status(self):
+            return {"enabled": self._enabled, "balance": self.bal,
+                    "render_cost": self._cost, "redo_cost": 1}
+
+        def enabled(self):
+            return self._enabled
+
+        def balance(self):
+            return self.bal
+
+        def spend(self, n):
+            self.spends.append(n)
+            if self.bal < n:
+                return False, self.bal
+            self.bal -= n
+            return True, self.bal
+
+        def grant(self, n, reason=""):
+            self.grants.append(n)
+            self.bal += n
+            return self.bal
+
+    def _store(self, bucket=None, loader=None, command_fn=None):
+        self.store = JobStore(
+            db_path=self.tmp / "jobs.db",
+            command_fn=command_fn or self.fake_command("ok"),
+            progress_file=self.progress, stop_file=self.stop_file,
+            root=self.root, log_dir=self.tmp / "logs",
+            token_bucket_loader=loader or (lambda root: bucket))
+        return self.store
+
+    def test_enabled_sufficient_balance_spends_once_and_renders(self):
+        bucket = self.FakeBucket(balance=10, render_cost=2)
+        store = self._store(bucket)
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(bucket.spends, [2])  # once per launch
+        self.assertEqual(bucket.bal, 8)
+        self.assertEqual(bucket.grants, [])  # no refund on success
+
+    def test_enabled_insufficient_balance_fails_before_popen(self):
+        bucket = self.FakeBucket(balance=1, render_cost=2)
+        store = self._store(bucket)
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "failed", job)
+        self.assertIn("token bucket: insufficient balance", job["error"])
+        self.assertIn("1 left", job["error"])
+        self.assertEqual(bucket.bal, 1)  # unchanged: nothing charged
+        # Producer never ran.
+        self.assertFalse((self.novel / "videos" / "ch001_youtube.mp4").exists())
+        # Worker survived: top up and the next job renders.
+        bucket.grant(10)
+        job2 = store.create("testnovel", 1)
+        job2 = self.poll_job(store, job2["id"])
+        self.assertEqual(job2["status"], "completed", job2)
+
+    def test_disabled_bucket_never_spends(self):
+        bucket = self.FakeBucket(balance=0, enabled=False)
+        store = self._store(bucket)
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(bucket.spends, [])
+
+    def test_popen_failure_refunds(self):
+        bucket = self.FakeBucket(balance=10, render_cost=2)
+
+        def bogus_cmd(novel_id, chapter, platform="youtube"):
+            return [str(self.tmp / "no-such-executable-xyz")]
+
+        store = self._store(bucket, command_fn=bogus_cmd)
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "failed", job)
+        self.assertEqual(bucket.spends, [2])
+        self.assertEqual(bucket.grants, [2])  # refunded: render never started
+        self.assertEqual(bucket.bal, 10)
+
+    def test_cancel_after_spend_refunds_and_never_launches(self):
+        # Cancel landing AFTER the token spend but BEFORE Popen: no
+        # producer exists to honour stop.requested, so the launch must
+        # be aborted and the spend refunded (not charged for a render
+        # that then runs to completion under a cancelled status).
+        holder = {}
+        outer = self
+
+        class CancellingBucket(self.FakeBucket):
+            def spend(self, n):
+                res = super().spend(n)
+                store = holder["store"]
+                running = [j for j in store.list()
+                           if j["status"] == "running"]
+                store.cancel(running[0]["id"])
+                return res
+
+        bucket = CancellingBucket(balance=10, render_cost=2)
+        store = self._store(bucket)
+        holder["store"] = store
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "cancelled", job)
+        # stage/finished_at are written by _run right after the gate;
+        # poll_job returns on status alone, so wait for that write.
+        deadline = time.time() + 10
+        while time.time() < deadline and job.get("stage") != "cancelled":
+            time.sleep(0.1)
+            job = store.get(job["id"])
+        self.assertEqual(job["stage"], "cancelled", job)
+        self.assertTrue(job["finished_at"], job)
+        self.assertEqual(bucket.spends, [2])
+        self.assertEqual(bucket.grants, [2])  # refunded, like Popen failure
+        self.assertEqual(bucket.bal, 10)
+        self.assertFalse((outer.novel / "videos"
+                          / "ch001_youtube.mp4").exists())
+
+    def test_unloadable_module_fails_closed_when_enabled_in_config(self):
+        (self.root / "app.config").write_text(
+            "[Token]\nenabled = true\nrender_cost = 2\n", encoding="utf-8")
+
+        def bad_loader(root):
+            raise FileNotFoundError("tokens.py gone")
+
+        store = self._store(loader=bad_loader)
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "failed", job)
+        self.assertIn("token bucket", job["error"])
+        self.assertIn("could not be loaded", job["error"])
+        self.assertFalse((self.novel / "videos" / "ch001_youtube.mp4").exists())
+
+    def test_unloadable_module_proceeds_when_bucket_disabled(self):
+        def bad_loader(root):
+            raise FileNotFoundError("tokens.py gone")
+
+        store = self._store(loader=bad_loader)  # no app.config: disabled
+        store.start()
+        job = store.create("testnovel", 1)
+        job = self.poll_job(store, job["id"])
+        self.assertEqual(job["status"], "completed", job)
+
+
+class SnippetCommandSafetyTests(unittest.TestCase):
+    """snippet_command builds `python -c` code with repr(): novel names
+    and override values carrying apostrophes/quotes/newlines/unicode and
+    a scripts path containing an apostrophe must round-trip exactly and
+    never break out of the generated string literals."""
+
+    def test_snippet_round_trips_hostile_strings(self):
+        import tempfile as _tf
+        tmp = Path(_tf.mkdtemp(prefix="snippet_test_"))
+        try:
+            scripts = tmp / "Sinner's scripts"
+            scripts.mkdir(parents=True)
+            rec_path = tmp / "recorded.json"
+            (scripts / "episode_producer.py").write_text(
+                "import json, os\n"
+                "CONFIG = {}\n"
+                "def produce_episode(chapter, novel=None, preserve=False,"
+                " overrides=None):\n"
+                "    rec = {'chapter': chapter, 'novel': novel,"
+                " 'preserve': preserve, 'overrides': overrides,"
+                " 'platform': CONFIG.get('platform')}\n"
+                "    with open(os.environ['STUB_REC'], 'w',"
+                " encoding='utf-8') as f:\n"
+                "        json.dump(rec, f, ensure_ascii=False)\n",
+                encoding="utf-8")
+            novel = "Sinner's World\n\"quoted\" \\ café"
+            overrides = {
+                "music_track": "it's a \\track\nline.mp3",
+                "voice_speeds": {"O'Brien": 1.5},
+                "note": "☃ snowman — unicode",
+            }
+            with mock.patch.object(jobs_mod, "SCRIPTS", scripts):
+                cmd = jobs_mod.snippet_command(
+                    novel, 7, "reels", preserve=True, overrides=overrides)
+            env = dict(os.environ, STUB_REC=str(rec_path))
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               env=env, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rec = json.loads(rec_path.read_text(encoding="utf-8"))
+            self.assertEqual(rec["novel"], novel)
+            self.assertEqual(rec["chapter"], 7)
+            self.assertTrue(rec["preserve"])
+            self.assertEqual(rec["platform"], "tiktok")  # reels normalized
+            self.assertEqual(rec["overrides"], overrides)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class LedgerTests(AnimeAppCase):
+    """Plan #5 (partial): resolve_native against a tmp issues.json."""
+
+    def _ledger_file(self, entries):
+        (self.root / "issues.json").write_text(json.dumps(entries),
+                                                encoding="utf-8")
+
+    def _entries(self):
+        return [
+            {"severity": "critical", "symptom": "disk_full (1GB free)",
+             "action": "none", "resolved": False},
+            {"severity": "critical", "symptom": "new crash: boom",
+             "action": "none", "resolved": False},
+            {"severity": "critical", "symptom": "old crash",
+             "action": "none | resolved by owner", "resolved": True},
+            {"severity": "warn", "symptom": "disk_full warning",
+             "action": "none", "resolved": False},
+        ]
+
+    def test_resolve_all_criticals_only(self):
+        import ledger as ledger_mod
+        self._ledger_file(self._entries())
+        cleared = ledger_mod.resolve_native(self.root)
+        self.assertEqual(cleared, 2)
+        entries = json.loads((self.root / "issues.json").read_text("utf-8"))
+        by_symptom = {e["symptom"]: e for e in entries}
+        self.assertTrue(by_symptom["disk_full (1GB free)"]["resolved"])
+        self.assertIn("resolved by owner",
+                      by_symptom["disk_full (1GB free)"]["action"])
+        self.assertTrue(by_symptom["new crash: boom"]["resolved"])
+        self.assertFalse(by_symptom["disk_full warning"]["resolved"])
+        # Same sidecar lock file the hermes ledger uses.
+        self.assertTrue((self.root / "issues.lock").exists())
+
+    def test_resolve_filtered_by_symptom(self):
+        import ledger as ledger_mod
+        self._ledger_file(self._entries())
+        cleared = ledger_mod.resolve_native(self.root, "DISK")  # case-insens.
+        self.assertEqual(cleared, 1)
+        entries = json.loads((self.root / "issues.json").read_text("utf-8"))
+        by_symptom = {e["symptom"]: e for e in entries}
+        self.assertTrue(by_symptom["disk_full (1GB free)"]["resolved"])
+        self.assertFalse(by_symptom["new crash: boom"]["resolved"])
+
+    def test_resolve_missing_and_garbage_file_clear_zero(self):
+        import ledger as ledger_mod
+        self.assertEqual(ledger_mod.resolve_native(self.root), 0)
+        (self.root / "issues.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(ledger_mod.resolve_native(self.root), 0)
+        # Untouched: a resolve must not quarantine/rewrite a torn file.
+        self.assertEqual((self.root / "issues.json").read_text("utf-8"),
+                         "{not json")
+
+    def test_concurrent_resolves_leave_valid_json_clear_once(self):
+        import ledger as ledger_mod
+        from concurrent.futures import ThreadPoolExecutor
+        self._ledger_file(self._entries())
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            counts = list(ex.map(
+                lambda _: ledger_mod.resolve_native(self.root, "crash"),
+                range(4)))
+        self.assertEqual(sum(counts), 1)  # exactly one thread cleared it
+        entries = json.loads((self.root / "issues.json").read_text("utf-8"))
+        self.assertTrue(entries[1]["resolved"])
+
+
 class SupervisorTests(AnimeAppCase):
-    def _sup(self, healthy, active, port_open_map, now):
+    def _sup(self, healthy, active, port_open_map, now, comfy_state=None):
         from supervisor import Supervisor
         starts = []
         kills = []
+        if comfy_state is None:
+            comfy_state = [False]  # default: no ComfyUI process (real CIM off)
 
         class FakeStore:
             def has_active(self):
@@ -1791,7 +2261,8 @@ class SupervisorTests(AnimeAppCase):
             health_fn=lambda: {k: {"ok": v} for k, v in healthy.items()},
             starter_fn=lambda want: starts.append(dict(want)),
             port_open_fn=lambda p: port_open_map.get(p, False),
-            killer_fn=lambda p: kills.append(p),
+            killer_fn=lambda svc, p: kills.append((svc, p)),
+            comfy_exists_fn=lambda: comfy_state[0],
             now_fn=lambda: now[0])
         return sup, starts, kills
 
@@ -1841,7 +2312,7 @@ class SupervisorTests(AnimeAppCase):
         # Still listening-but-unhealthy >180s later: zombie kill, no spawn.
         now[0] += 200
         sup.tick()
-        self.assertEqual(kills, [8080])
+        self.assertEqual(kills, [("llama", 8080)])
         self.assertEqual(len(starts), 1)
 
     def test_zombie_clock_ignores_closed_port_time(self):
@@ -1858,6 +2329,179 @@ class SupervisorTests(AnimeAppCase):
         sup.port_open_fn = lambda p: p == 8080
         sup.tick()  # port JUST opened: booting, hands off
         self.assertEqual(kills, [])
+
+    def _wedged_sup(self, svc_key, port, active, now):
+        healthy = {"llm": True, "tts": True, "comfyui": True, "dashboard": True}
+        healthy[svc_key] = False
+        return self._sup(healthy, active=active,
+                         port_open_map={port: True}, now=now)
+
+    def test_wedged_listener_killed_after_180s_per_service(self):
+        # Plan #3: llama/tts/dashboard all get the verified-kill clock.
+        # 179s: alive. 181s: killed. Listening: never a spawn piled on.
+        for svc, key, port in (("llama", "llm", 8080), ("tts", "tts", 5003),
+                               ("dashboard", "dashboard", 8000)):
+            now = [1000.0]
+            sup, starts, kills = self._wedged_sup(key, port, False, now)
+            sup.tick()  # first sight: clock starts, never kill on sight
+            self.assertEqual(kills, [], svc)
+            now[0] += 179
+            sup.tick()
+            self.assertEqual(kills, [], (svc, "179s must be alive"))
+            now[0] += 2  # 181s straight listening-but-unhealthy
+            sup.tick()
+            self.assertEqual(kills, [(svc, port)], svc)
+            self.assertEqual(starts, [], svc)
+
+    def test_wedged_tts_and_llama_never_killed_while_active_dashboard_may(self):
+        # Active includes FOREIGN renders (has_active, plan #1): TTS is
+        # the producer's mid-render, dashboard keeps its exception.
+        for svc, key, port in (("tts", "tts", 5003), ("llama", "llm", 8080)):
+            now = [1000.0]
+            sup, _starts, kills = self._wedged_sup(key, port, True, now)
+            sup.tick()
+            now[0] += 1000
+            sup.tick()
+            self.assertEqual(kills, [], (svc, "active render: hands off"))
+        now = [1000.0]
+        sup, _starts, kills = self._wedged_sup("dashboard", 8000, True, now)
+        sup.tick()
+        now[0] += 181
+        sup.tick()
+        self.assertEqual(kills, [("dashboard", 8000)])
+
+    def test_comfyui_wedged_listener_never_killed(self):
+        # Cold scans listen-but-unhealthy legitimately for minutes:
+        # ComfyUI gets the spawn guard (#4), never the zombie kill.
+        now = [1000.0]
+        sup, starts, kills = self._wedged_sup("comfyui", 8188, False, now)
+        sup.tick()
+        now[0] += 10000
+        sup.tick()
+        self.assertEqual(kills, [])
+        self.assertEqual(starts, [])
+
+    def test_wedged_clock_resets_on_health_ok(self):
+        now = [1000.0]
+        sup, _starts, kills = self._wedged_sup("tts", 5003, False, now)
+        sup.tick()  # t0: clock starts
+        healthy = {"llm": True, "tts": True, "comfyui": True, "dashboard": True}
+        sup.health_fn = lambda: {k: {"ok": v} for k, v in healthy.items()}
+        now[0] += 100
+        sup.tick()  # health ok: clock cleared
+        sup.health_fn = lambda: {k: {"ok": v} for k, v in healthy.items()}
+        sup.health_fn = lambda: {"llm": {"ok": True}, "tts": {"ok": False},
+                                 "comfyui": {"ok": True}, "dashboard": {"ok": True}}
+        now[0] += 100  # t0+200 unhealthy again: fresh clock, no kill
+        sup.tick()
+        self.assertEqual(kills, [])
+        now[0] += 181
+        sup.tick()
+        self.assertEqual(kills, [("tts", 5003)])
+
+    def test_unverified_listener_untouched_no_spawn_no_repeat_kill(self):
+        # killer_fn is the verified-kill seam returning [] (no verified
+        # pid): the tick attempts once per 180s window and never spawns
+        # onto the busy port meanwhile.
+        now = [1000.0]
+        sup, starts, kills = self._wedged_sup("tts", 5003, False, now)
+        sup.killer_fn = lambda svc, p: (kills.append((svc, p)), [])[1]
+        sup.tick()
+        now[0] += 181
+        sup.tick()
+        self.assertEqual(kills, [("tts", 5003)])  # one verified attempt
+        now[0] += 10
+        sup.tick()  # clock restarted after the attempt: no nagging
+        self.assertEqual(kills, [("tts", 5003)])
+        self.assertEqual(starts, [])
+
+    def test_matching_pids_verifies_name_script_and_port(self):
+        import supervisor as sup_mod
+        rows = [
+            {"ProcessId": 1, "Name": "python.exe",
+             "CommandLine": r"C:\proj\cosy-server\server.py"},
+            {"ProcessId": 2, "Name": "pythonw.exe",
+             "CommandLine": r"C:\proj\cosy-server/server.py --port 5003"},
+            {"ProcessId": 3, "Name": "python.exe",
+             "CommandLine": r"C:\proj\cosy-server\server.py --port 5004"},
+            {"ProcessId": 4, "Name": "python.exe",
+             "CommandLine": r"C:\proj\other\server.py"},
+            {"ProcessId": 5, "Name": "notepad.exe",
+             "CommandLine": r"C:\proj\cosy-server\server.py"},
+            {"ProcessId": 6, "Name": "python.exe",
+             "CommandLine": r"C:\proj\cosy-server\server2.py"},
+        ]
+        self.assertEqual(sup_mod._matching_pids(rows, "tts", 5003), [1, 2])
+        dash = [
+            {"ProcessId": 7, "Name": "python.exe",
+             "CommandLine": r"C:\proj\hermes-skill\scripts\pipeline_server.py"},
+            {"ProcessId": 8, "Name": "python.exe",
+             "CommandLine": r"python pipeline_server.py --port 9000"},
+            {"ProcessId": 9, "Name": "python.exe",
+             "CommandLine": r"python some_pipeline_server.py"},
+        ]
+        self.assertEqual(sup_mod._matching_pids(dash, "dashboard", 8000), [7])
+        llama = [
+            {"ProcessId": 10, "Name": "llama-server.exe",
+             "CommandLine": "llama-server.exe --port 8080 -m m.gguf"},
+            {"ProcessId": 11, "Name": "llama-server.exe",
+             "CommandLine": "llama-server.exe --port=8081"},
+            {"ProcessId": 12, "Name": "python.exe",
+             "CommandLine": "python.exe --port 8080"},
+        ]
+        self.assertEqual(sup_mod._matching_pids(llama, "llama", 8080), [10])
+        self.assertEqual(sup_mod._matching_pids([], "tts", 5003), [])
+        self.assertEqual(sup_mod._matching_pids(None, "tts", 5003), [])
+
+    def test_foreign_live_render_blocks_llama_tts_respawn(self):
+        # Plan #1 integration: a REAL store whose only sign of life is a
+        # foreign render.pid (dashboard/CLI render). The supervisor
+        # must leave llama/TTS down (producer owns them mid-GPU-phase)
+        # while still recovering dead comfy/dashboard ports.
+        from supervisor import Supervisor
+        self.store = JobStore(db_path=self.tmp / "jobs.db", root=self.root,
+                              progress_file=self.progress,
+                              stop_file=self.stop_file, log_dir=self.tmp / "logs")
+        (self.root / "render.pid").write_text(str(os.getpid()), encoding="utf-8")
+        starts = []
+        sup = Supervisor(
+            store=self.store, root=self.root, interval=60,
+            health_fn=lambda: {k: {"ok": False} for k in
+                               ("llm", "tts", "comfyui", "dashboard")},
+            starter_fn=lambda w: starts.append(dict(w)),
+            port_open_fn=lambda p: False, comfy_exists_fn=lambda: False,
+            now_fn=lambda: 5000.0)
+        self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})
+        # Foreign pid dead: the same tick shape now respawns llama/TTS.
+        (self.root / "render.pid").write_text("999999999", encoding="utf-8")
+        sup2 = Supervisor(
+            store=self.store, root=self.root, interval=60,
+            health_fn=lambda: {k: {"ok": False} for k in
+                               ("llm", "tts", "comfyui", "dashboard")},
+            starter_fn=lambda w: starts.append(dict(w)),
+            port_open_fn=lambda p: False, comfy_exists_fn=lambda: False,
+            now_fn=lambda: 5000.0)
+        self.assertEqual(set(sup2.tick()),
+                         {"llama", "tts", "comfyui", "dashboard"})
+
+    def test_comfy_process_exists_stands_down_and_resets_cooldown(self):
+        # Plan #4: ComfyUI already starting (cold scan, port closed,
+        # cooldown long past) -> no spawn; cooldown restarts from that
+        # tick, so even the process vanishing 10s later cannot spawn
+        # until the full cooldown passes.
+        now = [1000.0]
+        comfy_state = [True]
+        healthy = {"llm": True, "tts": True, "comfyui": False, "dashboard": True}
+        sup, starts, _kills = self._sup(healthy, active=False,
+                                        port_open_map={}, now=now,
+                                        comfy_state=comfy_state)
+        self.assertEqual(sup.tick(), {})
+        comfy_state[0] = False
+        now[0] += 10
+        self.assertEqual(sup.tick(), {})  # cooldown was reset at t0
+        now[0] += 300  # t0+310: past the reset window
+        self.assertEqual(sup.tick(), {"comfyui": True})
+        self.assertEqual(starts, [{"comfyui": True}])
 
     def test_health_fn_raising_tick_is_safe(self):
         from supervisor import Supervisor
@@ -1884,7 +2528,8 @@ class SupervisorTests(AnimeAppCase):
             health_fn=lambda: {k: {"ok": False} for k in
                                ("llm", "tts", "comfyui", "dashboard")},
             starter_fn=lambda w: starts.append(dict(w)),
-            port_open_fn=lambda p: False, now_fn=lambda: 5000.0)
+            port_open_fn=lambda p: False, comfy_exists_fn=lambda: False,
+            now_fn=lambda: 5000.0)
         # Unknown render state: llama/tts (VRAM) stay down; comfy +
         # dashboard (dead-port / no-VRAM exceptions) still recover.
         self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})

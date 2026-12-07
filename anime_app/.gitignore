@@ -1,4 +1,8 @@
 __pycache__/
 jobs.db
+jobs.db-shm
+jobs.db-wal
+jobs.db.singleton
+jobs.db.corrupt-*
 logs/
 kits/

@@ -10,6 +10,7 @@ Run:  python -m uvicorn server:app --host 127.0.0.1 --port 8010
 """
 import fnmatch
 import json
+import math
 import os
 import re
 import shutil
@@ -25,11 +26,17 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
+try:
+    from starlette.background import Background
+except ImportError:  # starlette >= 0.37 renamed it
+    from starlette.background import BackgroundTask as Background
 
 import clients
+import ledger as ledger_mod
 import setup as setup_mod
+import voice as voice_mod
 from jobs import (SCRIPTS, JobStore, chapter_numbers, find_output,
                   novels_module)
 from supervisor import Supervisor
@@ -38,6 +45,19 @@ HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
+APP_VERSION = "1.1.0"  # bump at release time; /api/update/check compares against this
+
+# pipeline_server imports pipeline.* + json_util from the scripts dir; put it
+# on sys.path once so by-path pipeline modules (rights, publisher, release
+# package) import as a normal package in this process.
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+def _pipeline_module(name):
+    """pipeline.<name> via the scripts dir (docstring-only package __init__)."""
+    import importlib
+    return importlib.import_module(f"pipeline.{name}")
 
 
 class CreateJobReq(BaseModel):
@@ -46,6 +66,125 @@ class CreateJobReq(BaseModel):
     end_chapter: int | None = None  # batch: every existing chapter in [chapter, end]
     quality: str | None = None  # "fast" | "final"; applied via dashboard
     platform: str = "youtube"  # youtube|landscape|tiktok|vertical|reels|shorts
+    overrides: dict | None = None  # per-render settings, dashboard schema rules
+
+
+# Mirror of pipeline_server SETTINGS_SCHEMA (key -> (type, min, max, options)).
+# platform/quality are excluded: they are first-class job fields above.
+OVERRIDE_SCHEMA = {
+    "fps": ("int", 8, 120, None),
+    "max_scene_clip_sec": ("float", 1.0, 60.0, None),
+    "beat_min_sec": ("float", 0.0, 60.0, None),
+    "encode_crf": ("int", 12, 28, None),
+    "burn_crf": ("int", 12, 28, None),
+    "still_width": ("int", 256, 4096, None),
+    "still_height": ("int", 256, 4096, None),
+    "h3_steps": ("int", 1, 100, None),
+    "subtitles": ("bool", None, None, None),
+    "kinetic_captions": ("bool", None, None, None),
+    "caption_outline": ("int", 0, 10, None),
+    "caption_safe_margin_v": ("int", 0, 800, None),
+    "shorts_enabled": ("bool", None, None, None),
+    "voice_speed": ("float", 0.5, 2.0, None),
+    "narration_gap": ("float", 0.0, 1.0, None),
+    "narration_only": ("bool", None, None, None),
+    "lipsync_engine": ("select", None, None, ["echo", "latentsync", "s2v"]),
+    "echo_enabled": ("bool", None, None, None),
+    "music_volume": ("float", 0.0, 0.5, None),
+    "audio_ducking": ("bool", None, None, None),
+    "lufs_target": ("float", -30.0, 0.0, None),
+    "music_track": ("string", None, None, None),
+    "animation_style": ("select", None, None,
+                        ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft"]),
+    "image_seed_base": ("int", 0, 999999, None),
+    "image_cfg": ("float", 0.0, 4.0, None),
+    "face_check_enabled": ("bool", None, None, None),
+    "face_check_max_reframes": ("int", 2, 6, None),
+    "motion_prompt_extend": ("bool", None, None, None),
+    "h3_continuity_relay": ("bool", None, None, None),
+}
+SCENE_EDITABLE = {"narration", "dialogue", "image_prompt", "shot_size",
+                  "camera_move", "mood", "angle", "animation_hint",
+                  "animation_style", "camera_lens", "camera_focal",
+                  "camera_aperture"}
+
+
+def validate_overrides(raw):
+    """Clean per-render overrides with the dashboard's rules
+    (_clean_setting_value + _clean_voice_speeds + _clean_tts_replacements):
+    numerics clamped, bool-as-number rejected, selects checked, unknown
+    keys 422. Returns the cleaned dict ({} when raw is None)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise HTTPException(422, "overrides must be an object of {setting: value}")
+    clean = {}
+    for key, v in raw.items():
+        if key in ("platform", "quality"):
+            raise HTTPException(
+                422, f"overrides.{key} is a job field, not an override -- "
+                     f"pass it as the top-level {key} instead")
+        if key == "voice_speeds":
+            if not isinstance(v, dict):
+                raise HTTPException(422, "voice_speeds must be an object of {character: speed}")
+            sub = {}
+            for ch, sp in v.items():
+                if not ch or isinstance(sp, bool):
+                    raise HTTPException(422, f"Bad voice_speeds entry for {ch!r}")
+                try:
+                    f = float(sp)
+                    if not math.isfinite(f):
+                        raise ValueError("non-finite")
+                except (TypeError, ValueError, OverflowError):
+                    raise HTTPException(422, f"Bad voice_speeds value for {ch!r}")
+                sub[str(ch)] = max(0.5, min(2.0, f))
+            clean[key] = sub
+            continue
+        if key == "tts_replacements":
+            if not isinstance(v, dict):
+                raise HTTPException(422, "tts_replacements must be an object of {written: spoken}")
+            if len(v) > 200:
+                raise HTTPException(422, "tts_replacements holds at most 200 entries")
+            sub = {}
+            for written, spoken in v.items():
+                w, s = str(written), str(spoken)
+                if not w.strip():
+                    raise HTTPException(422, f"Bad tts_replacements entry for {written!r}")
+                if len(s) > 200:
+                    raise HTTPException(422, f"tts_replacements value for {w!r} is too long (max 200 characters)")
+                sub[w.strip()] = s
+            clean[key] = sub
+            continue
+        spec = OVERRIDE_SCHEMA.get(key)
+        if spec is None:
+            raise HTTPException(422, f"unknown override setting: {key}")
+        t, lo, hi, options = spec
+        try:
+            if t == "bool":
+                v = (v.lower() in ("1", "true", "yes", "on")) if isinstance(v, str) else bool(v)
+            elif t == "int":
+                if isinstance(v, bool):
+                    raise ValueError("bool is not int")
+                v = max(lo, min(hi, int(v)))
+            elif t == "float":
+                if isinstance(v, bool):
+                    raise ValueError("bool is not float")
+                v = float(v)
+                if not math.isfinite(v):
+                    raise ValueError("non-finite")
+                v = max(lo, min(hi, v))
+            elif t == "select":
+                if v not in options:
+                    raise HTTPException(422, f"overrides.{key} must be one of {options}")
+            elif t == "string":
+                if not isinstance(v, str):
+                    raise HTTPException(422, f"Bad value for overrides.{key}")
+        except HTTPException:
+            raise
+        except Exception:
+            raise HTTPException(422, f"Bad value for overrides.{key}")
+        clean[key] = v
+    return clean
 
 
 PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
@@ -85,6 +224,23 @@ class StartServicesReq(BaseModel):
     tts: bool = True
     comfyui: bool = True
     dashboard: bool = False
+
+
+class ImportChapterReq(BaseModel):
+    text: str = ""
+    filename: str | None = None
+
+
+class SceneEditReq(BaseModel):
+    fields: dict = {}
+
+
+class PublishReq(BaseModel):
+    job_id: str
+
+
+class DownloadReq(BaseModel):
+    item: str
 
 
 def _get_novel_or_404(novel_id, root=None):
@@ -252,6 +408,52 @@ def _scene_grip(line, first):
         return None
 
 
+def _import_chapter_target(existing_names, filename=None):
+    """(chapter number, stored filename) for an imported chapter. Pure;
+    mirrors pipeline_server._import_chapter_target exactly: a client
+    filename with a FREE number is kept, else chapter_{max+1}.txt, never
+    overwriting an existing file; traversal names strip to basename."""
+    existing = [str(n) for n in existing_names or []]
+
+    def _num(name):
+        m = re.search(r"(\d+)", Path(name).stem)
+        return int(m.group(1)) if m else None
+
+    nums = {n for n in (_num(name) for name in existing) if n is not None}
+    keep = None
+    number = None
+    if filename:
+        if "\x00" in str(filename):
+            raise ValueError("That filename can't be used.")
+        base = Path(str(filename).replace("\\", "/")).name
+        if Path(base).suffix.lower() not in (".txt", ".md"):
+            raise ValueError(
+                "That file type can't be a chapter -- only .txt or .md files.")
+        m = re.search(r"(\d+)", Path(base).stem)
+        if m and int(m.group(1)) not in nums and base not in existing:
+            number = int(m.group(1))
+            keep = base
+    if number is None:
+        number = (max(nums) + 1) if nums else 1
+        keep = f"chapter_{number}.txt"
+    while keep in existing:
+        number += 1
+        keep = f"chapter_{number}.txt"
+    return number, keep
+
+
+def _build_release_package(*args, **kwargs):
+    """Patch point for tests: pipeline.release_package.build_release_package."""
+    return _pipeline_module("release_package").build_release_package(*args, **kwargs)
+
+
+def _publish_package(pkg, publish_cfg, logs):
+    """Patch point for tests: pipeline.publisher.publish_package."""
+    pub = _pipeline_module("publisher")
+    return pub.publish_package(pkg, publish_cfg,
+                                log=lambda m: logs.append(str(m)))
+
+
 def _redo_detail(body):
     """Human text from a dashboard redo body of unknown shape: FastAPI
     {"detail": ...}, slowapi {"error": ...}, redo {"reason": ...}, a
@@ -341,6 +543,25 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if service_starter is not None:
             return service_starter(want)
         return setup_mod.start_services(root=root, want=want)
+
+    @app.get("/api/setup/manifest")
+    def setup_manifest():
+        return {"items": setup_mod.download_manifest(root=root)}
+
+    @app.post("/api/setup/download")
+    def setup_download(req: DownloadReq):
+        try:
+            return setup_mod.start_download(req.item, root=root)
+        except KeyError:
+            raise HTTPException(404, f"unknown download item: {req.item}")
+        except ValueError as e:
+            raise HTTPException(422, str(e))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/setup/downloads")
+    def setup_downloads():
+        return {"downloads": setup_mod.download_statuses()}
 
     @app.get("/api/novels")
     def novels():
@@ -433,6 +654,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             out.append({
                 "scene": num,
                 "line": full_line[:240],
+                "text_field": "narration" if s.get("narration") else "dialogue",
+                "full_text": full_line,
                 "grip": _scene_grip(full_line, num == 1),
                 "no_face": f"ch{chapter:03d}_echofail{num:02d}.flag" in names,
                 "shot": str(s.get("shot_size") or ""),
@@ -475,6 +698,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if platform not in PLATFORM_CHOICES:
             raise HTTPException(
                 422, f"platform must be one of {sorted(PLATFORM_CHOICES)}")
+        overrides = validate_overrides(req.overrides)
         # Range shape (422) before existence (404): a reversed/oversized
         # range is malformed whatever the novel holds. The cap counts the
         # span, not just existing chapters -- a typo'd end must not queue
@@ -485,9 +709,9 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             if req.end_chapter < req.chapter:
                 raise HTTPException(422, "end_chapter is before chapter")
             wanted = req.end_chapter - req.chapter + 1
-            if wanted > 25:
+            if wanted > 200:
                 raise HTTPException(
-                    422, f"batch of {wanted} chapters is too large (max 25)")
+                    422, f"batch of {wanted} chapters is too large (max 200)")
         novel = _get_novel_or_404(req.novel, root=root)
         if novel.chapter_file(req.chapter) is None:
             raise HTTPException(404, f"chapter {req.chapter} not found in {req.novel}")
@@ -514,9 +738,17 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         # re-submitting a chapter that is already queued/running returns the
         # existing job instead of queueing a second identical render.
         jobs, deduped = get_store().create_many(
-            [(req.novel, c, quality, platform, kind) for c in targets])
+            [(req.novel, c, quality, platform, kind,
+              json.dumps(overrides) if overrides else None) for c in targets])
+        for j in jobs:  # rows carry overrides as JSON text; API returns objects
+            if j.get("overrides"):
+                try:
+                    j["overrides"] = json.loads(j["overrides"])
+                except Exception:
+                    pass
         return {"job_id": jobs[0]["id"], "job_ids": [j["id"] for j in jobs],
                 "deduplicated": deduped, "kind": kind, "platform": platform,
+                "overrides": overrides or None,
                 "poll_after_sec": POLL_AFTER_SEC, "job": jobs[0], "jobs": jobs}
 
     @app.post("/api/jobs", status_code=202)
@@ -766,6 +998,270 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             404, f"no storyboard for chapter {chapter} (render stills first)"
                  + detail)
 
+    # -- Native authoring / publishing parity ------------------------------
+    @app.post("/api/novels/{novel_id}/chapters/import", status_code=201)
+    def import_chapter(novel_id: str, req: ImportChapterReq):
+        """Paste/upload chapter text natively (dashboard import semantics:
+        <=2M chars, auto-numbered, never overwrites, atomic write)."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        text = req.text or ""
+        if not text.strip():
+            raise HTTPException(
+                400, "The chapter text is empty -- paste or upload some text first.")
+        if len(text) > 2_000_000:
+            raise HTTPException(
+                400, "That chapter is too large to import here (over 2 million characters).")
+        chapters_dir = novel.chapters_dir()
+        chapters_dir.mkdir(parents=True, exist_ok=True)
+        existing = [p.name for p in novel.chapter_files()]
+        # Allocate the target and write under a UNIQUE tmp name (pid alone
+        # collides between threads of this process), then publish with
+        # os.link -- atomic and never overwriting. A concurrent import
+        # (or a same-named directory) that wins the race just bumps us to
+        # the next free number instead of clobbering its chapter.
+        for _attempt in range(100):
+            try:
+                number, filename = _import_chapter_target(
+                    existing, req.filename)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            dest = chapters_dir / filename
+            if dest.is_dir():
+                existing.append(filename)
+                continue
+            tmp = chapters_dir / f".{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            tmp.write_text(text, encoding="utf-8")
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                tmp.unlink(missing_ok=True)
+                existing.append(filename)
+                continue
+            except OSError:
+                # Filesystem without hardlinks: guarded replace only
+                # while the destination is still absent.
+                if dest.exists():
+                    tmp.unlink(missing_ok=True)
+                    existing.append(filename)
+                    continue
+                tmp.replace(dest)
+            else:
+                tmp.unlink(missing_ok=True)
+            break
+        else:
+            raise HTTPException(
+                409, "could not allocate a chapter filename (concurrent imports?)")
+        return {"chapter": number, "filename": filename, "novel": novel.id}
+
+    @app.post("/api/novels/{novel_id}/rights/approve")
+    def approve_rights(novel_id: str):
+        """Owner-confirm the rights manifest (dashboard /api/approve parity,
+        via the pipeline's own rights module + lock). A non-commercial
+        entry is NEVER flipped to yes -- rendering approval must not claim
+        publication rights the owner does not hold."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        rm = _pipeline_module("rights_manifest")
+        m = rm.load_rights_manifest(novel.root)
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        for key in ("novel_adaptation_rights", "voice"):
+            if key in m:
+                if not isinstance(m[key], dict):
+                    m[key] = {}  # hand-edited junk: normalize, don't 500
+                m[key]["owner_confirmation"] = True
+                if not rm._is_non_commercial(m[key].get("commercial_use", "")):
+                    m[key]["commercial_use"] = "yes"
+                m[key]["reviewer"] = "owner"
+                m[key]["reviewed_at"] = now
+        for cat in ("image_models", "video_models", "llm_models", "vlm_models",
+                    "loras", "music", "sfx", "character_references", "entries"):
+            for e in m.get(cat) or []:
+                if not isinstance(e, dict):
+                    continue
+                allowed, _ = rm._commercial_status(e.get("commercial_use", ""))
+                if not allowed and not rm._is_non_commercial(e.get("commercial_use", "")):
+                    e["commercial_use"] = "yes"
+                    e["reviewer"] = "owner"
+                    e["reviewed_at"] = now
+        rm.save_rights_manifest(m, novel.root)
+        ok, blockers, _w = rm.preflight_rights_gate(m)
+        return {"ok": ok, "blockers": blockers}
+
+    @app.post("/api/novels/{novel_id}/chapters/{chapter}/scenes/{scene}")
+    def update_scene(novel_id: str, chapter: int, scene: int, req: SceneEditReq):
+        """Edit scene fields through the dashboard's scene updater (single
+        writer for the script file + its live-render 409 semantics), with
+        local validation first so bad calls never spend dashboard checks."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        if not isinstance(req.fields, dict) or not req.fields:
+            raise HTTPException(422, "fields must be a non-empty object")
+        bad = set(req.fields) - SCENE_EDITABLE
+        if bad:
+            raise HTTPException(422, f"Not editable: {sorted(bad)}")
+        for k, v in req.fields.items():
+            if not isinstance(v, str) or len(v) > 4000:
+                raise HTTPException(422, f"Bad value for {k}: must be a short string")
+            if k == "animation_style" and v and v not in OVERRIDE_SCHEMA["animation_style"][3]:
+                raise HTTPException(422, f"Unknown animation_style: {v}")
+        if novel.chapter_file(chapter) is None:
+            raise HTTPException(404, f"chapter {chapter} not found in {novel_id}")
+        sf = novel.scenes_dir() / f"ch{chapter:03d}.json"
+        if not sf.is_file():
+            raise HTTPException(404, f"no script for chapter {chapter} yet (render it once)")
+        try:
+            script = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise HTTPException(422, f"unparsable script for chapter {chapter}: {e}")
+        if isinstance(script, dict):
+            script = script.get("scenes", [])
+        nums = [s.get("scene_number") for s in script if isinstance(s, dict)]
+        if scene not in nums:
+            raise HTTPException(404, f"scene {scene} not found in chapter {chapter}")
+        if get_store().has_active():
+            raise HTTPException(409, "a render job is queued or running in this app -- "
+                                     "wait for it (or cancel it) before editing scenes")
+        try:
+            status, body = clients.dash_request(
+                "POST", "scene/update",
+                json_body={"chapter": chapter, "scene": scene,
+                           "novel": novel_id,
+                           "fields": {k: v.strip() for k, v in req.fields.items()}})
+        except Exception as e:
+            raise HTTPException(502, f"dashboard :8000 not responding (scene edits run through it): {e}")
+        if status != 200:
+            safe = status if 400 <= status <= 599 else 502
+            raise HTTPException(safe, f"dashboard scene update failed: {_redo_detail(body)}")
+        return body
+
+    @app.post("/api/publish")
+    def publish_episode(req: PublishReq):
+        """Direct publish behind the rights gate. Kit remains the fallback;
+        nothing publishes unless config publish.enabled AND the rights
+        manifest passes the RELEASE gate (non-commercial never passes)."""
+        job = get_store().get(req.job_id)
+        if job is None:
+            raise HTTPException(404, f"unknown job: {req.job_id}")
+        # Only a completed job publishes. _resolved_output falls back to
+        # whatever episode file is on disk, so without this a queued/
+        # running (or failed) job could publish a PREVIOUS episode for
+        # the chapter -- or race the live render building its package.
+        if job.get("status") != "completed":
+            raise HTTPException(
+                409, f"episode not ready to publish: job status is "
+                     f"{job.get('status')!r} -- only a completed job publishes")
+        target, novel = _resolved_output(job, root=root)
+        if target is None:
+            raise HTTPException(404, "episode file not ready")
+        # This root's config first (clients.engine_config is pinned to
+        # clients.py's own tree); fall back to it when this root has none.
+        root_cfg = setup_mod._root_config(Path(root)) if root else {}
+        pub_cfg = (root_cfg or clients.engine_config()).get("publish") or {}
+        if not pub_cfg.get("enabled"):
+            raise HTTPException(409, "publishing is disabled in config.json "
+                                     "(publish.enabled=false) -- use the kit")
+        rm = _pipeline_module("rights_manifest")
+        manifest = rm.load_rights_manifest(novel.root)
+        try:
+            ok, blockers, _w = rm.preflight_rights_gate(manifest, for_publish=True)
+        except Exception as e:
+            # A manifest shape the gate cannot read must fail CLOSED
+            # (409), never 500-and-maybe-publish or silently pass.
+            raise HTTPException(
+                409, f"rights gate: rights manifest could not be checked "
+                     f"({e}); failing closed")
+        if not ok:
+            raise HTTPException(409, "rights gate: " + "; ".join(blockers))
+        sf = novel.scenes_dir() / f"ch{job['chapter']:03d}.json"
+        try:
+            scenes = json.loads(sf.read_text(encoding="utf-8")) if sf.is_file() else []
+            if isinstance(scenes, dict):
+                scenes = scenes.get("scenes", [])
+        except Exception:
+            scenes = []
+        srt = target.with_suffix(".srt")
+        vtt = target.with_suffix(".vtt")
+        try:
+            pkg = _build_release_package(
+                job["chapter"], target, scenes, series_name=novel.title,
+                rights_manifest=manifest,
+                srt_path=str(srt) if srt.is_file() else None,
+                vtt_path=str(vtt) if vtt.is_file() else None)
+        except Exception as e:
+            raise HTTPException(502, f"release package build failed: {e}")
+        logs = []
+        try:
+            result = _publish_package(pkg, pub_cfg, logs)
+        except Exception as e:
+            raise HTTPException(502, f"publish step failed: {e}")
+        return {"results": result.get("results") if isinstance(result, dict) else result,
+                "package_dir": str(target.parent / "release_package"
+                                   / f"ch{job['chapter']:03d}"),
+                "log_tail": logs[-10:]}
+
+    @app.get("/api/update/check")
+    async def update_check():
+        def _vt(t):
+            parts = [int(x) for x in re.findall(r"\d+", str(t))[:3]]
+            return (parts + [0, 0, 0])[:3]
+
+        base = {"current": APP_VERSION, "latest": None, "update_available": False}
+        try:
+            async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(10, connect=5)) as cl:
+                r = await cl.get(
+                    "https://api.github.com/repos/Aayush-Loha-ni/anime-app"
+                    "/releases/latest",
+                    headers={"Accept": "application/vnd.github+json"})
+        except httpx.HTTPError as e:
+            return {**base, "reason": f"GitHub unreachable: {e}"}
+        if r.status_code != 200:
+            return {**base, "reason": "repository is private or offline -- "
+                                      "update checks work once it is public"}
+        try:
+            data = r.json()
+        except ValueError:
+            return {**base, "reason": "GitHub returned an unexpected response"}
+        latest = str(data.get("tag_name") or "").lstrip("v")
+        return {**base, "latest": latest,
+                "update_available": bool(latest) and _vt(latest) > _vt(APP_VERSION),
+                "release_url": data.get("html_url")}
+
+    @app.post("/api/issues/resolve-native")
+    def resolve_issues_native(request: Request):
+        """Clear blocking criticals directly in issues.json under the
+        ledger's own lock -- works even when :8000 is down (the proxy
+        resolve 502s then, and a stale CRITICAL blocks renders)."""
+        try:
+            body = request.json()
+        except Exception:
+            body = {}
+        symptom = body.get("symptom") if isinstance(body, dict) else None
+        base = Path(root) if root else HERE.parent
+        try:
+            cleared = ledger_mod.resolve_native(base, symptom)
+        except Exception as e:
+            raise HTTPException(500, f"native resolve failed: {e}")
+        return {"cleared": cleared}
+
+    @app.get("/api/costs")
+    def costs(novel: str = "", chapter: int = 0):
+        base = Path(root) if root else HERE.parent
+        path = base / "cost_log.json"
+        try:
+            entries = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            entries = []
+        if isinstance(entries, dict):
+            entries = entries.get("entries", [])
+        if not isinstance(entries, list):
+            entries = []
+        matched = [e for e in entries if isinstance(e, dict)
+                   and (not chapter or e.get("chapter") == chapter)
+                   and (not novel or e.get("novel", "sinners_world") == novel)]
+        return {"entries": list(reversed(matched))[:5], "count": len(matched)}
+
+    # Voice-change endpoints (prep/install/status) live in voice.py.
+    voice_mod.register(app, root=root if root else str(HERE.parent))
+
     # -- Full dashboard API parity, proxied (registered last) --------------
     @app.api_route("/api/pipeline/{path:path}",
                    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
@@ -778,32 +1274,59 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if ".." in re.split(r"[/\\]", path):
             raise HTTPException(404, "unknown pipeline route")
         url = f"{clients.DASHBOARD_URL}/api/{path}"
-        body = await request.body()
         headers = {}
-        if request.headers.get("content-type"):
-            headers["content-type"] = request.headers["content-type"]
+        for h in ("content-type", "range", "accept"):
+            if request.headers.get(h):
+                headers[h] = request.headers[h]
+        # Streaming both ways: request body streams up, response streams
+        # back (no whole-body buffering -- media/range-sized payloads and
+        # slow dashboard endpoints no longer pin memory or first byte).
+        client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
         try:
-            async with httpx.AsyncClient(
-                    timeout=httpx.Timeout(600, connect=10)) as cl:
-                # multi_items(): a plain QueryParams mapping collapses
-                # repeated keys to their LAST value in httpx.
-                resp = await cl.request(
-                    request.method, url,
-                    params=list(request.query_params.multi_items()),
-                    content=body or None, headers=headers)
+            req = client.build_request(
+                request.method, url,
+                params=list(request.query_params.multi_items()),
+                content=(request.stream()
+                         if request.method not in ("GET", "HEAD") else None),
+                headers=headers)
+            resp = await client.send(req, stream=True)
         except httpx.HTTPError as e:
+            # Close the client we just made: the page polls settings
+            # through here, so every dashboard-down poll would otherwise
+            # leak a connection pool.
+            await client.aclose()
             raise HTTPException(
                 502, "dashboard :8000 not responding (start it from "
                      f"Connect models): {e}")
-        # set-cookie stays behind too: a dashboard cookie must not land on
+        # set-cookie stays behind: a dashboard cookie must not land on
         # this app's origin (the NiceGUI UI talks to :8000 directly).
+        # content-length/content-encoding go too: httpx may decode a
+        # gzipped upstream body while streaming, and forwarding the
+        # compressed length against decoded bytes truncates the response.
         out_headers = {k: v for k, v in resp.headers.items()
-                       if k.lower() not in ("content-length", "content-type",
+                       if k.lower() not in ("content-type",
                                             "transfer-encoding", "connection",
-                                            "set-cookie")}
-        return Response(content=resp.content, status_code=resp.status_code,
-                        media_type=resp.headers.get("content-type"),
-                        headers=out_headers)
+                                            "set-cookie", "content-length",
+                                            "content-encoding")}
+
+        async def _close():
+            await resp.aclose()
+            await client.aclose()
+
+        async def _stream():
+            # finally-close (not Background alone): on client disconnect
+            # the generator is cancelled/closed here, which is the path
+            # that must release the upstream response + client.
+            try:
+                async for chunk in resp.aiter_bytes():
+                    yield chunk
+            finally:
+                await _close()
+
+        return StreamingResponse(
+            _stream(), status_code=resp.status_code,
+            media_type=resp.headers.get("content-type"),
+            headers=out_headers, background=Background(_close))
 
     return app
 

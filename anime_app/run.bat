@@ -1,7 +1,8 @@
 @echo off
 rem Anime App -- novel chapter to YouTube episode creator (local only).
-rem Needs the existing services the pipeline uses: llama :8080, ComfyUI :8188,
-rem Qwen3-TTS :5003 (watchdog.bat at the repo root starts them).
+rem The app supervises its own services (llama :8080, ComfyUI :8188,
+rem Qwen3-TTS :5003, dashboard :8000) -- watchdog.bat at the repo root is
+rem the dev-tree equivalent and is not needed.
 cd /d "%~dp0"
 set "PY=python"
 where python >nul 2>&1 || set "PY=py"

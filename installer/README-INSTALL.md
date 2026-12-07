@@ -30,8 +30,9 @@ You need on the machine:
    llama/ComfyUI paths), **Apply settings**, then **Start services**.
    The status pills at the top turn green as each model comes up
    (cold model loads take 1–4 minutes).
-5. Drop novel chapter `.txt`/`.md` files into `chapters\` (or create a
-   novel from the :8000 dashboard), pick novel + chapter, **Generate**.
+5. Create a novel and add chapters right in the app (Episode panel), or
+   drop `.txt`/`.md` files into a novel's `chapters\` folder, then pick
+   novel + chapter and **Generate**.
 
 Layout after install (same relative structure the pipeline expects):
 
@@ -68,9 +69,15 @@ and `.venv`; your novels, chapters and rendered videos are **not** deleted.
   `config.template.json` by the wizard (previous file kept as
   `config.json.bak-animeapp`). Paths use `__HOME__`/`__ROOT__` tokens in
   the template — never edit the template, use the wizard or the dashboard.
-- LoRA training ships disabled (`lora_training.enabled: false`) because the
-  training venv/tooling is not bundled; per-novel bible tags render fine
-  without it. The :8000 dashboard can re-enable it once ai-toolkit exists.
+- LoRA training is a dev-machine workflow and ships **descoped** from
+  installed copies (`lora_training.enabled: false` in the template): the
+  dataset-staging scripts are included under `_jobs\`, but ai-toolkit and
+  its training venv are not bundled, so training itself runs only where
+  you install ai-toolkit yourself and hand-set `lora_training.enabled`
+  in `config.json`. Per-novel bible tags render fine without any LoRA.
+- Changing the narrator voice: use the app's Voice panel (Prepare →
+  Install) — it runs the bundled `cosy-server` prep/install tooling and
+  validates before swapping, keeping your previous reference as backup.
 - One episode renders at a time (single GPU). The creator app queues jobs;
   the producer also auto-starts llama/TTS when a render needs them.
 - Everything binds `127.0.0.1` only. No accounts, no telemetry.

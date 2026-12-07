@@ -11,10 +11,14 @@ Producer contracts reused here (episode_producer.py):
   * cancel:   write <root>/stop.requested (producer polls should_stop())
   * output:   novels/<novel>/videos/chNNN_youtube.mp4 (+ .v1/.v2 rotations)
 """
+import configparser
 import importlib.util
 import inspect
 import json
+import logging
+import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -33,6 +37,8 @@ LOG_DIR = HERE / "logs"
 PROGRESS_FILE = ROOT / "progress_live.json"
 STOP_FILE = ROOT / "stop.requested"
 CANCEL_GRACE_S = 60  # stop.requested first; kill the tree only after this
+
+logger = logging.getLogger(__name__)
 
 _novels_mod = None
 
@@ -108,6 +114,167 @@ def chapter_numbers(novel):
     return sorted(set(out))
 
 
+def _pid_alive(pid):
+    """PID liveness, biased to over-detect (a false 'alive' only delays
+    recovery; a false 'dead' is the ch018 VRAM bug). Windows: OpenProcess
+    failure with ERROR_INVALID_PARAMETER (87) = no such pid (dead);
+    access-denied (5) or any other failure = assume alive. Unparsable /
+    non-positive pids are dead -- that is a parse failure, not liveness."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool,
+                                        ctypes.c_ulong]
+            h = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() != 87
+            try:
+                k32.GetExitCodeProcess.restype = ctypes.c_int
+                k32.GetExitCodeProcess.argtypes = [
+                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+                code = ctypes.c_ulong()
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+def foreign_render_alive(root=None, pid_alive_fn=None):
+    """True if a render outside this store looks live under `root`:
+    render.pid then render.lock naming a live pid -- the first two checks
+    of episode_producer.render_alive(), mirrored so has_active() sees a
+    same-root dashboard/CLI render. (The producer's third check, a fresh
+    progress heartbeat, is deliberately not mirrored: progress_file is
+    per-store config here and a stale-but-fresh file would over-block.)
+
+    Cross-install limitation (#9): render.pid/render.lock live at the
+    render's OWN root, so a render under a different install root is
+    invisible here. v1.2 is detection-only -- no lock relocation."""
+    base = Path(root) if root else ROOT
+    alive = pid_alive_fn or _pid_alive
+    for name in ("render.pid", "render.lock"):
+        try:
+            txt = (base / name).read_text(encoding="utf-8",
+                                          errors="ignore").strip()
+            if txt and alive(int(txt)):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# The singleton lock's byte range. NOT offset 0: a Windows byte-range
+# lock denies reads of the locked range from other handles, and the
+# holder pid at offset 0 must stay readable by a refused second
+# instance (it names that pid in its error). The lock at 4096 is past
+# any pid text, so pid reads/writes never touch the locked range.
+_SINGLETON_LOCK_OFFSET = 4096
+
+
+def _try_file_lock(fh, offset=0):
+    """Non-blocking exclusive byte lock (msvcrt on Windows, flock else) --
+    the same primitive json_util.FileLock and the render lock use."""
+    try:
+        fh.seek(offset)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(fh):
+    try:
+        fh.seek(0)
+        return int(fh.read().strip())
+    except Exception:
+        return None
+
+
+def _load_json_util(scripts):
+    """Load hermes-skill/scripts/json_util.py by path as 'json_util'
+    (tokens.py imports it top-level). Reuses an already-loaded module."""
+    if "json_util" in sys.modules:
+        return sys.modules["json_util"]
+    path = Path(scripts) / "json_util.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("json_util", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["json_util"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_tokens_mod_cache = {}
+
+
+def _load_token_bucket(root):
+    """Load pipeline/tokens.py by path from <root>'s hermes tree -- the
+    one bucket implementation (spend/grant/status), never reimplemented.
+    Raises if missing/unloadable; the caller decides fail-open/closed."""
+    root = Path(root) if root else ROOT
+    path = root / "hermes-skill" / "scripts" / "pipeline" / "tokens.py"
+    if not path.is_file():
+        raise FileNotFoundError(f"token bucket module not found: {path}")
+    key = str(path.resolve())
+    if key in _tokens_mod_cache:
+        return _tokens_mod_cache[key]
+    scripts = path.parent.parent
+    # tokens.py needs json_util importable now and the `pipeline` package
+    # (for pipeline.config) when spend() runs; append (never prepend, so
+    # anime_app's own modules keep winning name collisions).
+    if str(scripts) not in sys.path:
+        sys.path.append(str(scripts))
+    _load_json_util(scripts)
+    spec = importlib.util.spec_from_file_location("anime_pipeline_tokens",
+                                                  path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    _tokens_mod_cache[key] = mod
+    return mod
+
+
+def _token_enabled_in_config(root):
+    """[Token] enabled from app.config et al. under root -- the same
+    cascade pipeline/config.py reads (root files, then scripts/, later
+    overrides). Only consulted when the bucket module cannot be loaded,
+    to decide whether failing closed is required."""
+    root = Path(root) if root else ROOT
+    files = [str(p) for base in (root, root / "hermes-skill" / "scripts")
+             for p in (base / "app.config", base / "local.config",
+                       base / "dev.config")]
+    try:
+        cfg = configparser.ConfigParser()
+        cfg.read(files)
+        return cfg.getboolean("Token", "enabled", fallback=False)
+    except Exception:
+        return False
+
+
 PLATFORMS = ("youtube", "landscape", "tiktok", "vertical", "reels", "shorts")
 
 
@@ -144,19 +311,33 @@ def _call_with_platform(fn, novel, chapter, platform):
     return fn(novel, chapter, platform) if n != 2 else fn(novel, chapter)
 
 
+def snippet_command(novel, chapter, platform="youtube", preserve=False,
+                    overrides=None):
+    """Tracked subprocess calling produce_episode() directly -- used when a
+    job carries overrides (the CLI has no override flag; produce_episode's
+    own overrides snapshot/restore is the dashboard /api/start path) and
+    for continue (preserve=True). Platform rides CONFIG like the CLI."""
+    kw = [f"novel={str(novel)!r}"]
+    if preserve:
+        kw.append("preserve=True")
+    if overrides:
+        kw.append(f"overrides={overrides!r}")
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "import episode_producer as ep; "
+        "ep.CONFIG['platform'] = %r; "
+        "ep.produce_episode(%d, %s)"
+        % (str(SCRIPTS), _platform_file_suffix(platform),
+           int(chapter), ", ".join(kw)))
+    return [sys.executable, "-c", code]
+
+
 def continue_command(novel, chapter, platform="youtube"):
     """Resume an interrupted episode. The producer CLI has no --continue
     flag; the dashboard calls produce_episode(preserve=True) in-process
     (pipeline_server /api/continue). Same call, as a tracked subprocess:
     platform rides CONFIG exactly like the CLI's --platform handling."""
-    code = (
-        "import sys; sys.path.insert(0, %r); "
-        "import episode_producer as ep; "
-        "ep.CONFIG['platform'] = %r; "
-        "ep.produce_episode(%d, preserve=True, novel=%r)"
-        % (str(SCRIPTS), _platform_file_suffix(platform),
-           int(chapter), str(novel)))
-    return [sys.executable, "-c", code]
+    return snippet_command(novel, chapter, platform, preserve=True)
 
 
 def find_output(novel_id, chapter, root=None, platform="youtube"):
@@ -197,9 +378,11 @@ class JobStore:
     def __init__(self, db_path=DB_PATH, command_fn=default_command,
                  output_finder=None, progress_file=PROGRESS_FILE,
                  stop_file=STOP_FILE, root=ROOT, quality_applier=None,
-                 log_dir=None, continue_command_fn=continue_command):
+                 log_dir=None, continue_command_fn=continue_command,
+                 token_bucket_loader=None, snippet_command_fn=None):
         self.db_path = Path(db_path)
         self.command_fn = command_fn
+        self.snippet_command_fn = snippet_command_fn or snippet_command
         # Explicit None means "use the real continue command", not "crash
         # on the first continue job".
         self.continue_command_fn = continue_command_fn or continue_command
@@ -213,15 +396,30 @@ class JobStore:
         # job's click silently change an earlier queued job's quality).
         self.quality_applier = quality_applier
         self.log_dir = Path(log_dir) if log_dir else LOG_DIR
+        # Callable root -> token bucket module (spend/grant/status);
+        # None = load pipeline/tokens.py by path from this root.
+        self.token_bucket_loader = token_bucket_loader
         self._lock = threading.Lock()
         self._procs = {}
         self._stop = threading.Event()
+        self._singleton_fh = None
+        self._singleton_path = self.db_path.with_name(
+            self.db_path.name + ".singleton")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_db()
-        # A job still 'running' at boot died with the old process.
-        with self._conn() as c:
-            c.execute("UPDATE jobs SET status='interrupted', updated_at=? "
-                      "WHERE status='running'", (time.time(),))
+        # Singleton BEFORE _init_db/boot recovery: a second instance must
+        # refuse before it can mark the first instance's running job
+        # 'interrupted' (the boot sweep below).
+        self._acquire_singleton()
+        try:
+            self._init_db()
+            # A job still 'running' at boot died with the old process.
+            with self._conn() as c:
+                c.execute("UPDATE jobs SET status='interrupted', "
+                          "updated_at=? WHERE status='running'",
+                          (time.time(),))
+        except Exception:
+            self._release_singleton()
+            raise
 
     @contextmanager
     def _conn(self):
@@ -262,6 +460,9 @@ class JobStore:
                 if "kind" not in cols:
                     c.execute("ALTER TABLE jobs ADD COLUMN "
                               "kind TEXT DEFAULT 'render'")
+                if "overrides" not in cols:
+                    c.execute("ALTER TABLE jobs ADD COLUMN "
+                              "overrides TEXT")
         try:
             create()
         except sqlite3.DatabaseError as e:
@@ -276,23 +477,81 @@ class JobStore:
                     p.replace(p.with_name(p.name + f".corrupt-{stamp}"))
             create()
 
+    # -- Singleton lock (one JobStore per db file, process-wide) ----------
+    def _acquire_singleton(self):
+        """Exclusive msvcrt/flock byte lock on <db>.singleton with our pid
+        written inside. A live holder -> RuntimeError naming its pid. A
+        dead holder's lock is free at OS level (or frees on retry) ->
+        steal, log, rewrite pid."""
+        if getattr(self, "_singleton_fh", None) is not None:
+            return
+        path = self._singleton_path
+        holder = None
+        for _ in range(2):
+            fh = open(path, "a+")
+            if _try_file_lock(fh, _SINGLETON_LOCK_OFFSET):
+                old_pid = _read_lock_pid(fh)
+                if old_pid and old_pid != os.getpid() \
+                        and not _pid_alive(old_pid):
+                    logger.warning(
+                        "JobStore singleton: stealing stale lock %s from "
+                        "dead pid %s", path, old_pid)
+                fh.seek(0)
+                fh.truncate()
+                fh.write(str(os.getpid()))
+                fh.flush()
+                self._singleton_fh = fh
+                return
+            holder = _read_lock_pid(fh)
+            fh.close()
+            if holder is not None and not _pid_alive(holder):
+                continue  # holder just died; retry the OS lock (steal)
+            break
+        raise RuntimeError(
+            f"another anime_app JobStore already holds {path} "
+            f"(pid {holder if holder is not None else 'unknown'}); "
+            f"refusing to start a second instance on {self.db_path}")
+
+    def _release_singleton(self):
+        fh = getattr(self, "_singleton_fh", None)
+        if fh is None:
+            return
+        self._singleton_fh = None
+        try:
+            fh.seek(_SINGLETON_LOCK_OFFSET)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass  # close() below releases the OS lock regardless
+        try:
+            fh.close()
+        except Exception:
+            pass
+
     # -- CRUD -------------------------------------------------------------
     @staticmethod
     def _job_row(novel, chapter, quality, quality_applied=False,
-                 platform="youtube", kind="render"):
+                 platform="youtube", kind="render", overrides=None):
         now = time.time()
+        if isinstance(overrides, (dict, list)):
+            overrides = json.dumps(overrides)
         return (uuid.uuid4().hex[:12], novel, int(chapter), quality,
                 1 if quality_applied else 0, "queued", None, None, None,
                 None, None, None, "", now, now, None, None,
-                str(platform or "youtube").lower(), str(kind or "render"))
+                str(platform or "youtube").lower(), str(kind or "render"),
+                overrides)
 
     # Explicit column lists, never positional VALUES: migration appends
     # platform/kind to old tables, and a positional INSERT would silently
     # break (or misalign) if the column order ever differs.
     _COLS = ("id, novel, chapter, quality, quality_applied, status, stage,"
              " detail, progress, eta, error, output, log_tail, created_at,"
-             " updated_at, started_at, finished_at, platform, kind")
-    _MARKS = ", ".join("?" * 19)
+             " updated_at, started_at, finished_at, platform, kind, overrides")
+    _MARKS = ", ".join("?" * 20)
     _INSERT = f"INSERT INTO jobs ({_COLS}) VALUES ({_MARKS})"
     _INSERT_IF_ABSENT = (
         f"INSERT INTO jobs ({_COLS}) SELECT {_MARKS} "
@@ -300,9 +559,9 @@ class JobStore:
         "AND status IN ('queued','running'))")
 
     def create(self, novel, chapter, quality="fast", quality_applied=False,
-               platform="youtube", kind="render"):
+               platform="youtube", kind="render", overrides=None):
         row = self._job_row(novel, chapter, quality, quality_applied,
-                            platform, kind)
+                            platform, kind, overrides)
         with self._lock, self._conn() as c:
             c.execute(self._INSERT, row)
         return self.get(row[0])
@@ -319,8 +578,10 @@ class JobStore:
                 novel, chapter, quality = item[0], item[1], item[2]
                 platform = item[3] if len(item) > 3 else "youtube"
                 kind = item[4] if len(item) > 4 else "render"
+                overrides = item[5] if len(item) > 5 else None
                 row = self._job_row(novel, chapter, quality,
-                                    platform=platform, kind=kind)
+                                    platform=platform, kind=kind,
+                                    overrides=overrides)
                 cur = c.execute(self._INSERT_IF_ABSENT,
                                 (*row, novel, int(chapter)))
                 if cur.rowcount == 1:
@@ -351,13 +612,18 @@ class JobStore:
         ahead of the running job cannot push it out of a list() window), or
         while a producer subprocess is still alive -- a just-cancelled job's
         producer can linger through the kill grace with status 'cancelled',
-        and a dashboard redo must not unlink its stop.requested meanwhile."""
+        and a dashboard redo must not unlink its stop.requested meanwhile.
+        Also True while a FOREIGN render (dashboard/CLI, same root) looks
+        live via render.pid/render.lock -- the supervisor must not
+        resurrect llama/TTS mid-GPU-phase for a render it did not start.
+        DB errors propagate: the supervisor fails closed on them."""
         if self._procs:
             return True
         with self._lock, self._conn() as c:
-            return c.execute(
+            own = c.execute(
                 "SELECT 1 FROM jobs WHERE status IN ('queued','running') "
                 "LIMIT 1").fetchone() is not None
+        return own or foreign_render_alive(self.root)
 
     def get(self, job_id):
         with self._lock, self._conn() as c:
@@ -440,11 +706,31 @@ class JobStore:
 
     @staticmethod
     def _kill_tree(proc):
-        try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                           capture_output=True, timeout=20)
-        except Exception:
-            pass
+        if os.name == "nt":
+            try:
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=20)
+            except Exception:
+                pass
+        else:
+            # Producer runs in its own session (start_new_session at Popen),
+            # so the group kill takes its children (ffmpeg etc.) with it.
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            for _ in range(10):
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.2)
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except Exception:
+                    pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -455,6 +741,9 @@ class JobStore:
     def start(self):
         if getattr(self, "_thread", None) is not None and self._thread.is_alive():
             return self._thread
+        # Re-acquire after a stop() released the singleton (lifespan
+        # re-entry reuses one store); raises if another store took it.
+        self._acquire_singleton()
         self._stop.clear()  # a stop()ed store must be restartable (lifespan reuse)
         self._thread = threading.Thread(target=self._loop, daemon=True,
                                         name="anime-worker")
@@ -462,7 +751,22 @@ class JobStore:
         return self._thread
 
     def stop(self):
+        # Idempotent; also releases the singleton so a fresh JobStore on
+        # the same db can take over (the live-restart path). Join the
+        # worker BEFORE releasing: an idle worker wakes instantly on the
+        # event, and releasing the lock while it can still claim/boot-
+        # sweep would let a successor mark its running job interrupted.
+        # A worker mid-render is not waited out (that takes hours) -- the
+        # join is bounded and the lock releases regardless.
         self._stop.set()
+        t = getattr(self, "_thread", None)
+        if t is not None and t.is_alive() \
+                and t is not threading.current_thread():
+            t.join(timeout=5)
+        self._release_singleton()
+
+    def close(self):
+        self.stop()
 
     def _loop(self):
         while not self._stop.is_set():
@@ -520,12 +824,77 @@ class JobStore:
                 pass
             halt.wait(2)
 
+    def _token_gate(self):
+        """Token-bucket gate at launch. Returns (error, bucket, cost);
+        bucket is non-None only after a successful spend (so _run knows
+        a Popen failure owes a refund grant, mirroring the dashboard).
+        Disabled bucket -> (None, None, 0). Enabled but unloadable /
+        unreadable / spend-fails -> fail closed with a clear error: an
+        enabled bucket must never be bypassed by app jobs."""
+        loader = self.token_bucket_loader or _load_token_bucket
+        try:
+            bucket = loader(self.root)
+        except Exception as e:
+            if _token_enabled_in_config(self.root):
+                return (f"token bucket: enabled in app.config but the "
+                        f"tokens module could not be loaded ({e}); "
+                        f"failing closed", None, 0)
+            return (None, None, 0)
+        enabled, cost = None, 1
+        try:
+            st = bucket.status()
+            if isinstance(st, dict):
+                enabled = bool(st.get("enabled", False))
+                cost = int(st.get("render_cost", 1))
+        except Exception:
+            pass
+        if enabled is None:
+            try:
+                enabled = bool(bucket.enabled())
+            except Exception:
+                enabled = None
+        if enabled is None:
+            if _token_enabled_in_config(self.root):
+                return ("token bucket: enabled but its status is "
+                        "unreadable; failing closed", None, 0)
+            return (None, None, 0)
+        if not enabled:
+            return (None, None, 0)
+        cost = max(0, cost)
+        try:
+            res = bucket.spend(cost)
+        except Exception as e:
+            return (f"token bucket: spend failed ({e}); failing closed",
+                    None, 0)
+        if isinstance(res, bool):
+            ok = res
+            bal = bucket.balance() if hasattr(bucket, "balance") else 0
+        else:
+            try:
+                ok, bal = res[0], res[1]
+            except Exception:
+                ok, bal = bool(res), 0
+        if not ok:
+            return (f"token bucket: insufficient balance ({bal} left, "
+                    f"render costs {cost})", None, 0)
+        return (None, bucket, cost)
+
     def _run(self, job):
         job_id = job["id"]
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.log_dir / f"{job_id}.log"
         platform = job.get("platform") or "youtube"
-        if job.get("kind") == "continue":
+        overrides = None
+        if job.get("overrides"):
+            try:
+                overrides = json.loads(job["overrides"])
+            except Exception:
+                overrides = None
+        if overrides:
+            cmd = self.snippet_command_fn(
+                job["novel"], job["chapter"], platform,
+                job.get("kind") == "continue", overrides)
+        elif job.get("kind") == "continue":
             cmd = _call_with_platform(self.continue_command_fn,
                                       job["novel"], job["chapter"], platform)
         else:
@@ -553,6 +922,33 @@ class JobStore:
                 applied = False
             self._update(job_id, quality_applied=applied,
                          only_status=("running",))
+        # Token bucket (dashboard parity): spend BEFORE Popen; a failed
+        # gate fails the job here, never mid-render, never by crashing
+        # the worker. Cancelled-pre-launch jobs returned above, so a
+        # cancel before this point is never charged.
+        token_error, bucket, token_cost = self._token_gate()
+        if token_error:
+            self._update(job_id, status="failed", error=token_error,
+                         finished_at=time.time(),
+                         only_status=("running",))
+            return
+        # Cancel landing during the spend: status is already 'cancelled'
+        # and stop.requested written, but no producer exists yet to honour
+        # it. Refund like a Popen failure and never launch. (A cancel in
+        # the tiny window after this check still launches, but the
+        # producer then sees stop.requested at its own first poll.)
+        cur = self.get(job_id)
+        if cur is None or cur["status"] == "cancelled":
+            if bucket is not None:
+                try:
+                    bucket.grant(token_cost)
+                except Exception:
+                    pass
+            if cur is not None:
+                self._update(job_id, stage="cancelled",
+                             finished_at=time.time(),
+                             only_status=("cancelled",))
+            return
         self._update(job_id, stage="starting", progress=0,
                      only_status=("running",))
         halt = threading.Event()
@@ -560,11 +956,28 @@ class JobStore:
                                 args=(job_id, halt, time.time()), daemon=True)
         with open(log_path, "w", encoding="utf-8") as lf:
             lf.write("$ " + " ".join(str(c) for c in cmd) + "\n")
-            proc = subprocess.Popen(
-                cmd, cwd=str(SCRIPTS.parent), stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                errors="replace", bufsize=1,
-                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+            try:
+                pop_kw = {}
+                if os.name == "nt":
+                    pop_kw["creationflags"] = getattr(
+                        subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                else:
+                    pop_kw["start_new_session"] = True
+                proc = subprocess.Popen(
+                    cmd, cwd=str(SCRIPTS.parent), stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    errors="replace", bufsize=1, **pop_kw)
+            except Exception:
+                # Refund only on Popen-start failure (dashboard parity):
+                # the charge bought a render that never started. The
+                # exception still propagates to the worker's handler,
+                # which marks the job failed as before.
+                if bucket is not None:
+                    try:
+                        bucket.grant(token_cost)
+                    except Exception:
+                        pass
+                raise
             self._procs[job_id] = proc
             sync.start()
             last_tail_write = [0.0]

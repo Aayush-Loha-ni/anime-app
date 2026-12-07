@@ -15,21 +15,28 @@ same contract, sized for the app:
         mid-render too).
       - a port that accepts TCP but fails health is booting or wedged:
         never pile a second spawn onto it (the llama bind-race zombie).
-        For llama specifically, a port listening-but-unhealthy for
-        >180s straight is killed (verified llama-server pids only)
-        so the next tick relaunches clean.
+        Llama/TTS/dashboard listening-but-unhealthy for >180s straight
+        have their verified owners killed (name + script/port command
+        line, never by port alone) so the next tick relaunches clean;
+        ComfyUI is exempt (cold scan). Mid-render only the dashboard
+        kill applies -- TTS/llama belong to the producer then.
       - per-service spawn cooldowns stop relaunch-per-tick wars while
-        cold model loads (ComfyUI 2-4 min) are in flight.
+        cold model loads (ComfyUI 2-4 min) are in flight; a ComfyUI
+        process found already starting (port still closed) resets the
+        comfy cooldown instead of a second spawn.
   * healthy ticks clear the unhealthy clock.
 
 Disable with ANIME_APP_SUPERVISOR=0; interval via
 ANIME_APP_SUPERVISOR_INTERVAL (seconds, default 60, min 5).
 """
+import json
 import os
+import re
 import socket
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import clients
 import setup as setup_mod
@@ -50,39 +57,171 @@ def port_open(port, host="127.0.0.1", timeout=1.0):
         return False
 
 
-def kill_verified_llama(port=8080):
-    """Kill llama-server processes bound to `port` (watchdog's zombie
-    step, narrowed): only processes NAMED llama-server.exe whose command
-    line carries --port <port>. Returns killed pids. Never touches
-    anything else."""
+def _process_rows(name_filter):
+    """CIM rows (ProcessId/Name/CommandLine) matching a WQL name filter.
+    [] on any failure -- kill decisions on unknown rows must be 'kill
+    nothing', never 'kill by port alone'."""
     if os.name != "nt":
         return []
-    ps = ("(Get-CimInstance Win32_Process -Filter \"Name='llama-server.exe'\")"
-          " | Where-Object { $_.CommandLine -match '--port(?:=+|\\s+)%d(?:\\s|$)' }"
-          " | ForEach-Object { $_.ProcessId }") % port
+    ps = ("(Get-CimInstance Win32_Process -Filter \"%s\")"
+          " | Select-Object ProcessId, Name, CommandLine"
+          " | ConvertTo-Json -Compress") % name_filter
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
                             "-Command", ps],
                            capture_output=True, text=True, timeout=30)
-        pids = [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
+        data = json.loads(r.stdout or "[]")
+        if isinstance(data, dict):
+            return [data]
+        return data if isinstance(data, list) else []
     except Exception:
         return []
+
+
+def _posix_process_rows():
+    """(pid, name, cmdline) rows in the CIM dict shape, off-Windows:
+    /proc on Linux, psutil or `ps` elsewhere. [] on any failure --
+    same kill-nothing-on-unknown contract as the CIM path."""
+    rows = []
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for p in proc_root.iterdir():
+            if not p.name.isdigit():
+                continue
+            try:
+                cmd = _proc_cmdline((p / "cmdline").read_bytes())
+                if not cmd:
+                    continue
+                try:
+                    name = os.path.basename(os.readlink(p / "exe"))
+                except OSError:
+                    name = cmd.split()[0].rsplit("/", 1)[-1]
+                rows.append({"ProcessId": int(p.name), "Name": name,
+                             "CommandLine": cmd})
+            except (OSError, ValueError):
+                continue
+        return rows
+    try:
+        import psutil
+        for pr in psutil.process_iter(["pid", "name", "cmdline"]):
+            rows.append({"ProcessId": pr.info["pid"],
+                         "Name": pr.info.get("name") or "",
+                         "CommandLine": " ".join(pr.info.get("cmdline") or [])})
+        return rows
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["ps", "-axo", "pid=,comm=,args="],
+                           capture_output=True, text=True, timeout=20)
+        return _parse_ps_output(r.stdout or "")
+    except Exception:
+        return []
+
+
+def _proc_cmdline(raw):
+    return raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+
+
+def _parse_ps_output(text):
+    rows = []
+    for line in (text or "").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit():
+            rows.append({"ProcessId": int(parts[0]),
+                         "Name": os.path.basename(parts[1]),
+                         "CommandLine": parts[2]})
+    return rows
+
+
+_PORT_ARG = re.compile(r"--port(?:=+|\s+)[\"']?(\d+)", re.I)
+
+
+def _matching_pids(rows, svc, port):
+    """Pure verified-owner filter over CIM rows. llama: named
+    llama-server.exe AND carrying --port <port> (its historical rule).
+    tts/dashboard: named python* AND command line carrying the expected
+    script tail (cosy-server/server.py, pipeline_server.py); a --port
+    arg, when present, must match -- it is usually absent, since both
+    servers take their port from config, not argv."""
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        try:
+            pid = int(row.get("ProcessId"))
+        except (TypeError, ValueError):
+            continue
+        name = str(row.get("Name") or "").lower()
+        cmd = str(row.get("CommandLine") or "")
+        if svc == "llama":
+            m = _PORT_ARG.search(cmd)
+            if name not in ("llama-server.exe", "llama-server") or not m \
+                    or int(m.group(1)) != port:
+                continue
+        else:
+            if not name.startswith("python"):
+                continue
+            tail = r"cosy-server[\\/]server\.py" if svc == "tts" \
+                else r"(?:^|[\s\"'])(?:[^\s\"']*[\\/])?pipeline_server\.py"
+            if not re.search(tail, cmd, re.I):
+                continue
+            m = _PORT_ARG.search(cmd)
+            if m and int(m.group(1)) != port:
+                continue
+        out.append(pid)
+    return out
+
+
+def _taskkill(pids):
     killed = []
     for pid in pids:
         try:
-            r = subprocess.run(["taskkill", "/PID", str(pid), "/F"],
-                               capture_output=True, timeout=20)
-            if r.returncode == 0:
+            if os.name == "nt":
+                r = subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                                   capture_output=True, timeout=20)
+                if r.returncode == 0:
+                    killed.append(pid)
+            else:
+                import signal
+                os.kill(pid, signal.SIGTERM)
+                time.sleep(0.3)
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    killed.append(pid)
+                    continue
+                os.kill(pid, signal.SIGKILL)
                 killed.append(pid)
         except Exception:
             pass
     return killed
 
 
+def kill_verified_service(svc, port=None):
+    """Kill only verified owners of `svc`'s port (watchdog's zombie step,
+    generalized): name + script-tail/port command-line match.
+    Returns killed pids; never touches anything unverified."""
+    port = PORTS[svc] if port is None else port
+    if os.name == "nt":
+        name_filter = "Name='llama-server.exe'" if svc == "llama" \
+            else "Name LIKE 'python%'"
+        rows = _process_rows(name_filter)
+    else:
+        rows = _posix_process_rows()
+    return _taskkill(_matching_pids(rows, svc, port))
+
+
+def kill_verified_llama(port=8080):
+    """Kill llama-server processes bound to `port` (kept name/signature:
+    only processes NAMED llama-server.exe whose command line carries
+    --port <port>). Returns killed pids."""
+    return kill_verified_service("llama", port)
+
+
 class Supervisor:
     def __init__(self, store=None, root=None, interval=None,
                  health_fn=None, starter_fn=None, port_open_fn=None,
-                 killer_fn=None, now_fn=time.time):
+                 killer_fn=None, now_fn=time.time, comfy_exists_fn=None):
         self.store = store
         self.root = root
         env_iv = os.environ.get("ANIME_APP_SUPERVISOR_INTERVAL")
@@ -98,8 +237,11 @@ class Supervisor:
         self.starter_fn = starter_fn or (
             lambda want: setup_mod.start_services(root=self.root, want=want))
         self.port_open_fn = port_open_fn or port_open
-        self.killer_fn = killer_fn or kill_verified_llama
+        # killer_fn(svc, port) -> killed pids; verified owners only.
+        self.killer_fn = killer_fn or kill_verified_service
         self.now_fn = now_fn
+        self.comfy_exists_fn = comfy_exists_fn or \
+            setup_mod.comfy_process_exists
         self._stop = threading.Event()
         self._thread = None
         self._last_spawn = {}
@@ -161,18 +303,26 @@ class Supervisor:
             except Exception:
                 listening = False
             if listening:
-                # Booting or wedged: never pile on. Llama zombie special
-                # case: listening-but-unhealthy for ZOMBIE_AFTER_S means
-                # the process holds the port but never serves -- kill the
+                # Booting or wedged: never pile on. Zombie case:
+                # listening-but-unhealthy for ZOMBIE_AFTER_S means the
+                # process holds the port but never serves -- kill the
                 # verified owners so a later tick relaunches clean. The
                 # clock starts when the port is first seen listening (and
-                # resets whenever it closes), so a port that only just
-                # opened after a long outage is never killed on sight.
+                # resets whenever it closes or health returns), so a port
+                # that only just opened is never killed on sight, and a
+                # merely-slow cold load inside the window is safe.
+                # Applies to llama/tts/dashboard -- never ComfyUI, whose
+                # cold scan legitimately listens-but-unhealthy for
+                # minutes. While a render is ACTIVE (own job or foreign,
+                # via has_active) only the dashboard may be killed: TTS
+                # is the producer's to take down for VRAM, and llama
+                # likewise; dashboard is cheap/no-VRAM and keeps its
+                # long-standing mid-render recovery exception.
                 since = self._listening_since.setdefault(svc, now)
-                if svc == "llama" and not active \
-                        and now - since > ZOMBIE_AFTER_S:
+                if svc != "comfyui" and now - since > ZOMBIE_AFTER_S \
+                        and (svc == "dashboard" or not active):
                     try:
-                        self.killer_fn(port)
+                        self.killer_fn(svc, port)
                     except Exception:
                         pass
                     self._listening_since.pop(svc, None)
@@ -187,6 +337,17 @@ class Supervisor:
                 continue
             if now - self._last_spawn.get(svc, float("-inf")) < COOLDOWNS[svc]:
                 continue
+            if svc == "comfyui":
+                # Cold scan past cooldown with nothing listening yet: a
+                # ComfyUI process may already be starting. Stand down
+                # and reset the cooldown clock instead of double-spawn.
+                try:
+                    exists = bool(self.comfy_exists_fn())
+                except Exception:
+                    exists = False
+                if exists:
+                    self._last_spawn[svc] = now
+                    continue
             want[svc] = True
         if want:
             for svc in want:

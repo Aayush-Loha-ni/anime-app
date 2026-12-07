@@ -124,7 +124,11 @@ recovery, and health degradation.
 
 ## v1 limits
 
-YouTube-long (16:9) only; no shorts/vertical, no auto-upload (kit is for
-manual upload), no auth/LAN binding, novel creation stays in the :8000
-dashboard. A real render takes as long as the producer always has
-(reading + generation per scene) — the app adds no extra passes.
+YouTube-long is the default; landscape and vertical (9:16) renders are
+supported per job. No auth/LAN binding (localhost only, by design). Novel
+creation, chapter import, and rights approval all work natively in the app;
+the embedded Studio dashboard covers the long tail. A real render takes as
+long as the producer always has (reading + generation per scene) — the app
+adds no extra passes. Known parity limits are tracked in `IMPROVEMENTS.md`
+§7 (voice-change and LoRA training are dev-machine workflows; see
+`../installer/README-INSTALL.md`).

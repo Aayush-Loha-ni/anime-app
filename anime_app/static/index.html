@@ -124,7 +124,7 @@
       <div class="svc" id="svc-tts"><span class="sdot"></span><span class="sname">TTS :5003</span></div>
       <div class="svc" id="svc-ffmpeg"><span class="sdot"></span><span class="sname">ffmpeg</span></div>
     </div>
-    <div class="side-foot">Local pipeline · v1.1.0</div>
+    <div class="side-foot">Local pipeline · v1.1.0 <a id="update-note" href="#" target="_blank" rel="noopener" style="display:none;color:var(--acc2);text-decoration:none"></a></div>
   </aside>
   <div class="mainwrap">
     <div class="topbar">
@@ -138,6 +138,7 @@
       <h2>Episode</h2>
       <label for="novel">Novel</label><select id="novel"></select>
       <p id="novel-style" class="dim"></p>
+      <button id="approve-rights-btn" class="small">Approve rights</button>
       <label for="chapter">Chapter</label><select id="chapter"></select>
       <label for="end-chapter">Through chapter (optional — batch)</label>
       <input type="text" id="end-chapter" inputmode="numeric" placeholder="same chapter">
@@ -145,6 +146,22 @@
       <select id="quality"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
       <label for="platform">Platform</label>
       <select id="platform"><option value="youtube">YouTube (16:9)</option><option value="landscape">Landscape</option><option value="tiktok">Vertical 9:16 (TikTok/Reels/Shorts)</option></select>
+      <label for="ov-subtitles">Captions</label>
+      <select id="ov-subtitles"><option value="1">Burned in</option><option value="0">Sidecar .srt only</option></select>
+      <label for="ov-voice-speed">Voice speed</label>
+      <select id="ov-voice-speed"><option value="">Settings default</option><option value="0.9">0.9×</option><option value="1">1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select>
+      <label for="ov-animation-style">Animation style (this render)</label>
+      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option></select>
+      <label for="ov-music-track">Music track</label>
+      <select id="ov-music-track"><option value="">Automatic</option></select>
+      <details style="margin-top:10px">
+        <summary class="dim" style="cursor:pointer">Add a chapter (paste or file)</summary>
+        <label for="import-text">Chapter text</label>
+        <textarea id="import-text" rows="4" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:9px;color:var(--txt);padding:9px" placeholder="Paste chapter text…"></textarea>
+        <input type="file" id="import-file" accept=".txt,.md,text/plain" style="margin-top:6px;color:var(--dim);font-size:12px">
+        <button id="import-btn" class="small" style="margin-top:8px">Import chapter</button>
+        <p id="import-msg" class="dim"></p>
+      </details>
       <div class="row" style="margin-top:10px">
         <input type="text" id="new-novel-title" placeholder="New novel title" aria-label="New novel title">
         <button id="new-novel-btn" class="small">Create novel</button>
@@ -152,7 +169,7 @@
       <p id="novel-msg" class="dim"></p>
       <p id="settings-summary" class="dim">Settings: (dashboard not queried yet)</p>
       <p class="dim">Quality is applied through the dashboard (:8000) when it is running.
-      One episode renders at a time; batch jobs queue in order (max 25).</p>
+      One episode renders at a time; batch jobs queue in order (max 200).</p>
       <div class="row">
         <input type="text" id="preset-name" placeholder="preset name" aria-label="Preset name">
         <button id="preset-save" class="small">Save preset</button>
@@ -181,6 +198,9 @@
       <div class="row" style="margin-top:6px">
         <button id="su-resolve" class="small">Resolve blocking issues</button>
       </div>
+      <h2 style="margin-top:18px">First-run downloads</h2>
+      <p class="dim">Missing pieces download into the folders the wizard detects. ComfyUI models are large; guide-only items link to their source.</p>
+      <div id="dl-list"><p class="dim">Loading manifest…</p></div>
       <p class="dim">Blank fields keep the template value. No llama/ComfyUI yet? Install llama.cpp and Comfy Desktop, put a GGUF in
       <code>~/llama-server/models</code>, then Detect again. Voice needs a reference clip +
       transcript in <code>cosy-server/ref.json</code> (see ref.json.example) and
@@ -196,6 +216,14 @@
       </div>
       <audio id="preview-audio" controls class="hidden" style="width:100%;margin-top:10px"></audio>
       <p id="preview-error" class="err"></p>
+      <h2 style="margin-top:18px">Change narrator voice</h2>
+      <label for="voice-wav">Reference clip (path under cosy-server/, voice_user/ or anime_app/logs/)</label>
+      <input type="text" id="voice-wav" placeholder="C:\…\clip.wav">
+      <div class="row" style="margin-top:8px">
+        <button id="voice-prep-btn" class="small">Prepare candidate</button>
+        <button id="voice-install-btn" class="small hidden">Install as narrator voice</button>
+      </div>
+      <p id="voice-status" class="dim">Prepare transcribes + trims the clip; Install swaps it in only if it validates — your current voice keeps serving otherwise.</p>
     </section>
   </div>
   <div>
@@ -210,6 +238,7 @@
       <div class="row" style="margin-top:10px">
         <a id="dl-video" class="hidden dlbtn" href="#">Download video</a>
         <a id="dl-kit" class="hidden dlbtn" href="#">Download publish kit (.zip)</a>
+        <button id="publish-btn" class="hidden">Publish…</button>
       </div>
     </section>
     <section class="panel" id="panel-storyboard">
@@ -327,7 +356,10 @@ async function refreshStoryboard() {
       return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
         `<div class="body"><div class="line">${esc(s.line)}</div>` +
         `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.grip ? " · grip " + esc(String(s.grip)) : ""}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
-        `<div style="margin-top:4px">${dots}<button class="small" data-redo="${esc(s.scene)}">Redo scene</button></div></div></div>`;
+        `<div style="margin-top:4px">${dots}<button class="small" data-redo="${esc(s.scene)}">Redo scene</button> <button class="small" data-edit="${esc(s.scene)}">Edit</button></div>` +
+        `<div class="sbedit hidden" data-for="${esc(s.scene)}" style="margin-top:8px">` +
+        `<textarea rows="3" class="sb-text" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:9px;color:var(--txt);padding:9px" aria-label="Scene line">${esc(s.full_text || s.line)}</textarea>` +
+        `<div class="row" style="margin-top:6px"><input type="text" class="sb-shot" value="${esc(s.shot)}" aria-label="Shot size"><input type="text" class="sb-mood" value="${esc(s.mood)}" aria-label="Mood"><button class="small" data-save="${esc(s.scene)}">Save</button></div></div></div>`;
     }).join("");
     grid.querySelectorAll("[data-redo]").forEach(btn => btn.onclick = async () => {
       grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = true);
@@ -348,6 +380,33 @@ async function refreshStoryboard() {
         if (gen !== sbGen) return;
         note.textContent = "Redo failed: " + e.message;
         grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = false);
+      }
+    });
+    const fieldByScene = new Map(data.scenes.map(s => [String(s.scene), s.text_field || "narration"]));
+    grid.querySelectorAll("[data-edit]").forEach(btn => btn.onclick = () => {
+      const form = grid.querySelector(`.sbedit[data-for="${btn.dataset.edit}"]`);
+      if (form) form.classList.toggle("hidden");
+    });
+    grid.querySelectorAll("[data-save]").forEach(btn => btn.onclick = async () => {
+      const form = grid.querySelector(`.sbedit[data-for="${btn.dataset.save}"]`);
+      if (!form) return;
+      btn.disabled = true;
+      const fields = {
+        [fieldByScene.get(btn.dataset.save) || "narration"]:
+          form.querySelector(".sb-text").value,
+        shot_size: form.querySelector(".sb-shot").value,
+        mood: form.querySelector(".sb-mood").value,
+      };
+      try {
+        await api(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/scenes/${btn.dataset.save}`,
+          { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields }) });
+        if (gen !== sbGen) return;
+        note.textContent = `Scene ${btn.dataset.save} saved — redo it to regenerate still/clip/voice.`;
+        refreshStoryboard();
+      } catch (e) {
+        if (gen !== sbGen) return;
+        note.textContent = "Edit failed: " + e.message;
+        btn.disabled = false;
       }
     });
   } catch (e) {
@@ -407,6 +466,8 @@ function showJob(j) {
   $("player").classList.toggle("hidden", !done);
   $("dl-video").classList.toggle("hidden", !done);
   $("dl-kit").classList.toggle("hidden", !done);
+  $("publish-btn").classList.toggle("hidden", !done);
+  if (done) refreshCosts(j);
   if (done) {
     if ($("player").dataset.job !== j.id) {
       $("player").dataset.job = j.id;
@@ -440,6 +501,34 @@ function watchJob(id, note) {
   };
   tick(); pollTimer = setInterval(tick, 3000);
 }
+function collectOverrides() {
+  const o = {};
+  if ($("ov-subtitles").value === "0") o.subtitles = false;
+  if ($("ov-voice-speed").value) o.voice_speed = parseFloat($("ov-voice-speed").value);
+  if ($("ov-animation-style").value) o.animation_style = $("ov-animation-style").value;
+  if ($("ov-music-track").value) o.music_track = $("ov-music-track").value;
+  return Object.keys(o).length ? o : null;
+}
+async function refreshCosts(j) {
+  const key = j.id + ":" + j.chapter;
+  if ($("job-line").dataset.costKey === key) return;
+  $("job-line").dataset.costKey = key;
+  try {
+    const r = await fetch(`/api/costs?novel=${encodeURIComponent(j.novel)}&chapter=${j.chapter}`);
+    if (!r.ok) return;
+    const d = await r.json();
+    const e = (d.entries || [])[0];
+    if (e && currentJob && currentJob.id === j.id) {
+      const bits = [];
+      if (e.scenes) bits.push(e.scenes + " scenes");
+      if (e.h3_clips) bits.push(e.h3_clips + " clips");
+      if (e.output_mb) bits.push(e.output_mb + " MB");
+      if (e.timestamp) bits.push(String(e.timestamp).slice(0, 16).replace("T", " "));
+      if (bits.length) $("job-detail").textContent =
+        (($("job-detail").textContent ? $("job-detail").textContent + " · " : "")) + bits.join(" · ");
+    }
+  } catch (e) {}
+}
 $("generate").onclick = async () => {
   $("job-error").textContent = "";
   if (!$("novel").value || !$("chapter").value) {
@@ -447,7 +536,7 @@ $("generate").onclick = async () => {
   }
   $("generate").disabled = true;  // synchronously: a double-click must not queue two jobs
   try {
-    const body = { novel: $("novel").value, chapter: parseInt($("chapter").value, 10), quality: $("quality").value, platform: $("platform").value };
+    const body = { novel: $("novel").value, chapter: parseInt($("chapter").value, 10), quality: $("quality").value, platform: $("platform").value, overrides: collectOverrides() };
     const endRaw = $("end-chapter").value.trim();
     if (endRaw) {
       const end = parseInt(endRaw, 10);
@@ -478,7 +567,8 @@ $("resume").onclick = async () => {
     const r = await api("/api/jobs/continue", { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ novel: currentJob.novel, chapter: currentJob.chapter,
-        quality: currentJob.quality, platform: currentJob.platform || "youtube" }) });
+        quality: currentJob.quality, platform: currentJob.platform || "youtube",
+        overrides: collectOverrides() }) });
     const data = await r.json();
     watchJob(data.job_id); refreshJobs();
   } catch (e) { $("job-error").textContent = e.message; }
@@ -509,9 +599,10 @@ $("new-novel-btn").onclick = async () => {
 $("su-resolve").onclick = async () => {
   $("su-msg").textContent = "";
   try {
-    const r = await api("/api/pipeline/issues/resolve", { method: "POST" });
+    const r = await api("/api/issues/resolve-native", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: "{}" });
     const d = await r.json().catch(() => ({}));
-    $("su-msg").textContent = "Critical blockers cleared: " + JSON.stringify(d);
+    $("su-msg").textContent = `Cleared ${d.cleared ?? 0} blocking issue(s) natively (works even if the dashboard is down).`;
   } catch (e) { $("su-msg").textContent = e.message; }
 };
 async function refreshSettings() {
@@ -525,6 +616,9 @@ async function refreshSettings() {
     if (v.platform) bits.push("platform " + v.platform);
     if (v.subtitles !== undefined) bits.push("subtitles " + v.subtitles);
     if (v.voice_speed !== undefined) bits.push("voice " + v.voice_speed + "x");
+    if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
+    if (v.animation_style) $("ov-animation-style").value = v.animation_style;
+    if (v.music_track) loadMusicTracks(v.music_track);
     $("settings-summary").textContent = "Settings (live from dashboard): " + (bits.join(" · ") || "—");
   } catch (e) { $("settings-summary").textContent = "Settings: dashboard not responding (full settings in the dashboard below)"; }
 }
@@ -644,6 +738,193 @@ $("preset").onchange = e => {
   if (["fast", "final"].includes(p.quality)) { $("quality").value = p.quality; qualityTouched = true; }
 };
 
+// Chapter import (native), rights approval, publishing, voice change, update check.
+$("import-file").addEventListener("change", async e => {
+  const f = e.target.files[0]; if (!f) return;
+  $("import-text").value = await f.text();
+  $("import-msg").textContent = "Loaded " + f.name + " — press Import chapter.";
+});
+$("import-btn").onclick = async () => {
+  const msg = $("import-msg");
+  try {
+    const r = await api(`/api/novels/${encodeURIComponent($("novel").value)}/chapters/import`,
+      { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: $("import-text").value,
+          filename: $("import-file").files[0]?.name || null }) });
+    const d = await r.json();
+    msg.textContent = `Imported as chapter ${d.chapter} (${d.filename}).`;
+    novels = await (await fetch("/api/novels")).json();
+    fillChapters($("novel").value);
+    $("chapter").value = String(d.chapter);
+    refreshStoryboard();
+  } catch (e) { msg.textContent = e.message; }
+};
+$("approve-rights-btn").onclick = async () => {
+  const msg = $("novel-msg"); msg.textContent = "";
+  try {
+    const r = await api(`/api/novels/${encodeURIComponent($("novel").value)}/rights/approve`,
+      { method: "POST" });
+    const d = await r.json();
+    msg.textContent = d.ok ? "Rights approved for rendering."
+      : "Still blocked: " + ((d.blockers || []).join("; ") || "see dashboard");
+  } catch (e) { msg.textContent = e.message; }
+};
+$("publish-btn").onclick = async () => {
+  if (!currentJob) return;
+  if (!confirm("Publish this episode via the configured publisher? This uploads it to the platform.")) return;
+  $("publish-btn").disabled = true;
+  $("job-detail").textContent = "Publishing…";
+  try {
+    const r = await api("/api/publish", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job_id: currentJob.id }) });
+    const d = await r.json();
+    const ok = Object.entries(d.results || {}).filter(([, v]) => v && v.ok).map(([k]) => k);
+    $("job-detail").textContent = ok.length ? "Published to: " + ok.join(", ")
+      : "Publish finished with no successes — see log tail." + (d.log_tail || []).slice(-3).join(" ");
+  } catch (e) { $("job-detail").textContent = "Publish failed: " + e.message; }
+  finally { $("publish-btn").disabled = false; }
+};
+let voiceWorkId = null;
+async function pollVoice(workId, label) {
+  const st = $("voice-status");
+  for (let i = 0; i < 600; i++) {
+    const r = await fetch("/api/voice/status/" + encodeURIComponent(workId));
+    if (!r.ok) throw new Error("voice job not found (server restarted?)");
+    const d = await r.json();
+    if (d.state === "done") return d;
+    if (d.state === "failed") throw new Error(d.error || (label + " failed"));
+    st.textContent = label + " running…";
+    await new Promise(res => setTimeout(res, 3000));
+  }
+  throw new Error(label + " timed out waiting");
+}
+$("voice-prep-btn").onclick = async () => {
+  const st = $("voice-status");
+  $("voice-prep-btn").disabled = true;
+  try {
+    const r = await api("/api/voice/prep", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wav_path: $("voice-wav").value.trim() }) });
+    const d = await r.json();
+    voiceWorkId = d.work_id;
+    const done = await pollVoice(voiceWorkId, "Preparing");
+    st.textContent = "Candidate ready: " + (done.result?.transcript || "(no transcript parsed)") +
+      " — Install swaps it in as the narrator voice.";
+    $("voice-install-btn").classList.remove("hidden");
+  } catch (e) { st.textContent = e.message; }
+  finally { $("voice-prep-btn").disabled = false; }
+};
+$("voice-install-btn").onclick = async () => {
+  if (!voiceWorkId) return;
+  const st = $("voice-status");
+  $("voice-install-btn").disabled = true;
+  try {
+    const r = await api("/api/voice/install", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ work_id: voiceWorkId }) });
+    const d = await r.json();
+    const done = await pollVoice(d.work_id, "Installing");
+    const res = done.result || {};
+    st.textContent = res.ready
+      ? "Installed — restart the TTS service (Connect models → Start services) to pick up the new voice." +
+        (res.restored ? " (previous ref restored on validation failure)" : "")
+      : "Install did not validate: " + (res.reason || "unknown") + (res.restored ? " — previous voice restored." : "");
+    if (res.ready) $("voice-install-btn").classList.add("hidden");
+  } catch (e) { st.textContent = e.message; }
+  finally { $("voice-install-btn").disabled = false; }
+};
+async function loadMusicTracks(preselect) {
+  try {
+    const r = await fetch("/api/pipeline/music/tracks");
+    if (!r.ok) return;
+    const d = await r.json();
+    const tracks = Array.isArray(d) ? d : (d.tracks || []);
+    const sel = $("ov-music-track");
+    sel.innerHTML = '<option value="">Automatic</option>' + tracks.map(t =>
+      `<option value="${esc(t)}" ${t === preselect ? "selected" : ""}>${esc(t)}</option>`).join("");
+  } catch (e) {}
+}
+async function primeOverridesFromSettings() {
+  try {
+    const r = await fetch("/api/pipeline/settings");
+    if (!r.ok) return;
+    const v = (await r.json()).values || {};
+    if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
+    if (v.animation_style) $("ov-animation-style").value = v.animation_style;
+    loadMusicTracks(v.music_track || "");
+  } catch (e) {}
+}
+async function checkForUpdate() {
+  try {
+    const r = await fetch("/api/update/check");
+    if (!r.ok) return;
+    const d = await r.json();
+    if (d.update_available && d.latest) {
+      const a = $("update-note");
+      a.href = d.release_url || "#";
+      a.style.display = "inline";
+      a.textContent = " · update v" + d.latest + " ↗";
+    }
+  } catch (e) {}
+}
+
+async function loadDownloads() {
+  const box = $("dl-list");
+  try {
+    const d = await (await fetch("/api/setup/manifest")).json();
+    const stateById = {};
+    try {
+      const sd = await (await fetch("/api/setup/downloads")).json();
+      (sd.downloads || []).forEach(s => stateById[s.item] = s);
+    } catch (e) {}
+    box.innerHTML = (d.items || []).map(it => {
+      const st = stateById[it.id];
+      const right = it.present ? '<span class="dot yes">present</span>'
+        : it.kind === "guide"
+          ? `<a class="dim" href="${esc(it.url)}" target="_blank" rel="noopener">source ↗</a>`
+          : `<button class="small" data-dl="${esc(it.id)}">Download</button>`;
+      const prog = st && st.state === "running"
+        ? ` <span class="dim" data-dlprog="${esc(it.id)}">…</span>` : "";
+      const err = st && st.state === "failed" ? ` <span class="err">${esc(st.error || "failed")}</span>` : "";
+      return `<div class="row" style="margin:6px 0;align-items:center">` +
+        `<div style="flex:2"><div>${esc(it.label)}</div><div class="dim" style="font-size:11px;word-break:break-all">${esc(it.dest || it.dest_dir || "")}</div></div>` +
+        `<div style="flex:none;text-align:right">${right}${prog}</div></div>${err}`;
+    }).join("") || '<p class="dim">No downloadable items.</p>';
+    box.querySelectorAll("[data-dl]").forEach(btn => btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const r = await api("/api/setup/download", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ item: btn.dataset.dl }) });
+        pollDownloads();
+      } catch (e) { btn.disabled = false; $("su-msg").textContent = e.message; }
+    });
+  } catch (e) { box.innerHTML = '<p class="dim">Manifest unavailable.</p>'; }
+}
+let dlTimer = null;
+async function pollDownloads() {
+  if (dlTimer) return;
+  const tick = async () => {
+    try {
+      const sd = await (await fetch("/api/setup/downloads")).json();
+      const running = (sd.downloads || []).filter(s => s.state === "running");
+      for (const s of running) {
+        const el = document.querySelector(`[data-dlprog="${s.item}"]`);
+        if (el) el.textContent = s.total
+          ? `${(s.downloaded / 1048576).toFixed(1)} / ${(s.total / 1048576).toFixed(1)} MB`
+          : `${(s.downloaded / 1048576).toFixed(1)} MB`;
+      }
+      if (!running.length) {
+        clearInterval(dlTimer); dlTimer = null;
+        loadDownloads(); setupDetect();
+      }
+    } catch (e) {}
+  };
+  await tick();
+  dlTimer = setInterval(tick, 2000);
+}
+
 (async function init() {
   refreshHealth(); setInterval(refreshHealth, 30000);
   try {
@@ -654,6 +935,9 @@ $("preset").onchange = e => {
   fillPresets();
   setupDetect();
   refreshSettings();
+  primeOverridesFromSettings();
+  loadDownloads();
+  checkForUpdate();
   const jobs = await refreshJobs();
   refreshOutputs(); setInterval(refreshJobs, 15000);
   const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
