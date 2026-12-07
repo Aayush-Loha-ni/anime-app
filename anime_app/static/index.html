@@ -4,49 +4,70 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anime Creator — Novel to YouTube Episode</title>
+<link rel="icon" href="data:,">
 <style>
   :root { color-scheme: dark;
-    --bg:#0B0D14; --panel:#141926; --panel2:#1C2438; --inset:#0D1017;
-    --line:#232B42; --line2:#2E3852;
-    --txt:#EEF1F9; --dim:#94A3C0; --faint:#8494B8;
-    --acc:#6366FF; --acc2:#38BDF8; --grad:linear-gradient(135deg,#6366FF,#38BDF8);
-    --ok:#34D399; --bad:#FB7185;
+    --bg:#08090A; --sidebar:#0F1011; --panel:#121417; --panel2:#1B1E24; --inset:#0A0B0E;
+    --line:#23252A; --line2:#2E333B; --line-soft:rgba(255,255,255,.06);
+    --txt:#F2F4F7; --dim:#C3CAD3; --muted:#8A8F98; --faint:#7A7F87;
+    --acc:#5E6AD2; --acc-hi:#7170FF; --acc-hover:#828FFF; --acc-wash:rgba(94,106,210,.16);
+    --acc2:#38BDF8; --grad:linear-gradient(90deg,#5E6AD2,#38BDF8);
+    --ok:#10B981; --warn:#E6B23C; --warn-txt:#F9A532; --bad:#E66A5C; --err:#FDA4AF;
   }
   * { box-sizing: border-box; }
-  body { margin:0; font:14.5px/1.5 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--txt); }
+  body { margin:0; font:14px/1.5 "Inter","Segoe UI",system-ui,-apple-system,"PingFang SC",sans-serif; background:var(--bg); color:var(--txt); }
+  * { scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
+  ::-webkit-scrollbar { width:6px; height:6px; }
+  ::-webkit-scrollbar-thumb { background:var(--line2); border-radius:99px; }
+  ::-webkit-scrollbar-thumb:hover { background:#3A4048; }
+  .mono { font-family:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace; font-size:12.5px; }
   /* App shell: sidebar + main column, like the desktop apps in this niche. */
   .app { display:flex; min-height:100vh; }
-  .sidebar { width:230px; flex:none; position:sticky; top:0; height:100vh; overflow-y:auto;
-    background:linear-gradient(180deg,#131829,#0C0F18); border-right:1px solid var(--line);
-    display:flex; flex-direction:column; padding:18px 14px; }
-  .brand { display:flex; gap:11px; align-items:center; margin:2px 4px 24px; }
-  .logo { width:39px; height:39px; flex:none; border-radius:11px; background:var(--grad);
-    display:grid; place-items:center; box-shadow:0 6px 18px rgba(99,102,255,.45); }
+  .sidebar { width:240px; flex:none; position:sticky; top:0; height:100vh; overflow-y:auto;
+    background:var(--sidebar); border-right:1px solid var(--line);
+    display:flex; flex-direction:column; padding:16px 12px; }
+  .brand { display:flex; gap:11px; align-items:center; min-height:56px; margin:0 4px 16px; }
+  .logo { width:39px; height:39px; flex:none; border-radius:10px; background:var(--grad);
+    display:grid; place-items:center; }
   .logo svg { width:20px; height:20px; }
-  .brand h1 { font-size:15.5px; margin:0; line-height:1.2; font-weight:650; }
-  .brand .sub { font-size:11px; color:var(--dim); }
+  .brand h1 { font-size:15px; margin:0; line-height:1.2; font-weight:600; }
+  .brand .sub { font-size:11px; color:var(--muted); }
   .nav { display:flex; flex-direction:column; gap:4px; }
-  .nav a { display:flex; align-items:center; gap:10px; padding:9px 11px; border-radius:9px;
+  .nav a { display:flex; align-items:center; gap:10px; height:36px; padding:8px 10px; border-radius:8px;
     color:var(--dim); text-decoration:none; font-size:13.5px; font-weight:550; }
-  .nav a svg { width:17px; height:17px; flex:none; }
+  .nav a svg { width:18px; height:18px; flex:none; }
   .nav a:hover { background:var(--panel2); color:var(--txt); }
-  .nav a.active { background:linear-gradient(135deg,rgba(99,102,255,.20),rgba(56,189,248,.12));
-    color:#fff; box-shadow:inset 0 0 0 1px rgba(99,102,255,.38); }
+  .nav a.active { background:var(--acc); color:#fff; }
+  .nav a kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--faint); }
+  .nav a.active kbd { color:rgba(255,255,255,.75); }
   .side-spacer { flex:1; }
   .svc-list { border-top:1px solid var(--line); padding-top:12px; display:flex; flex-direction:column; gap:7px; }
   .svc { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--dim); }
-  .svc .sdot { width:8px; height:8px; border-radius:99px; background:#3A435F; flex:none; }
-  .svc.on { color:var(--txt); } .svc.on .sdot { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .svc .sdot { width:8px; height:8px; border-radius:99px; background:#4B5563; flex:none; }
+  .svc.on { color:var(--txt); } .svc.on .sdot { background:var(--ok); box-shadow:0 0 0 3px rgba(16,185,129,.18); }
   .svc.off .sdot { background:var(--bad); }
   .side-foot { font-size:11px; color:var(--faint); margin-top:10px; }
   .mainwrap { flex:1; min-width:0; display:flex; flex-direction:column; }
-  .topbar { display:flex; align-items:center; gap:12px; padding:13px 22px;
-    border-bottom:1px solid var(--line); background:rgba(11,13,20,.82);
+  .topbar { display:flex; align-items:center; gap:12px; height:56px; padding:8px 24px;
+    border-bottom:1px solid var(--line-soft); background:rgba(8,9,10,.82);
     position:sticky; top:0; backdrop-filter:blur(10px); z-index:5; }
-  .topbar h2 { font-size:16px; margin:0; font-weight:650; }
-  .topbar .crumb { color:var(--faint); font-size:12px; }
+  .topbar h2 { font-size:16px; margin:0; font-weight:600; line-height:1.3; }
+  .topbar .crumb { color:var(--muted); font-size:12px; }
   .topbar .sp { flex:1; }
-  main { display:grid; grid-template-columns:352px 1fr; gap:16px; padding:18px 22px 28px; max-width:1400px; width:100%; margin:0 auto; }
+  .cmdk-trigger { display:flex; align-items:center; gap:8px; width:260px; height:34px; min-height:34px;
+    padding:6px 10px; border-radius:8px; background:var(--inset); border:1px solid var(--line); color:var(--muted); font-size:12.5px; font-weight:400; }
+  .cmdk-trigger:hover { border-color:var(--line2); background:var(--inset); }
+  .cmdk-trigger kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
+    border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
+  main { padding:20px 24px 32px; width:100%; }
+  .view { animation:viewin 160ms cubic-bezier(.2,.7,.2,1); }
+  .view:focus { outline:none; }
+  @keyframes viewin { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+  .create-grid { display:grid; grid-template-columns:360px minmax(0,1fr); gap:16px; align-items:start; }
+  .render-card { position:sticky; top:76px; }
+  .view-narrow { max-width:1180px; margin:0 auto; }
+  .connect-grid { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(300px,1fr); gap:16px; align-items:start; max-width:1180px; margin:0 auto; }
+  @media (min-width:1700px) { main { max-width:1440px; margin:0 auto; } }
   @media (max-width: 900px) {
     .app { flex-direction:column; }
     .sidebar { width:auto; height:auto; position:static; flex-direction:row; flex-wrap:wrap; align-items:center; }
@@ -56,51 +77,123 @@
     .side-spacer { display:none; }
     .svc-list { flex-direction:row; flex-wrap:wrap; border-top:none; padding-top:0; margin-left:auto; }
     .side-foot { display:none; }
-    main { grid-template-columns:1fr; }
-    .dash-window iframe { height:60vh; }
+    .create-grid, .connect-grid { grid-template-columns:1fr; }
+    .view-narrow { max-width:none; }
   }
-  @media (max-width: 1150px) { main { grid-template-columns:1fr; } }
-  section.panel { background:linear-gradient(180deg,var(--panel),#111624); border:1px solid var(--line);
-    border-radius:14px; padding:16px; margin-bottom:16px; box-shadow:0 10px 30px rgba(0,0,0,.28);
-    scroll-margin-top:84px; }
-  section.panel h2 { font-size:12px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.09em; color:var(--dim); font-weight:650; display:flex; align-items:center; gap:8px; }
+  @media (max-width: 1150px) {
+    .create-grid, .connect-grid { grid-template-columns:1fr; }
+    .render-card { position:static; }
+    [data-view="create"] .create-grid > div:last-child { order:-1; }
+  }
+  @media (max-width: 640px) {
+    .cmdk-trigger { width:auto; } .cmdk-trigger .cmdk-label { display:none; }
+    .topbar .crumb { display:none; }
+  }
+  section.panel { background:var(--panel); border:1px solid var(--line-soft);
+    border-radius:12px; padding:16px; margin-bottom:16px;
+    scroll-margin-top:76px; }
+  section.panel:hover { border-color:var(--line2); }
+  section.panel h2 { font-size:12px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:600; display:flex; align-items:center; gap:8px; }
   section.panel h2 .sp { flex:1; }
-  label { display:block; font-size:12.5px; font-weight:600; color:var(--dim); margin:11px 0 5px; letter-spacing:.02em; }
-  select, input[type=text] { width:100%; padding:9px 11px; border-radius:9px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; }
-  select:focus, input[type=text]:focus { outline:none; border-color:var(--acc); box-shadow:0 0 0 3px rgba(99,102,255,.25); }
-  button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible { outline:2px solid var(--acc2); outline-offset:2px; }
-  button, a.dlbtn { padding:9px 14px; border-radius:9px; border:1px solid var(--line2); background:var(--panel2); color:var(--txt); cursor:pointer; font-size:13.5px; font-weight:550; }
-  button:hover, a.dlbtn:hover { border-color:var(--acc); }
-  button.primary { background:linear-gradient(135deg,#4F46E5,#0369A1); border:none; color:#fff; font-weight:650; width:100%; padding:12px; margin-top:14px;
-    box-shadow:0 8px 22px rgba(99,102,255,.35); border-radius:11px; }
-  button.primary:hover { filter:brightness(1.12); }
+  label { display:block; font-size:12.5px; font-weight:600; color:var(--dim); margin:12px 0 6px; letter-spacing:.02em; }
+  select, input[type=text], textarea { width:100%; min-height:38px; padding:8px 10px; border-radius:8px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; font-family:inherit; }
+  select:hover, input[type=text]:hover, textarea:hover { border-color:#3A4048; }
+  select:focus, input[type=text]:focus, textarea:focus { outline:none; border-color:var(--acc-hi); box-shadow:0 0 0 3px rgba(113,112,255,.25); }
+  button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--acc-hi); outline-offset:2px; }
+  select::placeholder, input::placeholder, textarea::placeholder { color:var(--faint); }
+  button, a.dlbtn { min-height:36px; padding:7px 12px; border-radius:8px; border:1px solid var(--line2); background:var(--panel2); color:var(--txt); cursor:pointer; font-size:13.5px; font-weight:550; }
+  button:hover, a.dlbtn:hover { border-color:var(--acc-hi); background:#21242C; }
+  button.primary { background:var(--acc); border:1px solid transparent; color:#fff; font-weight:600; width:100%; min-height:44px; padding:10px 16px; margin-top:0;
+    border-radius:8px; font-size:14px; }
+  button.primary:hover { filter:brightness(1.1); }
+  button.primary:active { transform:translateY(1px); }
   button:disabled { opacity:.45; cursor:wait; }
-  button.small { padding:6px 11px; font-size:12.5px; }
+  button.small, a.dlbtn.small { min-height:30px; padding:5px 10px; font-size:12.5px; border-radius:7px; }
+  button.ghost, a.dlbtn.ghost { background:transparent; border-color:transparent; color:var(--dim); }
+  button.ghost:hover, a.dlbtn.ghost:hover { background:var(--panel2); color:var(--txt); }
+  #cancel, #cancel-all { border-color:rgba(230,106,92,.45); color:#F3A399; }
+  #cancel:hover, #cancel-all:hover { background:rgba(230,106,92,.10); }
   a.dlbtn { display:block; text-align:center; text-decoration:none; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
-  .bar { height:12px; border:1px solid var(--line); border-radius:99px; overflow:hidden; background:var(--inset); margin:8px 0; }
-  .bar > div { height:100%; width:0; background:var(--grad); transition:width .6s; }
-  pre.log { background:#080B12; border:1px solid var(--line); border-radius:10px; padding:11px; height:180px; overflow:auto; font-size:12px; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace, Consolas, monospace; }
-  video { width:100%; border-radius:12px; background:#000; }
-  table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
-  th { color:var(--dim); font-weight:600; } .dim { color:var(--dim); font-size:13px; } .err { color:#FDA4AF; }
+  .barrow { display:flex; gap:8px; align-items:center; margin:8px 0; }
+  .barrow .bar { flex:1; }
+  .bar { height:8px; border:1px solid var(--line); border-radius:999px; overflow:hidden; background:var(--inset); }
+  .bar > div { height:100%; width:0; background:var(--grad); transition:width .4s cubic-bezier(.2,.7,.2,1); }
+  pre.log { background:#050607; border:1px solid var(--line); border-radius:10px; padding:12px; height:180px; overflow:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace,"Cascadia Mono",Consolas,monospace; }
+  video { width:100%; border-radius:12px; border:1px solid var(--line-soft); background:#000; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; padding:8px; }
+  tbody tr:hover { background:rgba(255,255,255,.03); }
+  tr.watched td { background:var(--acc-wash); }
+  .tablewrap { overflow-x:auto; }
+  td .mono, td.mono { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
+  .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:#6EE7B7; }
+  tbody td.dim { text-align:center; color:var(--muted); padding:28px 16px; }
   .hidden { display:none !important; }
-  .sbrow { display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); align-items:flex-start; }
-  .sbrow img { width:120px; height:68px; object-fit:cover; border-radius:8px; background:#0b0e13; flex:none; }
-  .sbrow .nophoto { width:120px; height:68px; border-radius:8px; background:#0b0e13; flex:none; }
-  .sbrow .num { color:var(--dim); font-size:12px; width:34px; flex:none; padding-top:2px; }
-  .sbrow .body { flex:1; min-width:0; } .sbrow .line { font-size:13px; }
-  .dot { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line2); color:var(--faint); margin-right:4px; }
-  .dot.yes { color:#6EE7B7; border-color:rgba(52,211,153,.5); background:rgba(52,211,153,.10); }
-  /* Embedded studio dashboard as an app window */
-  .dash-window { border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#0B0E16; box-shadow:0 14px 40px rgba(0,0,0,.35); }
-  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:#101524; border-bottom:1px solid var(--line); }
-  .tl { width:11px; height:11px; border-radius:99px; flex:none; opacity:.85; }
-  .tl.r { background:#FB7185; } .tl.y { background:#FBBF24; } .tl.g { background:#34D399; }
+  .sbrow { display:flex; gap:10px; padding:12px 4px; border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px; }
+  .sbrow img { width:144px; height:81px; object-fit:cover; border-radius:8px; background:var(--inset); flex:none; }
+  .sbrow .nophoto { width:144px; height:81px; border-radius:8px; background:var(--inset); flex:none; }
+  .sbrow .num { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:12px; width:36px; flex:none; padding-top:2px; }
+  .sbrow .body { flex:1; min-width:0; max-width:900px; } .sbrow .line { font-size:13.5px; line-height:1.45; }
+  .dot { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line2); color:var(--muted); margin-right:4px; }
+  .dot.yes { color:#7CE8C3; border-color:rgba(16,185,129,.45); background:rgba(16,185,129,.12); }
+  .dot.warn { color:var(--warn-txt); border-color:rgba(230,178,60,.45); }
+  /* Embedded studio dashboard */
+  .dash-window { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--inset); }
+  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:#101318; border-bottom:1px solid var(--line); }
   .dash-addr { flex:1; text-align:center; font-size:12px; color:var(--dim); background:var(--inset);
-    border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-family:ui-monospace, Consolas, monospace; }
-  .dash-window iframe { display:block; width:100%; height:720px; border:0; background:#0B0E16; }
-  @media (prefers-reduced-motion: reduce) { .bar > div { transition:none; } }
+    border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-family:ui-monospace,Consolas,monospace; }
+  .dash-window iframe { display:block; width:100%; height:calc(100vh - 152px); min-height:560px; border:0; background:var(--inset); }
+  .render-card { display:flex; flex-direction:column; }
+  .render-card pre.log { flex:1; min-height:150px; }
+  .btn-solid { background:var(--acc); color:#fff; border-color:transparent; }
+  .btn-solid:hover { border-color:transparent; filter:brightness(1.1); }
+  .btn-ghost { background:transparent; border-color:transparent; color:var(--dim); }
+  .btn-ghost:hover { color:var(--txt); background:var(--panel2); border-color:transparent; }
+  .skel { height:86px; border-radius:10px; margin:10px 0;
+    background:linear-gradient(90deg,var(--panel2) 25%,#232B3D 50%,var(--panel2) 75%);
+    background-size:200% 100%; animation:skel 1.2s infinite; }
+  @keyframes skel { from { background-position:180% 0; } to { background-position:-20% 0; } }
+  .view:focus-visible { outline:2px solid var(--acc2); outline-offset:-2px; }
+  @media (prefers-reduced-motion: reduce) { .skel { animation:none; } }
+  /* Segmented controls (hidden selects keep the JS .value contract) */
+  .seg { display:flex; gap:4px; background:var(--inset); border:1px solid var(--line2); border-radius:8px; padding:3px; }
+  .seg-btn { flex:1; min-height:32px; padding:5px 10px; border-radius:6px; border:1px solid transparent; background:transparent; color:var(--dim); font-size:13px; }
+  .seg-btn:hover { background:var(--panel2); border-color:transparent; color:var(--txt); }
+  .seg-btn.on { background:var(--acc); color:#fff; border-color:transparent; }
+  .hint { color:var(--muted); font-size:12px; margin:6px 0 0; }
+  details.advanced { margin-top:12px; border-top:1px solid var(--line); padding-top:10px; }
+  details.advanced > summary { cursor:pointer; color:var(--dim); font-size:13px; font-weight:550; }
+  .side-summary { border-top:1px solid var(--line); padding-top:12px; margin-top:12px; font-size:12px; color:var(--muted); line-height:1.5; }
+  .side-summary b { color:var(--dim); font-weight:600; }
+  /* Toasts */
+  #toasts { position:fixed; right:16px; bottom:16px; z-index:60; display:flex; flex-direction:column; gap:8px; }
+  .toast { width:min(340px,calc(100vw - 32px)); display:flex; gap:8px; align-items:flex-start;
+    background:#171A20; border:1px solid var(--line2); border-left:3px solid var(--acc-hi); border-radius:10px;
+    padding:10px 12px; font-size:13px; color:var(--txt); box-shadow:0 12px 32px rgba(0,0,0,.45);
+    animation:toastin 200ms cubic-bezier(.2,.7,.2,1); }
+  .toast.ok { border-left-color:var(--ok); } .toast.err { border-left-color:var(--bad); }
+  .toast span { flex:1; }
+  .toast-x { min-height:0; padding:0 4px; background:transparent; border:none; color:var(--muted); font-size:16px; line-height:1; }
+  .toast-x:hover { background:transparent; color:var(--txt); border:none; }
+  @keyframes toastin { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+  /* Command palette */
+  #cmdk { position:fixed; inset:0; z-index:50; background:rgba(0,0,0,.55); }
+  .cmdk-panel { width:min(620px,92vw); margin:12vh auto 0; background:#14171C; border:1px solid rgba(255,255,255,.10);
+    border-radius:12px; box-shadow:0 24px 64px rgba(0,0,0,.5); overflow:hidden; }
+  .cmdk-panel input[type=text] { border:none; border-radius:0; font-size:16px; min-height:48px; background:transparent; }
+  .cmdk-panel input[type=text]:focus { box-shadow:none; border:none; }
+  #cmdk-list { padding:6px; max-height:50vh; overflow:auto; }
+  .cmdk-row { display:flex; align-items:center; gap:8px; width:100%; min-height:36px; text-align:left;
+    background:transparent; border:1px solid transparent; border-radius:8px; font-size:14px; }
+  .cmdk-row kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
+    border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
+  .cmdk-row.sel { background:var(--acc-wash); color:#fff; }
+  .cmdk-empty { padding:14px; color:var(--muted); font-size:13px; }
+  @media (prefers-reduced-motion: reduce) {
+    .bar > div { transition:none; } .view, .toast { animation:none; }
+    button.primary:active { transform:none; }
+  }
 </style>
 </head>
 <body>
@@ -111,13 +204,14 @@
       <div><h1>Anime Creator</h1><div class="sub">Novel → Anime Studio</div></div>
     </div>
     <nav class="nav">
-      <a href="#panel-create" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create</a>
-      <a href="#panel-storyboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard</a>
-      <a href="#panel-history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History</a>
-      <a href="#panel-dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio dashboard</a>
-      <a href="#panel-connect"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models</a>
+      <a href="#/create" data-view="create" class="active" title="Create (1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create<kbd>1</kbd></a>
+      <a href="#/storyboard" data-view="storyboard" title="Storyboard (2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard<kbd>2</kbd></a>
+      <a href="#/history" data-view="history" title="History (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>3</kbd></a>
+      <a href="#/studio" data-view="studio" title="Studio dashboard (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio dashboard<kbd>4</kbd></a>
+      <a href="#/connect" data-view="connect" title="Connect models (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>5</kbd></a>
     </nav>
     <div class="side-spacer"></div>
+    <div id="queue-summary" class="side-summary">No renders yet</div>
     <div class="svc-list">
       <div class="svc" id="svc-llm"><span class="sdot"></span><span class="sname">llama :8080</span></div>
       <div class="svc" id="svc-comfyui"><span class="sdot"></span><span class="sname">ComfyUI :8188</span></div>
@@ -128,11 +222,14 @@
   </aside>
   <div class="mainwrap">
     <div class="topbar">
-      <div><h2>Creator</h2><div class="crumb">Novel chapter → YouTube episode</div></div>
+      <div><h2 id="topbar-title">Create</h2><div class="crumb" id="topbar-crumb">Novel chapter → YouTube episode</div></div>
       <div class="sp"></div>
+      <button type="button" id="cmdk-trigger" class="cmdk-trigger" title="Jump to a view or action (Ctrl+K)"><span class="cmdk-label">Jump to…</span><kbd>Ctrl K</kbd></button>
       <a class="dlbtn small" href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener">Open Studio dashboard</a>
     </div>
 <main>
+  <section class="view" data-view="create" tabindex="-1">
+  <div class="create-grid">
   <div>
     <section class="panel" id="panel-create">
       <h2>Episode</h2>
@@ -140,14 +237,25 @@
       <p id="novel-style" class="dim"></p>
       <button id="approve-rights-btn" class="small">Approve rights</button>
       <label for="chapter">Chapter</label><select id="chapter"></select>
-      <label for="end-chapter">Through chapter (optional — batch)</label>
-      <input type="text" id="end-chapter" inputmode="numeric" placeholder="same chapter">
       <label for="quality">Quality</label>
-      <select id="quality"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
+      <div class="seg" role="group" aria-label="Quality">
+        <button type="button" class="seg-btn on" data-seg-for="quality" data-seg-val="fast" aria-pressed="true">Fast</button>
+        <button type="button" class="seg-btn" data-seg-for="quality" data-seg-val="final" aria-pressed="false">Final</button>
+      </div>
+      <p class="hint">Fast = draft clips · Final = full quality</p>
+      <select id="quality" class="hidden" aria-hidden="true" tabindex="-1"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
       <label for="platform">Platform</label>
       <select id="platform"><option value="youtube">YouTube (16:9)</option><option value="landscape">Landscape</option><option value="tiktok">Vertical 9:16 (TikTok/Reels/Shorts)</option></select>
       <label for="ov-subtitles">Captions</label>
-      <select id="ov-subtitles"><option value="1">Burned in</option><option value="0">Sidecar .srt only</option></select>
+      <div class="seg" role="group" aria-label="Captions">
+        <button type="button" class="seg-btn on" data-seg-for="ov-subtitles" data-seg-val="1" aria-pressed="true">Burned in</button>
+        <button type="button" class="seg-btn" data-seg-for="ov-subtitles" data-seg-val="0" aria-pressed="false">Sidecar .srt only</button>
+      </div>
+      <select id="ov-subtitles" class="hidden" aria-hidden="true" tabindex="-1"><option value="1">Burned in</option><option value="0">Sidecar .srt only</option></select>
+      <details class="advanced">
+        <summary>Advanced options</summary>
+      <label for="end-chapter">Through chapter (optional — batch)</label>
+      <input type="text" id="end-chapter" inputmode="numeric" placeholder="same chapter">
       <label for="ov-voice-speed">Voice speed</label>
       <select id="ov-voice-speed"><option value="">Settings default</option><option value="0.9">0.9×</option><option value="1">1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select>
       <label for="ov-animation-style">Animation style (this render)</label>
@@ -157,10 +265,11 @@
       <details style="margin-top:10px">
         <summary class="dim" style="cursor:pointer">Add a chapter (paste or file)</summary>
         <label for="import-text">Chapter text</label>
-        <textarea id="import-text" rows="4" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:9px;color:var(--txt);padding:9px" placeholder="Paste chapter text…"></textarea>
+        <textarea id="import-text" rows="4" placeholder="Paste chapter text…"></textarea>
         <input type="file" id="import-file" accept=".txt,.md,text/plain" style="margin-top:6px;color:var(--dim);font-size:12px">
         <button id="import-btn" class="small" style="margin-top:8px">Import chapter</button>
         <p id="import-msg" class="dim"></p>
+      </details>
       </details>
       <div class="row" style="margin-top:10px">
         <input type="text" id="new-novel-title" placeholder="New novel title" aria-label="New novel title">
@@ -176,10 +285,61 @@
       </div>
       <label for="preset">Preset (novel + quality)</label><select id="preset"><option value="">— none —</option></select>
       <p id="preset-error" class="err"></p>
+    </section>
+  </div>
+  <div>
+    <section class="panel render-card">
+      <h2>Render</h2>
       <button id="generate" class="primary">Generate episode</button>
       <button id="resume" class="hidden" style="width:100%;margin-top:8px">Resume interrupted render</button>
       <button id="cancel" class="hidden" style="width:100%;margin-top:8px">Stop rendering</button>
+      <div id="job-line" class="dim">No job yet — pick a novel and chapter, then Generate.</div>
+      <div class="barrow"><div class="bar" id="bar" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="bar-fill"></div></div><span id="bar-pct" class="mono">0%</span></div>
+      <div id="job-detail" class="dim"></div>
+      <p id="job-error" class="err"></p>
+      <pre id="log" class="log">Log will appear here while rendering…</pre>
+      <video id="player" class="hidden" controls></video>
+      <div class="row" style="margin-top:10px">
+        <a id="dl-video" class="hidden dlbtn" href="#">Download video</a>
+        <a id="dl-kit" class="hidden dlbtn" href="#">Download publish kit (.zip)</a>
+        <button id="publish-btn" class="hidden">Publish…</button>
+      </div>
     </section>
+  </div>
+  </div>
+  </section>
+  <section class="view" data-view="storyboard" tabindex="-1"><div class="view-narrow">
+    <section class="panel" id="panel-storyboard">
+      <h2>Storyboard <span id="sb-title" class="dim"></span><span class="sp"></span><a id="sb-board" class="dlbtn small ghost hidden" href="#" target="_blank" rel="noopener">Contact sheet</a><button id="sb-refresh" class="small">Refresh</button></h2>
+      <p id="sb-note" class="dim">Pick a novel and chapter to see its scenes and stills.</p>
+      <div id="sb-grid"></div>
+    </section>
+  </div>
+  </section>
+  <section class="view" data-view="history" tabindex="-1"><div class="view-narrow">
+    <section class="panel" id="panel-history">
+      <h2>Job history<span class="sp"></span><button id="cancel-all" class="small">Cancel all</button></h2>
+      <div class="tablewrap"><table><thead><tr><th>Job</th><th>Novel</th><th>Ch</th><th>Status</th><th>Stage</th><th>Time</th><th></th></tr></thead>
+      <tbody id="jobs"></tbody></table></div>
+    </section>
+    <section class="panel">
+      <h2>Finished episodes</h2>
+      <div class="tablewrap"><table><thead><tr><th>Episode</th><th>Chapter</th><th>Date</th><th>Size</th><th></th></tr></thead>
+      <tbody id="outputs"></tbody></table></div>
+    </section>
+  </div>
+  </section>
+  <section class="view" data-view="studio" tabindex="-1">
+    <section class="panel" id="panel-dashboard">
+      <h2>Studio dashboard <a href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener" class="dim">open full-screen</a></h2>
+      <p class="dim">The full pipeline dashboard (workbench, settings, readiness, tuning) runs on :8000 and is supervised by this app. If the frame is blank, press Start services in the Connect models view.</p>
+      <div class="dash-window">
+        <div class="dash-chrome"><span class="dash-addr">127.0.0.1:8000/v3 — Studio</span></div>
+        <iframe id="dash-frame" title="Studio dashboard" src="http://127.0.0.1:8000/v3/"></iframe>
+      </div>
+    </section>
+  </section>
+  <section class="view" data-view="connect" tabindex="-1"><div class="connect-grid">
     <section class="panel" id="panel-connect">
       <h2>Connect models</h2>
       <p id="su-status" class="dim">First run? Detect your installed llama.cpp / ComfyUI, apply, then start the services.</p>
@@ -225,49 +385,17 @@
       </div>
       <p id="voice-status" class="dim">Prepare transcribes + trims the clip; Install swaps it in only if it validates — your current voice keeps serving otherwise.</p>
     </section>
-  </div>
-  <div>
-    <section class="panel">
-      <h2>Render</h2>
-      <div id="job-line" class="dim">No job yet — pick a novel and chapter, then Generate.</div>
-      <div class="bar" id="bar" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="bar-fill"></div></div>
-      <div id="job-detail" class="dim"></div>
-      <p id="job-error" class="err"></p>
-      <pre id="log" class="log">Log will appear here while rendering…</pre>
-      <video id="player" class="hidden" controls></video>
-      <div class="row" style="margin-top:10px">
-        <a id="dl-video" class="hidden dlbtn" href="#">Download video</a>
-        <a id="dl-kit" class="hidden dlbtn" href="#">Download publish kit (.zip)</a>
-        <button id="publish-btn" class="hidden">Publish…</button>
-      </div>
-    </section>
-    <section class="panel" id="panel-storyboard">
-      <h2>Storyboard <span id="sb-title" class="dim"></span><span class="sp"></span><a id="sb-board" class="dlbtn small hidden" href="#" target="_blank" rel="noopener">Contact sheet</a><button id="sb-refresh" class="small">Refresh</button></h2>
-      <p id="sb-note" class="dim">Pick a novel and chapter to see its scenes and stills.</p>
-      <div id="sb-grid"></div>
-    </section>
-    <section class="panel" id="panel-history">
-      <h2>Job history<span class="sp"></span><button id="cancel-all" class="small">Cancel all</button></h2>
-      <table><thead><tr><th>Job</th><th>Novel</th><th>Ch</th><th>Status</th><th>Stage</th><th>Time</th><th></th></tr></thead>
-      <tbody id="jobs"></tbody></table>
-    </section>
-    <section class="panel">
-      <h2>Finished episodes</h2>
-      <table><thead><tr><th>Episode</th><th>Chapter</th><th>Size</th><th></th></tr></thead>
-      <tbody id="outputs"></tbody></table>
-    </section>
-    <section class="panel" id="panel-dashboard">
-      <h2>Studio dashboard <a href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener" class="dim">open full-screen</a></h2>
-      <p class="dim">The full pipeline dashboard (workbench, settings, readiness, tuning) runs on :8000 and is supervised by this app. If the frame is blank, press Start services above.</p>
-      <div class="dash-window">
-        <div class="dash-chrome"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="dash-addr">127.0.0.1:8000/v3 — Studio</span></div>
-        <iframe id="dash-frame" title="Studio dashboard" src="http://127.0.0.1:8000/v3/"></iframe>
-      </div>
-    </section>
-  </div>
+  </div></section>
 </main>
   </div>
 </div>
+<div id="cmdk" class="hidden" role="dialog" aria-modal="true" aria-label="Command palette">
+  <div class="cmdk-panel">
+    <input type="text" id="cmdk-input" placeholder="Jump to…" aria-label="Command search" autocomplete="off">
+    <div id="cmdk-list" role="listbox" aria-label="Commands"></div>
+  </div>
+</div>
+<div id="toasts" aria-live="polite"></div>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -292,12 +420,129 @@ function svcPill(key, label, ok, detail) {
   el.setAttribute("aria-label", (nm ? nm.textContent : label));
   el.title = detail || "";
 }
-// Sidebar nav: active state follows clicks (sections scroll into view).
-document.querySelectorAll(".nav a").forEach(a => a.addEventListener("click", () => {
-  document.querySelectorAll(".nav a").forEach(x => x.classList.toggle("active", x === a));
+function toast(msg, kind) {
+  const box = $("toasts"); if (!box || !msg) return;
+  const el = document.createElement("div");
+  el.className = "toast" + (kind ? " " + kind : "");
+  el.setAttribute("role", kind === "err" ? "alert" : "status");
+  const span = document.createElement("span"); span.textContent = msg; el.appendChild(span);
+  const b = document.createElement("button"); b.type = "button"; b.className = "toast-x";
+  b.textContent = "×"; b.setAttribute("aria-label", "Dismiss");
+  b.onclick = () => el.remove(); el.appendChild(b);
+  box.appendChild(el);
+  setTimeout(() => el.remove(), kind === "err" ? 7000 : 5000);
+}
+// Segmented controls drive the hidden selects (keeps the .value contract everywhere).
+function syncSegs() {
+  document.querySelectorAll("[data-seg-for]").forEach(btn => {
+    const sel = $(btn.dataset.segFor);
+    const on = !!sel && sel.value === btn.dataset.segVal;
+    btn.classList.toggle("on", on); btn.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+}
+document.querySelectorAll("[data-seg-for]").forEach(btn => btn.onclick = () => {
+  const sel = $(btn.dataset.segFor); if (!sel) return;
+  sel.value = btn.dataset.segVal; syncSegs();
+  sel.dispatchEvent(new Event("change", { bubbles: true }));
+});
+// True multi-view routing: views toggle via [hidden]; nothing unmounts, polling keeps running.
+const VIEWS = ["create", "storyboard", "history", "studio", "connect"];
+const LEGACY = { "#panel-create": "create", "#panel-storyboard": "storyboard", "#panel-history": "history",
+                 "#panel-dashboard": "studio", "#panel-connect": "connect" };
+const VIEW_TITLES = {
+  create: ["Create", "Novel chapter → YouTube episode"],
+  storyboard: ["Storyboard", "Scenes and stills"],
+  history: ["History", "Jobs and finished episodes"],
+  studio: ["Studio dashboard", "Pipeline dashboard (:8000)"],
+  connect: ["Connect models", "Services, voice and first-run setup"],
+};
+function viewFromHash(h) {
+  if (!h) return "create";
+  if (LEGACY[h]) return LEGACY[h];
+  const n = (h.startsWith("#/") ? h.slice(2) : h.replace(/^#panel-/, "")).split("/")[0];
+  return VIEWS.includes(n) ? n : "create";
+}
+function showView(name, focus) {
+  if (!VIEWS.includes(name)) name = "create";
+  document.querySelectorAll("[data-view].view").forEach(v => { v.hidden = v.dataset.view !== name; });
+  document.querySelectorAll(".nav a[data-view]").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  const t = VIEW_TITLES[name];
+  if ($("topbar-title")) $("topbar-title").textContent = t[0];
+  if ($("topbar-crumb")) $("topbar-crumb").textContent = t[1];
+  try { if (location.hash !== "#/" + name) history.replaceState(null, "", "#/" + name); } catch (e) {}
+  window.scrollTo(0, 0);
+  if (focus) { const v = document.querySelector(`[data-view="${name}"].view`); if (v) try { v.focus({ preventScroll: true }); } catch (e) { v.focus(); } }
+}
+document.querySelectorAll(".nav a[data-view]").forEach(a => a.addEventListener("click", e => {
+  e.preventDefault(); showView(a.dataset.view, true);
 }));
-{ const h0 = location.hash && document.querySelector(".nav a[href='" + location.hash + "']");
-  if (h0) document.querySelectorAll(".nav a").forEach(x => x.classList.toggle("active", x === h0)); }
+window.addEventListener("hashchange", () => showView(viewFromHash(location.hash), false));
+showView(viewFromHash(location.hash), false);
+// Command palette (Ctrl/Cmd+K).
+const COMMANDS = [
+  { label: "Go to Create", hint: "1", run: () => showView("create", true) },
+  { label: "Go to Storyboard", hint: "2", run: () => showView("storyboard", true) },
+  { label: "Go to History", hint: "3", run: () => showView("history", true) },
+  { label: "Go to Studio dashboard", hint: "4", run: () => showView("studio", true) },
+  { label: "Go to Connect models", hint: "5", run: () => showView("connect", true) },
+  { label: "Generate episode", run: () => { showView("create", true); $("generate").focus(); } },
+  { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
+  { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },
+  { label: "Start services", hint: "5", run: () => { showView("connect", true); const b = $("su-start"); if (b) b.focus(); } },
+  { label: "Open Studio dashboard", hint: "4", run: () => showView("studio", true) },
+  { label: "Play voice preview", run: () => { showView("connect", false); const b = $("preview-btn"); if (b) b.click(); } },
+];
+let cmdkIdx = 0, cmdkFiltered = COMMANDS, cmdkReturn = null;
+function renderCmdk(q) {
+  cmdkFiltered = COMMANDS.filter(c => c.label.toLowerCase().includes((q || "").toLowerCase().trim()));
+  if (cmdkIdx >= cmdkFiltered.length) cmdkIdx = 0;
+  $("cmdk-list").innerHTML = cmdkFiltered.length
+    ? cmdkFiltered.map((c, i) => `<button type="button" class="cmdk-row ${i === cmdkIdx ? "sel" : ""}" data-i="${i}" role="option" aria-selected="${i === cmdkIdx}">${esc(c.label)}${c.hint ? `<kbd>${c.hint}</kbd>` : ""}</button>`).join("")
+    : '<div class="cmdk-empty">No matching commands</div>';
+}
+function closePalette() {
+  $("cmdk").classList.add("hidden");
+  const t = (cmdkReturn && typeof cmdkReturn.focus === "function") ? cmdkReturn : $("cmdk-trigger");
+  if (t) t.focus();
+  cmdkReturn = null;
+}
+function openPalette() {
+  cmdkReturn = document.activeElement;
+  $("cmdk").classList.remove("hidden");
+  $("cmdk-input").value = ""; cmdkIdx = 0; renderCmdk(""); $("cmdk-input").focus();
+}
+function runCmdk(i) {
+  const c = cmdkFiltered[i]; if (!c) return;
+  closePalette(); c.run();
+}
+$("cmdk-input").addEventListener("input", e => { cmdkIdx = 0; renderCmdk(e.target.value); });
+$("cmdk-list").addEventListener("click", e => {
+  const row = e.target.closest("[data-i]"); if (row) runCmdk(+row.dataset.i);
+});
+$("cmdk").addEventListener("click", e => { if (e.target === $("cmdk")) closePalette(); });
+if ($("cmdk-trigger")) $("cmdk-trigger").onclick = () => {
+  $("cmdk").classList.contains("hidden") ? openPalette() : closePalette();
+};
+document.addEventListener("keydown", e => {
+  const paletteOpen = !$("cmdk").classList.contains("hidden");
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    e.preventDefault(); paletteOpen ? closePalette() : openPalette(); return;
+  }
+  if (paletteOpen) {
+    if (e.key === "Escape") { e.preventDefault(); closePalette(); }
+    else if (e.key === "ArrowDown") { e.preventDefault(); if (cmdkFiltered.length) { cmdkIdx = (cmdkIdx + 1) % cmdkFiltered.length; renderCmdk($("cmdk-input").value); } }
+    else if (e.key === "ArrowUp") { e.preventDefault(); if (cmdkFiltered.length) { cmdkIdx = (cmdkIdx - 1 + cmdkFiltered.length) % cmdkFiltered.length; renderCmdk($("cmdk-input").value); } }
+    else if (e.key === "Enter") { e.preventDefault(); runCmdk(cmdkIdx); }
+    return;
+  }
+  if (e.key === "Escape") {
+    document.querySelectorAll(".sbedit:not(.hidden)").forEach(f => f.classList.add("hidden"));
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const t = e.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+  if (e.key >= "1" && e.key <= "5") showView(VIEWS[+e.key - 1], true);
+});
 async function refreshHealth() {
   try {
     const h = await (await fetch("/api/health")).json();
@@ -305,7 +550,7 @@ async function refreshHealth() {
     svcPill("comfyui", "ComfyUI :8188", h.comfyui.ok, h.comfyui.detail);
     svcPill("tts", "TTS :5003", h.tts.ok, h.tts.detail);
     svcPill("ffmpeg", "ffmpeg", h.ffmpeg.ok, h.ffmpeg.detail);
-    if (h.quality && !qualityTouched) $("quality").value = h.quality;
+    if (h.quality && !qualityTouched) { $("quality").value = h.quality; syncSegs(); }
   } catch (e) { /* server down: pills stay neutral */ }
 }
 function fillChapters(novelId) {
@@ -338,6 +583,7 @@ async function refreshStoryboard() {
     note.textContent = "Pick a novel and chapter to see its scenes and stills.";
     return;
   }
+  grid.innerHTML = '<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
   try {
     const r = await fetch(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/scenes`);
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
@@ -349,17 +595,17 @@ async function refreshStoryboard() {
     grid.innerHTML = data.scenes.map(s => {
       const dots = [["still", s.has_still], ["clip", s.has_clip], ["voice", s.has_voice]]
         .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("")
-        + (s.no_face ? `<span class="dot">no-face</span>` : "");
+        + (s.no_face ? `<span class="dot warn">no-face</span>` : "");
       const img = s.still
         ? `<img alt="" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
         : `<div class="nophoto"></div>`;
       return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
         `<div class="body"><div class="line">${esc(s.line)}</div>` +
         `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.grip ? " · grip " + esc(String(s.grip)) : ""}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
-        `<div style="margin-top:4px">${dots}<button class="small" data-redo="${esc(s.scene)}">Redo scene</button> <button class="small" data-edit="${esc(s.scene)}">Edit</button></div>` +
+        `<div style="margin-top:4px">${dots}<button class="small btn-solid" data-redo="${esc(s.scene)}">Redo scene</button> <button class="small btn-ghost" data-edit="${esc(s.scene)}">Edit</button></div>` +
         `<div class="sbedit hidden" data-for="${esc(s.scene)}" style="margin-top:8px">` +
-        `<textarea rows="3" class="sb-text" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:9px;color:var(--txt);padding:9px" aria-label="Scene line">${esc(s.full_text || s.line)}</textarea>` +
-        `<div class="row" style="margin-top:6px"><input type="text" class="sb-shot" value="${esc(s.shot)}" aria-label="Shot size"><input type="text" class="sb-mood" value="${esc(s.mood)}" aria-label="Mood"><button class="small" data-save="${esc(s.scene)}">Save</button></div></div></div>`;
+        `<textarea rows="3" class="sb-text" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:8px;color:var(--txt);padding:9px" aria-label="Scene line">${esc(s.full_text || s.line)}</textarea>` +
+        `<div class="row" style="margin-top:6px"><input type="text" class="sb-shot" value="${esc(s.shot)}" aria-label="Shot size"><input type="text" class="sb-mood" value="${esc(s.mood)}" aria-label="Mood"><button class="small" data-save="${esc(s.scene)}">Save</button></div></div></div></div>`;
     }).join("");
     grid.querySelectorAll("[data-redo]").forEach(btn => btn.onclick = async () => {
       grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = true);
@@ -402,10 +648,12 @@ async function refreshStoryboard() {
           { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ fields }) });
         if (gen !== sbGen) return;
         note.textContent = `Scene ${btn.dataset.save} saved — redo it to regenerate still/clip/voice.`;
+        toast(`Scene ${btn.dataset.save} saved.`, "ok");
         refreshStoryboard();
       } catch (e) {
         if (gen !== sbGen) return;
         note.textContent = "Edit failed: " + e.message;
+        toast("Scene save failed: " + e.message, "err");
         btn.disabled = false;
       }
     });
@@ -418,18 +666,26 @@ async function refreshJobs() {
   try {
     const jobs = await (await fetch("/api/jobs")).json();
     jobsById = Object.fromEntries(jobs.map(j => [j.id, j]));
+    const qs = $("queue-summary");
+    if (qs) {
+      const doneN = jobs.filter(j => j.status === "completed").length;
+      const runN = jobs.filter(j => ["queued", "running"].includes(j.status)).length;
+      qs.innerHTML = jobs.length
+        ? `<b>${doneN} done</b> · ${runN} running<br>last: ch${esc(jobs[0].chapter)} · ${esc(jobs[0].status)} · ${fmtDur(jobs[0])}`
+        : "No renders yet";
+    }
     $("jobs").innerHTML = jobs.map(j =>
-      `<tr><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}${j.kind === "continue" ? " (resume)" : ""}${j.platform && j.platform !== "youtube" ? " · " + esc(j.platform) : ""}</td>` +
+      `<tr${j.id === watchId ? ' class="watched"' : ""}><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}${j.kind === "continue" ? " (resume)" : ""}${j.platform && j.platform !== "youtube" ? " · " + esc(j.platform) : ""}</td>` +
       `<td>${esc(j.status)}</td><td>${esc(j.stage || "")}</td><td>${fmtDur(j)}</td>` +
       `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
-      || '<tr><td colspan="7" class="dim">No jobs yet.</td></tr>';
+      || '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs yet. <button type="button" class="small" onclick="showView(\'create\',true)">Generate your first episode</button></td></tr>';
     document.querySelectorAll("[data-job]").forEach(el => el.onclick = () => watchJob(el.dataset.job));
     document.querySelectorAll("[data-play]").forEach(el => el.onclick = () => watchJob(el.dataset.play));
     document.querySelectorAll("[data-use]").forEach(el => el.onclick = () => {
       const j = jobsById[el.dataset.use]; if (!j) return;
       $("novel").value = j.novel; fillChapters(j.novel);
       $("chapter").value = String(j.chapter);
-      if (j.quality) { $("quality").value = j.quality; qualityTouched = true; }
+      if (j.quality) { $("quality").value = j.quality; qualityTouched = true; syncSegs(); }
       if (j.platform) $("platform").value =
         ["vertical", "reels", "shorts"].includes(j.platform) ? "tiktok" : j.platform;
       refreshStoryboard();
@@ -440,10 +696,14 @@ async function refreshJobs() {
 async function refreshOutputs() {
   try {
     const outs = await (await fetch("/api/outputs")).json();
-    $("outputs").innerHTML = outs.map(o =>
-      `<tr><td>${esc(o.title)}</td><td>${o.chapter}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
-      `<td><a class="dlbtn small" style="display:inline-block" href="/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}">Download</a></td></tr>`).join("")
-      || '<tr><td colspan="4" class="dim">No finished episodes on disk yet.</td></tr>';
+    $("outputs").innerHTML = outs.map(o => {
+      const url = `/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}`;
+      const date = o.mtime ? new Date(o.mtime * 1000).toISOString().slice(0, 10) : "—";
+      return `<tr><td>${esc(o.title)}${o.platform && o.platform !== "youtube" ? " · " + esc(o.platform) : ""}</td><td>${o.chapter}</td><td>${date}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
+        `<td><a class="dlbtn small" style="display:inline-block" href="${url}" target="_blank" rel="noopener">Watch</a> ` +
+        `<a class="dlbtn small" style="display:inline-block" href="${url}">Download</a></td></tr>`;
+    }).join("")
+      || '<tr><td colspan="5" class="dim">No finished episodes on disk yet.</td></tr>';
   } catch (e) {}
 }
 function showJob(j) {
@@ -451,6 +711,7 @@ function showJob(j) {
   const pct = j.progress ?? 0;
   $("bar-fill").style.width = pct + "%";
   $("bar").setAttribute("aria-valuenow", pct);
+  if ($("bar-pct")) $("bar-pct").textContent = pct + "%";
   const busy0 = ["queued", "running"].includes(j.status);
   $("job-line").textContent = `${j.novel} · chapter ${j.chapter} · ${j.status}` +
     (j.platform && j.platform !== "youtube" ? ` · ${j.platform}` : "") +
@@ -488,6 +749,10 @@ function showJob(j) {
 }
 function watchJob(id, note) {
   watchId = id; batchNote = note || "";
+  document.querySelectorAll("#jobs tr").forEach(tr => {
+    const b = tr.querySelector("[data-job]");
+    tr.classList.toggle("watched", !!b && b.dataset.job === id);
+  });
   clearInterval(pollTimer);
   const tick = async () => {
     if (watchId !== id) return;
@@ -496,7 +761,12 @@ function watchJob(id, note) {
       if (!r.ok) return;  // transient 404/500: keep polling, don't paint a detail-body as a job
       const j = await r.json();
       if (watchId !== id) return;  // switched jobs while this fetch was in flight
-      if (!showJob(j)) { clearInterval(pollTimer); refreshJobs(); refreshOutputs(); refreshStoryboard(); }
+      if (!showJob(j)) {
+        clearInterval(pollTimer);
+        if (j.status === "completed") toast("Episode ready — chapter " + j.chapter + " rendered.", "ok");
+        else if (j.status === "failed") toast("Render failed: " + (j.error || "see log"), "err");
+        refreshJobs(); refreshOutputs(); refreshStoryboard();
+      }
     } catch (e) {}
   };
   tick(); pollTimer = setInterval(tick, 3000);
@@ -532,7 +802,8 @@ async function refreshCosts(j) {
 $("generate").onclick = async () => {
   $("job-error").textContent = "";
   if (!$("novel").value || !$("chapter").value) {
-    $("job-error").textContent = "Pick a novel with chapters first."; return;
+    $("job-error").textContent = "Pick a novel with chapters first.";
+    toast("Pick a novel with chapters first.", "err"); return;
   }
   $("generate").disabled = true;  // synchronously: a double-click must not queue two jobs
   try {
@@ -542,6 +813,7 @@ $("generate").onclick = async () => {
       const end = parseInt(endRaw, 10);
       if (!/^\d+$/.test(endRaw) || end < body.chapter) {  // "3abc"/"2.9" must not parse as 3/2
         $("job-error").textContent = "Through chapter must be a chapter number ≥ the start chapter.";
+        toast("Through chapter must be a chapter number ≥ the start chapter.", "err");
         $("generate").disabled = !$("chapter").value; return;
       }
       body.end_chapter = end;
@@ -550,14 +822,17 @@ $("generate").onclick = async () => {
     const data = await r.json();
     const n = (data.jobs || []).length;
     watchJob(data.job_id, n > 1 ? ` · batch of ${n} queued` : ""); refreshJobs();
+    toast(n > 1 ? `Batch of ${n} episodes queued.` : "Episode started — rendering.", "ok");
   } catch (e) {
     $("job-error").textContent = e.message;
+    toast("Generate failed: " + e.message, "err");
     $("generate").disabled = !$("chapter").value;
   }
 };
 $("cancel").onclick = async () => {
   if (!currentJob) return;
   await api(`/api/jobs/${currentJob.id}/cancel`, { method: "POST" }).catch(() => {});
+  toast("Stop requested — render cancelled.");
   watchJob(currentJob.id, batchNote);  // cancelling job 1 of a batch keeps the batch note
 };
 $("resume").onclick = async () => {
@@ -571,14 +846,15 @@ $("resume").onclick = async () => {
         overrides: collectOverrides() }) });
     const data = await r.json();
     watchJob(data.job_id); refreshJobs();
-  } catch (e) { $("job-error").textContent = e.message; }
+    toast("Resume started — rendering.", "ok");
+  } catch (e) { $("job-error").textContent = e.message; toast("Resume failed: " + e.message, "err"); }
 };
 $("cancel-all").onclick = async () => {
   try {
     await api("/api/jobs/cancel-all", { method: "POST" });
-    refreshJobs();
+    refreshJobs(); toast("All queued jobs cancelled.");
     if (currentJob) watchJob(currentJob.id, batchNote);
-  } catch (e) { $("job-error").textContent = e.message; }
+  } catch (e) { $("job-error").textContent = e.message; toast("Cancel all failed: " + e.message, "err"); }
 };
 $("new-novel-btn").onclick = async () => {
   const title = $("new-novel-title").value.trim();
@@ -602,8 +878,9 @@ $("su-resolve").onclick = async () => {
     const r = await api("/api/issues/resolve-native", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: "{}" });
     const d = await r.json().catch(() => ({}));
+    $("su-msg").className = "okmsg";
     $("su-msg").textContent = `Cleared ${d.cleared ?? 0} blocking issue(s) natively (works even if the dashboard is down).`;
-  } catch (e) { $("su-msg").textContent = e.message; }
+  } catch (e) { $("su-msg").className = "err"; $("su-msg").textContent = e.message; }
 };
 async function refreshSettings() {
   try {
@@ -617,6 +894,7 @@ async function refreshSettings() {
     if (v.subtitles !== undefined) bits.push("subtitles " + v.subtitles);
     if (v.voice_speed !== undefined) bits.push("voice " + v.voice_speed + "x");
     if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
+    syncSegs();
     if (v.animation_style) $("ov-animation-style").value = v.animation_style;
     if (v.music_track) loadMusicTracks(v.music_track);
     $("settings-summary").textContent = "Settings (live from dashboard): " + (bits.join(" · ") || "—");
@@ -679,14 +957,16 @@ $("su-apply").onclick = async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(fields) });
     const data = await r.json();
+    $("su-msg").className = data.warnings && data.warnings.length ? "err" : "okmsg";
     $("su-msg").textContent = "Settings applied." +
       (data.warnings && data.warnings.length ? " Warnings: " + data.warnings.join("; ") : "");
     setupDetect();
-  } catch (e) { $("su-msg").textContent = e.message; }
+  } catch (e) { $("su-msg").className = "err"; $("su-msg").textContent = e.message; }
   finally { btn.disabled = false; }
 };
 $("su-start").onclick = async () => {
   const btn = $("su-start"); if (btn.disabled) return; btn.disabled = true;
+  $("su-msg").className = "dim";
   $("su-msg").textContent = "Starting services… (models take 1–4 minutes to load)";
   try {
     const r = await api("/api/services/start", { method: "POST",
@@ -697,9 +977,10 @@ $("su-start").onclick = async () => {
     if (d.started && d.started.length) bits.push("started: " + d.started.join(", "));
     if (d.skipped && d.skipped.length) bits.push("already up: " + d.skipped.map(s => s.service).join(", "));
     if (d.errors && d.errors.length) bits.push("errors: " + d.errors.map(s => s.service + " — " + s.error).join("; "));
+    $("su-msg").className = d.errors && d.errors.length ? "err" : "okmsg";
     $("su-msg").textContent = bits.join(" · ") || "Nothing to start.";
     setTimeout(() => { refreshHealth(); refreshSettings(); }, 5000);
-  } catch (e) { $("su-msg").textContent = e.message; }
+  } catch (e) { $("su-msg").className = "err"; $("su-msg").textContent = e.message; }
   finally { btn.disabled = false; }
 };
 $("quality").onchange = () => qualityTouched = true;
@@ -735,7 +1016,7 @@ $("preset").onchange = e => {
   const p = loadPresets()[e.target.value];
   if (!p || typeof p !== "object") return;
   $("novel").value = p.novel; fillChapters(p.novel);
-  if (["fast", "final"].includes(p.quality)) { $("quality").value = p.quality; qualityTouched = true; }
+  if (["fast", "final"].includes(p.quality)) { $("quality").value = p.quality; qualityTouched = true; syncSegs(); }
 };
 
 // Chapter import (native), rights approval, publishing, voice change, update check.
@@ -753,11 +1034,12 @@ $("import-btn").onclick = async () => {
           filename: $("import-file").files[0]?.name || null }) });
     const d = await r.json();
     msg.textContent = `Imported as chapter ${d.chapter} (${d.filename}).`;
+    toast(`Imported as chapter ${d.chapter}.`, "ok");
     novels = await (await fetch("/api/novels")).json();
     fillChapters($("novel").value);
     $("chapter").value = String(d.chapter);
     refreshStoryboard();
-  } catch (e) { msg.textContent = e.message; }
+  } catch (e) { msg.textContent = e.message; toast("Import failed: " + e.message, "err"); }
 };
 $("approve-rights-btn").onclick = async () => {
   const msg = $("novel-msg"); msg.textContent = "";
@@ -782,7 +1064,8 @@ $("publish-btn").onclick = async () => {
     const ok = Object.entries(d.results || {}).filter(([, v]) => v && v.ok).map(([k]) => k);
     $("job-detail").textContent = ok.length ? "Published to: " + ok.join(", ")
       : "Publish finished with no successes — see log tail." + (d.log_tail || []).slice(-3).join(" ");
-  } catch (e) { $("job-detail").textContent = "Publish failed: " + e.message; }
+    toast(ok.length ? "Published to: " + ok.join(", ") : "Publish finished with no successes.", ok.length ? "ok" : "err");
+  } catch (e) { $("job-detail").textContent = "Publish failed: " + e.message; toast("Publish failed: " + e.message, "err"); }
   finally { $("publish-btn").disabled = false; }
 };
 let voiceWorkId = null;
@@ -812,7 +1095,8 @@ $("voice-prep-btn").onclick = async () => {
     st.textContent = "Candidate ready: " + (done.result?.transcript || "(no transcript parsed)") +
       " — Install swaps it in as the narrator voice.";
     $("voice-install-btn").classList.remove("hidden");
-  } catch (e) { st.textContent = e.message; }
+    toast("Voice candidate ready — check the transcript, then Install.", "ok");
+  } catch (e) { st.textContent = e.message; toast("Voice prep failed: " + e.message, "err"); }
   finally { $("voice-prep-btn").disabled = false; }
 };
 $("voice-install-btn").onclick = async () => {
@@ -831,7 +1115,8 @@ $("voice-install-btn").onclick = async () => {
         (res.restored ? " (previous ref restored on validation failure)" : "")
       : "Install did not validate: " + (res.reason || "unknown") + (res.restored ? " — previous voice restored." : "");
     if (res.ready) $("voice-install-btn").classList.add("hidden");
-  } catch (e) { st.textContent = e.message; }
+    toast(res.ready ? "Narrator voice installed." : "Install did not validate — previous voice kept.", res.ready ? "ok" : "err");
+  } catch (e) { st.textContent = e.message; toast("Voice install failed: " + e.message, "err"); }
   finally { $("voice-install-btn").disabled = false; }
 };
 async function loadMusicTracks(preselect) {
@@ -851,6 +1136,7 @@ async function primeOverridesFromSettings() {
     if (!r.ok) return;
     const v = (await r.json()).values || {};
     if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
+    syncSegs();
     if (v.animation_style) $("ov-animation-style").value = v.animation_style;
     loadMusicTracks(v.music_track || "");
   } catch (e) {}
