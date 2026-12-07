@@ -61,7 +61,11 @@ def novels_module():
         spec.loader.exec_module(mod)
         _novels_mod = mod
     except Exception:
-        class _Shim:  # minimal stand-in, same call shapes
+        class _Shim:  # minimal stand-in, same call shapes as pipeline.novels
+            @staticmethod
+            def novels_dir(root=None):
+                return (Path(root) if root else ROOT) / "novels"
+
             @staticmethod
             def list_novels(root=None):
                 base = Path(root) if root else ROOT
@@ -69,6 +73,26 @@ def novels_module():
                 sw = base / "novels" / "Sinner's World"
                 if sw.is_dir():
                     out.append(_Novel("sinners_world", "Sinner's World", sw))
+                elif (base / "chapters").is_dir() or (base / "novel.json").is_file():
+                    out.append(_Novel("sinners_world", "Sinner's World", base))
+                seen = {n.root.resolve() for n in out}
+                nroot = base / "novels"
+                if nroot.is_dir():
+                    for folder in sorted(p for p in nroot.iterdir() if p.is_dir()):
+                        if folder.resolve() in seen:
+                            continue
+                        if not ((folder / "novel.json").is_file()
+                                or (folder / "chapters").is_dir()):
+                            continue
+                        nid = re.sub(r"[^a-z0-9]+", "_", folder.name.lower()).strip("_") or "novel"
+                        title = folder.name
+                        try:
+                            meta = json.loads((folder / "novel.json").read_text(encoding="utf-8"))
+                            if isinstance(meta, dict) and meta.get("title"):
+                                title = str(meta["title"])
+                        except Exception:
+                            pass
+                        out.append(_Novel(nid, title, folder))
                 return out
 
             @staticmethod
@@ -77,7 +101,7 @@ def novels_module():
                     if n.id == (novel_id or "sinners_world"):
                         return n
                 return None
-        _novels_mod = _Shim()
+        return _Shim()  # not latched: retry the real module on the next call
     return _novels_mod
 
 
@@ -88,7 +112,19 @@ class _Novel:
         self.legacy = True  # server.py reads .legacy on every novel
 
     def chapter_files(self):
-        return sorted((self.root / "chapters").glob("*.[tm]*")) if (self.root / "chapters").is_dir() else []
+        d = self.root / "chapters"
+        if not d.is_dir():
+            return []
+        return sorted(list(d.glob("*.txt")) + list(d.glob("*.md")))
+
+    def chapters_dir(self):
+        return self.root / "chapters"
+
+    def images_dir(self):
+        return self.root / "images"
+
+    def voice_dir(self):
+        return self.root / "voice"
 
     def scenes_dir(self):
         return self.root / "scenes"
@@ -312,23 +348,27 @@ def _call_with_platform(fn, novel, chapter, platform):
 
 
 def snippet_command(novel, chapter, platform="youtube", preserve=False,
-                    overrides=None):
+                    overrides=None, quality=None):
     """Tracked subprocess calling produce_episode() directly -- used when a
     job carries overrides (the CLI has no override flag; produce_episode's
     own overrides snapshot/restore is the dashboard /api/start path) and
-    for continue (preserve=True). Platform rides CONFIG like the CLI."""
+    for continue (preserve=True). Platform rides CONFIG like the CLI.
+    quality (fast/final only) rides CONFIG too -- the fallback when the
+    dashboard quality applier is unreachable (pipeline server down)."""
     kw = [f"novel={str(novel)!r}"]
     if preserve:
         kw.append("preserve=True")
     if overrides:
         kw.append(f"overrides={overrides!r}")
-    code = (
+    q = f"ep.CONFIG['quality'] = {quality!r}; " if quality in ("fast", "final") else ""
+    fmt = (
         "import sys; sys.path.insert(0, %r); "
         "import episode_producer as ep; "
         "ep.CONFIG['platform'] = %r; "
-        "ep.produce_episode(%d, %s)"
-        % (str(SCRIPTS), _platform_file_suffix(platform),
-           int(chapter), ", ".join(kw)))
+        + q +
+        "ep.produce_episode(%d, %s)")
+    code = fmt % (str(SCRIPTS), _platform_file_suffix(platform),
+                  int(chapter), ", ".join(kw))
     return [sys.executable, "-c", code]
 
 
@@ -920,6 +960,20 @@ class JobStore:
                 applied = bool(self.quality_applier(cur["quality"]))
             except Exception:
                 applied = False
+            if not applied and cur.get("quality") in ("fast", "final") \
+                    and self.command_fn is default_command \
+                    and self.snippet_command_fn is snippet_command:
+                # Pipeline server unreachable: inject quality into the
+                # producer subprocess CONFIG instead of silently rendering
+                # at stale config.json quality.
+                try:
+                    cmd = self.snippet_command_fn(
+                        job["novel"], job["chapter"], platform,
+                        job.get("kind") == "continue", overrides,
+                        quality=cur["quality"])
+                    applied = True
+                except Exception:
+                    pass
             self._update(job_id, quality_applied=applied,
                          only_status=("running",))
         # Token bucket (dashboard parity): spend BEFORE Popen; a failed
@@ -949,6 +1003,16 @@ class JobStore:
                              finished_at=time.time(),
                              only_status=("cancelled",))
             return
+        _pre_out = None
+        _pre_mtime = None
+        try:
+            _pre_out = _call_with_platform(self.output_finder,
+                                           job["novel"], job["chapter"], platform)
+            if _pre_out:
+                _pre_mtime = Path(_pre_out).stat().st_mtime
+        except Exception:
+            _pre_out, _pre_mtime = None, None
+        _launched_at = time.time()
         self._update(job_id, stage="starting", progress=0,
                      only_status=("running",))
         halt = threading.Event()
@@ -1031,14 +1095,25 @@ class JobStore:
             return
         out = _call_with_platform(self.output_finder,
                                   job["novel"], job["chapter"], platform)
-        if rc == 0 and out:
+        fresh = False
+        if out:
+            try:
+                _mt = Path(out).stat().st_mtime
+                fresh = _mt >= _launched_at - 2 and (_pre_mtime is None or _mt > _pre_mtime)
+            except OSError:
+                fresh = False
+        if rc == 0 and ((out and fresh) or job.get("kind") == "continue"):
+            # Continue/resume legitimately finishes without rewriting the
+            # episode file (preserve mode); fresh renders must write a new one.
             self._update(job_id, status="completed", stage="done", progress=100,
-                         detail="", output=str(out), finished_at=time.time(),
+                         detail="", output=str(out) if out else None,
+                         finished_at=time.time(),
                          only_status=("running",))
         elif rc == 0:
-            self._update(job_id, status="completed", stage="done", progress=100,
-                         detail="", output=None,
-                         error="producer exited 0 but no episode file found",
+            self._update(job_id, status="failed",
+                         error="producer exited without writing a new episode "
+                               "(another render may hold the render lock, or "
+                               "production produced no output)",
                          finished_at=time.time(), only_status=("running",))
         else:
             self._update(job_id, status="failed", error=f"producer exit code {rc}",

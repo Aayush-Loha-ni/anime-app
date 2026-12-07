@@ -219,6 +219,21 @@ class JobLifecycleTests(AnimeAppCase):
             self.assertTrue(any(o["chapter"] == 1 and o["novel"] == "testnovel"
                                   for o in outs), outs)
 
+    def test_rc0_without_new_output_fails_not_completes(self):
+        # Producer lock-abort exits 0 without writing: an OLD episode file for
+        # the chapter must not be adopted as this job's fresh output (B1).
+        (self.novel / "videos" / "ch001_youtube.mp4").write_bytes(b"old")
+        self.store = JobStore(
+            db_path=self.tmp / "j.db",
+            command_fn=lambda n, c, p="youtube": [sys.executable, "-c", "pass"],
+            progress_file=self.progress, stop_file=self.stop_file,
+            root=self.root, log_dir=self.tmp / "logs")
+        job = self.store.create("testnovel", 1)
+        self.store.start()
+        job = self.poll_job(self.store, job["id"], timeout=30)
+        self.assertEqual(job["status"], "failed", job)
+        self.assertIn("without writing a new episode", job.get("error") or "")
+
 
 class StoreAndClientTests(AnimeAppCase):
     def test_boot_recovery_marks_running_interrupted(self):
@@ -1118,6 +1133,7 @@ class SetupTests(AnimeAppCase):
             "quality": "fast",
             "nested": {"p": "__ROOT__/videos"},
         }), encoding="utf-8")
+        (scripts / "launch_llm.py").write_text("# stub launcher\n", encoding="utf-8")
         home = self.tmp / "home"
         (home / "llama-server" / "llama-cpp").mkdir(parents=True)
         (home / "llama-server" / "llama-cpp" / "llama-server.exe").write_bytes(b"x")

@@ -245,6 +245,7 @@ class Supervisor:
         self._stop = threading.Event()
         self._thread = None
         self._last_spawn = {}
+        self._spawn_fails = {}
         # When each service's port was first seen LISTENING while unhealthy
         # (the zombie clock). A closed port resets it: time spent down does
         # not count toward "listening but never serving".
@@ -335,7 +336,7 @@ class Supervisor:
                 # dashboard is a cheap API process (watchdog recovered it
                 # mid-render too) -- both always recover.
                 continue
-            if now - self._last_spawn.get(svc, float("-inf")) < COOLDOWNS[svc]:
+            if now - self._last_spawn.get(svc, float("-inf")) < COOLDOWNS[svc] * min(self._spawn_fails.get(svc, 0) + 1, 8):
                 continue
             if svc == "comfyui":
                 # Cold scan past cooldown with nothing listening yet: a
@@ -353,9 +354,16 @@ class Supervisor:
             for svc in want:
                 self._last_spawn[svc] = now
             try:
-                self.starter_fn(want)
+                res = self.starter_fn(want) or {}
             except Exception:
-                pass
+                res = {}
+            errs = {e.get("service") for e in (res.get("errors") or [])
+                    if isinstance(e, dict)}
+            for svc in want:
+                if svc in errs:
+                    self._spawn_fails[svc] = self._spawn_fails.get(svc, 0) + 1
+                else:
+                    self._spawn_fails.pop(svc, None)
         return want
 
     def _loop(self):

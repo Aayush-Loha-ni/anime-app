@@ -545,6 +545,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         fields = {k: v for k, v in req.model_dump().items() if v is not None}
         try:
             cfg, warnings = setup_mod.apply(root=root, fields=fields)
+        except RuntimeError as e:
+            raise HTTPException(503, f"applying settings failed: {e}")
         except Exception as e:
             raise HTTPException(500, f"applying settings failed: {e}")
         return {"applied": True, "warnings": warnings,
@@ -933,6 +935,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                                encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
             raise HTTPException(504, "creating the novel timed out")
+        except OSError as e:
+            raise HTTPException(502, f"could not start novel creation: {e}")
         if r.returncode != 0:
             tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
             raise HTTPException(
@@ -981,12 +985,15 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                      "cancel it before deleting the novel")
         target = novel.root.resolve()
         novels_root = novels_module().novels_dir(root).resolve()
-        if novels_root is None or target.parent != novels_root \
+        if target.parent != novels_root \
                 or target == novels_root or not target.is_dir():
             raise HTTPException(
                 500, f"refusing to delete unexpected path for {novel_id!r}")
         title = novel.title
-        shutil.rmtree(target)
+        try:
+            shutil.rmtree(target)
+        except OSError as e:
+            raise HTTPException(502, f"could not delete novel folder: {e}")
         return {"deleted": novel_id, "title": title}
 
     def _sheet_fresh(sheet, novel, chapter):
@@ -1017,6 +1024,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                                 filename=sheet.name)
         cmd = [sys.executable, str(SCRIPTS / "episode_producer.py"),
                "--board", str(chapter), "--novel", novel_id]
+        _started = time.time()
         try:
             r = subprocess.run(cmd, cwd=str(SCRIPTS.parent),
                                capture_output=True, text=True, timeout=900,
@@ -1025,9 +1033,16 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             raise HTTPException(504, "contact sheet generation timed out")
         except OSError as e:
             raise HTTPException(502, f"could not run board generator: {e}")
-        # A producer that failed (or exited 0 having found no stills) must
-        # not resurrect a STALE sheet from an earlier render as a 200.
-        if sheet.is_file() and (r.returncode == 0
+        # A producer that failed (or exited 0 having found no stills / refused
+        # on the render lock) must not resurrect a STALE sheet from an earlier
+        # render as a 200: require a sheet written by THIS run or still-fresh.
+        _fresh_now = False
+        if sheet.is_file():
+            try:
+                _fresh_now = sheet.stat().st_mtime >= _started - 2
+            except OSError:
+                _fresh_now = False
+        if sheet.is_file() and (_fresh_now
                                 or _sheet_fresh(sheet, novel, chapter)):
             return FileResponse(sheet, media_type="image/jpeg",
                                 filename=sheet.name)
@@ -1070,7 +1085,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 existing.append(filename)
                 continue
             tmp = chapters_dir / f".{filename}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-            tmp.write_text(text, encoding="utf-8")
+            try:
+                tmp.write_text(text, encoding="utf-8")
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                raise
             try:
                 os.link(tmp, dest)
             except FileExistsError:
@@ -1100,7 +1119,10 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         entry is NEVER flipped to yes -- rendering approval must not claim
         publication rights the owner does not hold."""
         novel = _get_novel_or_404(novel_id, root=root)
-        rm = _pipeline_module("rights_manifest")
+        try:
+            rm = _pipeline_module("rights_manifest")
+        except Exception as e:
+            raise HTTPException(503, f"pipeline rights module unavailable: {e}")
         m = rm.load_rights_manifest(novel.root)
         now = time.strftime("%Y-%m-%dT%H:%M:%S")
         for key in ("novel_adaptation_rights", "voice"):
@@ -1125,6 +1147,26 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         rm.save_rights_manifest(m, novel.root)
         ok, blockers, _w = rm.preflight_rights_gate(m)
         return {"ok": ok, "blockers": blockers}
+
+    @app.post("/api/novels/{novel_id}/chapters/{chapter}/director/approve")
+    def approve_director(novel_id: str, chapter: int):
+        """Owner-confirm this chapter's director package (dashboard
+        /api/approve item=director parity, native so it works without :8000)."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        try:
+            dp = _pipeline_module("director_package")
+        except Exception as e:
+            raise HTTPException(503, f"pipeline director module unavailable: {e}")
+        pkg = dp.load_director_package(novel.scenes_dir(), chapter)
+        if pkg is None:
+            return {"ok": False, "reason": f"No director package for Ch {chapter} yet — render once to generate it"}
+        if pkg.get("version") == "placeholder":
+            return {"ok": False, "reason": "Director package is a placeholder — generate real content first"}
+        pkg["owner_approved"] = True
+        pkg["approved_by"] = "owner"
+        pkg["approved_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+        dp.save_director_package(pkg, novel.scenes_dir(), chapter, force=True)
+        return {"ok": True, "item": "director", "chapter": chapter}
 
     @app.post("/api/novels/{novel_id}/chapters/{chapter}/scenes/{scene}")
     def update_scene(novel_id: str, chapter: int, scene: int, req: SceneEditReq):
@@ -1198,7 +1240,10 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if not pub_cfg.get("enabled"):
             raise HTTPException(409, "publishing is disabled in config.json "
                                      "(publish.enabled=false) -- use the kit")
-        rm = _pipeline_module("rights_manifest")
+        try:
+            rm = _pipeline_module("rights_manifest")
+        except Exception as e:
+            raise HTTPException(503, f"pipeline rights module unavailable: {e}")
         manifest = rm.load_rights_manifest(novel.root)
         try:
             ok, blockers, _w = rm.preflight_rights_gate(manifest, for_publish=True)

@@ -287,6 +287,10 @@ def _apply_unlocked(root=None, fields=None, home=None):
     root = Path(root) if root else ROOT
     home = Path(home) if home else Path.home()
     scripts = root / "hermes-skill" / "scripts"
+    if not scripts.is_dir():
+        raise RuntimeError(
+            f"pipeline scripts not found at {scripts} -- reinstall the full "
+            "app (the pipeline ships inside it) or restore the hermes-skill folder")
     template = scripts / "config.template.json"
     dest = scripts / "config.json"
     if template.is_file():
@@ -478,8 +482,13 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
         if _svc_ok(health, "llm"):
             result["skipped"].append({"service": "llama", "reason": "already serving"})
         elif Path(str(cfg.get("llm_exe") or "")).is_file() \
-                and Path(str(cfg.get("llm_gguf") or "")).is_file():
+                and Path(str(cfg.get("llm_gguf") or "")).is_file() \
+                and (scripts / "launch_llm.py").is_file():
             run("llama", [sys.executable, str(scripts / "launch_llm.py")], root)
+        elif Path(str(cfg.get("llm_exe") or "")).is_file() \
+                and Path(str(cfg.get("llm_gguf") or "")).is_file():
+            result["errors"].append({"service": "llama", "error":
+                f"llama launcher missing: {scripts / 'launch_llm.py'}"})
         else:
             result["errors"].append({"service": "llama", "error":
                 "llama-server.exe or model GGUF not found -- use Connect models first"})

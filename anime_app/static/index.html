@@ -656,13 +656,12 @@ document.querySelectorAll(".nav a[data-view]").forEach(a => a.addEventListener("
 }));
 window.addEventListener("hashchange", () => showView(viewFromHash(location.hash), false));
 showView(viewFromHash(location.hash), false);
-// Light/dark theme: app choice is canonical; mirror it into the Studio
-// dashboard's studio_theme cookie (cookies ignore port) and reload the frame.
-function syncStudioTheme(reloadFrame) {
+// Light/dark theme: app choice is canonical; also mirror it into the
+// studio_theme cookie so a direct dashboard visit matches (no iframe exists
+// in this app anymore — nothing to reload).
+function syncStudioTheme() {
   const th = document.documentElement.dataset.theme === "light" ? "light" : "dark";
   document.cookie = `studio_theme=${th}; path=/; max-age=31536000; SameSite=Lax`;
-  const frame = $("dash-frame");
-  if (reloadFrame && frame && frame.src) frame.src = frame.src;
   return th;
 }
 if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
@@ -1106,7 +1105,7 @@ $("generate").onclick = async () => {
     const data = await r.json();
     const n = (data.jobs || []).length;
     watchJob(data.job_id, n > 1 ? ` · batch of ${n} queued` : ""); refreshJobs();
-    toast(n > 1 ? `Batch of ${n} episodes queued.` : "Episode started — rendering.", "ok");
+    toast(data.deduplicated ? "Already rendering or queued — showing the existing job." : (n > 1 ? `Batch of ${n} episodes queued.` : "Episode started — rendering."), "ok");
   } catch (e) {
     $("job-error").textContent = e.message;
     toast("Generate failed: " + e.message, "err");
@@ -1212,9 +1211,7 @@ $("su-resolve").onclick = async () => {
 };
 async function refreshSettings() {
   try {
-    const r = await fetch("/api/pipeline/settings");
-    if (!r.ok) throw new Error("pipeline server down");
-    const d = await r.json();
+    const d = await pipeJson("/api/pipeline/settings", undefined, 15000);
     const v = d.values || {};
     const bits = [];
     if (v.quality) bits.push("quality " + v.quality);
@@ -1537,13 +1534,19 @@ function renderReady(pf, ctx) {
   if (bD) bD.disabled = !!seen.director;
   if (bA && seen.rights !== undefined && seen.director !== undefined) bA.disabled = !!(seen.rights && seen.director);
 }
-async function checkReadiness() {
+async function checkReadiness(quiet) {
   const novel = $("novel").value, chRaw = $("chapter").value, ch = parseInt(chRaw || "1", 10);
   const verdict = $("ready-verdict"), btn = $("ready-check");
   if (!novel || !chRaw || Number.isNaN(ch)) {
     if (verdict) { verdict.className = "err"; verdict.textContent = "Pick a novel and chapter first (Create tab), then check readiness."; }
     return;
   }
+  const snap = quiet ? {
+    v: verdict?.textContent, vc: verdict?.className,
+    h: document.getElementById("ready-hints")?.textContent,
+    a: document.getElementById("ready-approvals")?.textContent,
+    btns: ["ready-approve-rights", "ready-approve-director", "ready-approve-all"].map(id => $(id)?.disabled),
+  } : null;
   const gen = ++readyGen;
   const found = (novels || []).find(n => n.id === novel);
   const ctx = { novel, ch, title: found ? found.title : novel };
@@ -1556,6 +1559,16 @@ async function checkReadiness() {
     toast(pf.ready ? "Ready ✔" : "Not ready yet — see Studio → Readiness.", pf.ready ? "ok" : "err");
   } catch (e) {
     if (gen !== readyGen) return;
+    if (snap) {
+      // Quiet recheck after a native approve: a down pipeline server must not
+      // paint "Check failed" over a successful confirmation.
+      if (verdict) { verdict.textContent = snap.v; verdict.className = snap.vc; }
+      const h = $("ready-hints"), a = $("ready-approvals");
+      if (h) h.textContent = snap.h;
+      if (a) a.textContent = snap.a;
+      ["ready-approve-rights", "ready-approve-director", "ready-approve-all"].forEach((id, i) => { const b = $(id); if (b) b.disabled = !!snap.btns[i]; });
+      return;
+    }
     if (verdict) { verdict.className = "err"; verdict.textContent = "Check failed: " + e.message + pipelineDown(e); }
     const h = $("ready-hints"), a = $("ready-approvals");
     if (h) h.textContent = "";
@@ -1570,14 +1583,21 @@ async function approveItem(item) {
   const ids = ["ready-approve-rights", "ready-approve-director", "ready-approve-all"];
   ids.forEach(id => { const b = $(id); if (b) b.disabled = true; });
   try {
-    const res = await pipeJson("/api/pipeline/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ item, chapter: ch, novel }) });
+    // Native endpoints (work even when the :8000 pipeline server is down).
+    let res;
+    if (item === "rights") {
+      const r = await api(`/api/novels/${encodeURIComponent(novel)}/rights/approve`, { method: "POST" });
+      res = await r.json().catch(() => ({}));
+    } else {
+      res = await pipeJson(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/director/approve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    }
     const why = res.ok
       ? (item === "rights" ? "Confirmed — rights saved." : "Confirmed — director plan saved.")
       : (res.reason || (res.blockers && res.blockers.length ? res.blockers.map(plainApprovalDetail).join("; ") : "Not confirmed."));
     toast(why, res.ok ? "ok" : "err");
   } catch (e) { toast(e.message + pipelineDown(e), "err"); }
   ids.forEach(id => { const b = $(id); if (b) b.disabled = false; });
-  checkReadiness();
+  checkReadiness(true);
 }
 if ($("ready-check")) $("ready-check").onclick = checkReadiness;
 if ($("ready-approve-rights")) $("ready-approve-rights").onclick = () => approveItem("rights");
@@ -1587,12 +1607,15 @@ if ($("ready-approve-all")) $("ready-approve-all").onclick = async () => {
   const ids = ["ready-approve-rights", "ready-approve-director", "ready-approve-all"];
   ids.forEach(id => { const b = $(id); if (b) b.disabled = true; });
   try {
-    const res = await pipeJson("/api/pipeline/approve-all", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chapters: [ch], novel }) });
-    const n = (res.approved_director || []).length;
-    toast(res.ok ? `Confirmed: rights saved, and ${n} director plan(s) approved.` : "Not confirmed.", res.ok ? "ok" : "err");
+    const r1 = await api(`/api/novels/${encodeURIComponent(novel)}/rights/approve`, { method: "POST" });
+    const d1 = await r1.json().catch(() => ({}));
+    const d2 = await pipeJson(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/director/approve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const p1 = d1.ok ? "rights saved" : "rights: " + ((d1.blockers || []).map(plainApprovalDetail).join("; ") || "not confirmed");
+    const p2 = d2.ok ? "director plan approved" : (d2.reason || "director not confirmed");
+    toast(`Confirmed: ${p1}, ${p2}.`, d1.ok && d2.ok ? "ok" : "err");
   } catch (e) { toast(e.message + pipelineDown(e), "err"); }
   ids.forEach(id => { const b = $(id); if (b) b.disabled = false; });
-  checkReadiness();
+  checkReadiness(true);
 };
 // Problems (status errors + issues feed + audit hints)
 function isProblemLine(line) {
@@ -1633,7 +1656,7 @@ async function refreshProblems() {
   list.textContent = lines.length ? lines.join("\n") : "No problems found.";
   const badge = $("studio-badge");
   if (badge) {
-    const n = lines.filter(l => l.startsWith("- ")).length;
+    const n = lines.filter(l => l.startsWith("- ") && !l.includes("feed:") && !l.includes("Could not reach")).length;
     badge.hidden = !n;
     badge.textContent = n;
   }
@@ -1731,10 +1754,14 @@ if ($("studio-resume")) $("studio-resume").onclick = () => $("resume").click();
 if ($("studio-stop")) $("studio-stop").onclick = () => $("cancel").click();
 if ($("studio-services")) $("studio-services").onclick = async () => {
   try {
-    const res = await pipeJson("/api/pipeline/services/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }, 180000);
-    toast(res.started ? "Services starting — status dots turn green as they come up." : ("Not started: " + (res.reason || "already running?")), res.started ? "ok" : "err");
+    const r = await api("/api/services/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ llama: true, tts: true, comfyui: true, dashboard: true }) });
+    const d = await r.json().catch(() => ({}));
+    const started = (d.started || []).map(s => typeof s === "string" ? s : s.service).filter(Boolean);
+    const errs = (d.errors || []).map(e => `${e.service}: ${e.error}`);
+    toast(started.length ? `Starting: ${started.join(", ")}` : "Services already running or nothing new started.", started.length || (d.skipped || []).length ? "ok" : "err");
+    if (errs.length) toast(errs.join(" · "), "err");
     setTimeout(refreshHealth, 3000);
-  } catch (e) { toast("Start services failed: " + e.message + pipelineDown(e), "err"); }
+  } catch (e) { toast("Start services failed: " + e.message, "err"); }
 };
 if ($("studio-check")) $("studio-check").onclick = () => {
   const p = document.getElementById("panel-dashboard");
@@ -2057,9 +2084,7 @@ $("voice-install-btn").onclick = async () => {
 };
 async function loadMusicTracks(preselect) {
   try {
-    const r = await fetch("/api/pipeline/music/tracks");
-    if (!r.ok) return;
-    const d = await r.json();
+    const d = await pipeJson("/api/pipeline/music/tracks", undefined, 15000);
     const tracks = Array.isArray(d) ? d : (d.tracks || []);
     const sel = $("ov-music-track");
     sel.innerHTML = '<option value="">Automatic</option>' + tracks.map(t =>
