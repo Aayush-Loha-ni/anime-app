@@ -449,6 +449,12 @@ ANIMATION_STYLES = {
         "motion": "soft watercolor anime animation, gentle motion",
         "negative": "harsh contrast, heavy shadows",
     },
+    "chibi": {
+        "label": "Chibi cute",
+        "still": "super-deformed chibi anime, exaggerated big head, tiny body, cute proportions, soft cel shading, bright colors, clean lines",
+        "motion": "super-deformed chibi anime animation, cute bouncy motion, soft cel shading",
+        "negative": "realistic proportions, tall body, gritty dark mood",
+    },
 }
 
 

@@ -710,8 +710,20 @@ class ComparisonTests(AnimeAppCase):
                        'id="studio-render"', 'id="studio-phase"',
                        'id="studio-scenes-body"', 'id="import-file"',
                        'id="studio-sub"', 'data-studio-panel="panel-studio-scenes"',
-                       'data-studio-panel="panel-problems"'):
+                       'data-studio-panel="panel-problems"',
+                       'id="rename-novel-btn"', 'id="rename-row"',
+                       'id="style-gallery"', 'id="style-preview-create"',
+                       'id="studio-scene-style-img"'):
             self.assertIn(marker, html)
+
+    def test_style_reference_images_route(self):
+        with self.make_client() as client:
+            r = client.get("/static/styles/chibi.jpg")
+            self.assertEqual(r.status_code, 200)
+            self.assertTrue(r.headers["content-type"].startswith("image/jpeg"),
+                            r.headers["content-type"])
+            self.assertTrue(len(r.content) > 0)
+            self.assertEqual(client.get("/static/styles/evil.jpg").status_code, 404)
 
     def test_delete_novel_removes_folder(self):
         with self.make_client() as client:
@@ -721,6 +733,26 @@ class ComparisonTests(AnimeAppCase):
             self.assertFalse(self.novel.exists())
             self.assertEqual(client.get("/api/novels/testnovel/chapters").status_code, 404)
             self.assertEqual(client.delete("/api/novels/testnovel").status_code, 404)
+
+    def test_rename_novel_changes_title_keeps_id(self):
+        with self.make_client() as client:
+            r = client.post("/api/novels/testnovel/rename",
+                            json={"title": "  Renamed Novel  "})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json(), {"id": "testnovel",
+                                        "title": "Renamed Novel"})
+            self.assertTrue(self.novel.is_dir())  # folder/id unchanged
+            titles = {n["id"]: n["title"] for n in client.get("/api/novels").json()}
+            self.assertEqual(titles["testnovel"], "Renamed Novel")
+            data = json.loads((self.novel / "novel.json").read_text(
+                encoding="utf-8"))
+            self.assertEqual(data["art_direction"], {"style": "gothic"})
+            self.assertEqual(client.post(
+                "/api/novels/testnovel/rename",
+                json={"title": "   "}).status_code, 422)
+            self.assertEqual(client.post(
+                "/api/novels/nope/rename",
+                json={"title": "Whatever"}).status_code, 404)
 
     def _scenes_file(self, entries, chapter=1):
         (self.novel / "scenes" / f"ch{chapter:03d}.json").write_text(

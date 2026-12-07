@@ -321,3 +321,60 @@ def create_novel(title: str, novel_id: str | None = None,
                     "path": f"novels/{slug}"})
     save_index(entries, base)
     return novel
+
+
+def rename_novel(novel_id: str | None, new_title: str,
+                 root: Path | str | None = None) -> Novel:
+    """Rename a novel's display title in place: the folder and id stay put
+    (ids are baked into job history), only the title changes. The index
+    entry is updated when one exists and novel.json gets the new title
+    (other keys preserved; a minimal {"id", "title"} file is created when
+    missing, the same subset _load_novel_json reads). Unknown id ->
+    KeyError (get_novel signals unknown with None); blank title ->
+    ValueError."""
+    novel = get_novel(novel_id, root=root)
+    if novel is None:
+        raise KeyError(novel_id)
+    title = str(new_title or "").strip()
+    if not title:
+        raise ValueError("title is required")
+    base = Path(root) if root is not None else project_root()
+    entries = load_index(base)
+    changed = False
+    for entry in entries:
+        if str(entry.get("id")) == novel.id:
+            entry["title"] = title
+            changed = True
+    if changed:
+        save_index(entries, base)
+    novel.root.mkdir(parents=True, exist_ok=True)
+    path = novel.novel_file()
+    data: dict = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+    data["id"] = novel.id
+    data["title"] = title
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False),
+                    encoding="utf-8")
+    if novel.legacy:
+        # _legacy_novel derives its title from series_bible.json
+        # (series_title), not novel.json or the index, so update the bible
+        # it reads when one exists (keys preserved); never invent a bible.
+        for bible in (novel.root / "series_bible.json",
+                      base / "series_bible.json"):
+            try:
+                bdata = json.loads(bible.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if isinstance(bdata, dict):
+                bdata["series_title"] = title
+                bible.write_text(
+                    json.dumps(bdata, indent=2, ensure_ascii=False),
+                    encoding="utf-8")
+            break
+    novel.title = title
+    return novel

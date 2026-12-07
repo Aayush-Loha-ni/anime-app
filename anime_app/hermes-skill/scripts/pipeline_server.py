@@ -1462,7 +1462,7 @@ SETTINGS_SCHEMA = [
      "type": "string"},
     {"key": "animation_style", "group": "Look", "label": "Animation style",
      "hint": "Prompt-level look for stills + motion on the same local model. Changing it regenerates stills.",
-     "type": "select", "options": ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft"]},
+     "type": "select", "options": ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft", "chibi"]},
     {"key": "image_seed_base", "group": "Look", "label": "Visual take",
      "hint": "Same script + same number = same pictures. Bump for a fresh look (e.g. 2000 -> 3000).",
      "type": "int", "min": 0, "max": 999999},

@@ -169,6 +169,12 @@
   .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:var(--ok); }
   tbody td.dim { text-align:center; color:var(--muted); padding:28px 16px; }
   .hidden { display:none !important; }
+  .style-gallery { display:flex; gap:var(--sp-2); overflow-x:auto; padding:6px 2px; margin-top:6px; }
+  .style-thumb { flex:0 0 84px; width:84px; padding:0; background:transparent; border:none; min-height:0; }
+  .style-thumb:hover { background:transparent; border:none; }
+  .style-thumb img { width:84px; height:56px; object-fit:cover; border-radius:6px; display:block; }
+  .style-thumb span { display:block; font-size:11px; text-align:center; margin-top:3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .style-thumb[aria-pressed="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
   .sbrow { display:flex; gap:10px; padding:var(--sp-3) var(--sp-1); border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px;
     content-visibility:auto; contain-intrinsic-size:auto 113px; }
   .sbrow img { width:144px; height:81px; object-fit:cover; border-radius:8px; background:var(--inset); flex:none; }
@@ -348,14 +354,22 @@
       <label for="ov-voice-speed">Voice speed</label>
       <select id="ov-voice-speed"><option value="">Settings default</option><option value="0.9">0.9×</option><option value="1">1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select>
       <label for="ov-animation-style">Animation style (this render)</label>
-      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option></select>
+      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option><option value="chibi">Chibi</option></select>
+      <img id="style-preview-create" class="hidden" alt="" style="width:100%;max-width:320px;border-radius:8px;margin-top:8px">
+      <div id="style-gallery" class="style-gallery"></div>
       <label for="ov-music-track">Music track</label>
       <select id="ov-music-track"><option value="">Automatic</option></select>
       </details>
-      <div class="row" style="margin-top:10px">
+      <div class="row" id="novel-create-row" style="margin-top:10px">
         <input type="text" id="new-novel-title" placeholder="New novel title" aria-label="New novel title">
         <button id="new-novel-btn" class="small">Create novel</button>
+        <button id="rename-novel-btn" class="small btn-ghost">Rename novel</button>
         <button id="delete-novel-btn" class="small btn-ghost" style="color:var(--bad);flex:none" title="Permanently delete the selected novel and all its files">Delete novel</button>
+      </div>
+      <div class="row hidden" id="rename-row" style="margin-top:10px">
+        <input type="text" id="rename-input" aria-label="Novel title">
+        <button id="rename-save" class="small btn-solid" style="flex:none">Save</button>
+        <button id="rename-cancel" class="small btn-ghost" style="flex:none">Cancel</button>
       </div>
       <p id="novel-msg" class="dim"></p>
       <p id="settings-summary" class="dim">Settings: (not queried yet)</p>
@@ -449,6 +463,7 @@
         <button id="studio-scene-style-btn" class="small">Set scene style</button>
         <button id="studio-scene-redo" class="small btn-solid">Redo this scene</button>
       </div>
+      <img id="studio-scene-style-img" class="hidden" alt="" style="width:120px;border-radius:8px;margin-top:8px">
       <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Scene</th><th>Hook</th><th>Shot</th><th>Still</th><th>Clip</th><th>Voice</th><th>Line</th></tr></thead>
       <tbody id="studio-scenes-body"></tbody></table></div>
       <p id="studio-scenes-empty" class="dim hidden">No script yet — render once from Create.</p>
@@ -560,6 +575,25 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const ANIM_STYLES = [{k:"cinematic",label:"Cinematic anime"},{k:"retro-cel",label:"Retro 90s cel"},{k:"painterly",label:"Painterly light"},{k:"gothic",label:"Dark gothic"},{k:"noir",label:"Ink noir"},{k:"soft",label:"Soft watercolor"},{k:"chibi",label:"Chibi cute"}];
+const styleImgSrc = key => `/static/styles/${key}.jpg`;
+function syncCreateStylePreview() {
+  const v = $("ov-animation-style")?.value || "";
+  const img = $("style-preview-create");
+  if (img) { img.src = v ? styleImgSrc(v) : ""; img.classList.toggle("hidden", !v); }
+  document.querySelectorAll("#style-gallery .style-thumb").forEach(b =>
+    b.setAttribute("aria-pressed", b.dataset.style === v ? "true" : "false"));
+}
+(function initStyleGallery() {
+  const gal = $("style-gallery"); if (!gal) return;
+  gal.innerHTML = ANIM_STYLES.map(s =>
+    `<button type="button" class="style-thumb" data-style="${s.k}" aria-label="Use ${esc(s.label)} style" aria-pressed="false"><img src="${styleImgSrc(s.k)}" alt="" loading="lazy"><span>${esc(s.label)}</span></button>`).join("");
+  gal.querySelectorAll(".style-thumb").forEach(b => b.onclick = () => {
+    $("ov-animation-style").value = b.dataset.style; syncCreateStylePreview();
+  });
+  $("ov-animation-style")?.addEventListener("change", syncCreateStylePreview);
+  syncCreateStylePreview();
+})();
 let currentJob = null, pollTimer = null, novels = [], watchId = null,
     qualityTouched = false, previewUrl = null, batchNote = "", jobsById = {}, jobsSig = null,
     jobFilter = "all", jobSearch = "", outputsSig = null,
@@ -773,6 +807,12 @@ function fmtDur(j) {
   const s = Math.max(0, Math.round(j.finished_at - j.started_at));
   return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
 }
+$("sb-grid")?.addEventListener("change", e => {
+  if (!e.target.classList?.contains("sb-style")) return;
+  const img = e.target.closest(".sbedit")?.querySelector(".sb-style-img"); if (!img) return;
+  const v = e.target.value && ANIM_STYLES.some(s => s.k === e.target.value) ? e.target.value : "";
+  img.src = v ? styleImgSrc(v) : ""; img.classList.toggle("hidden", !v);
+});
 async function refreshStoryboard() {
   const gen = ++sbGen;  // invalidate any fetch/redo still in flight
   const novel = $("novel").value, ch = $("chapter").value;
@@ -802,13 +842,14 @@ async function refreshStoryboard() {
       const img = s.still
         ? `<img alt="" loading="lazy" decoding="async" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
         : `<div class="nophoto"></div>`;
+      const knownStyle = ANIM_STYLES.find(x => x.k === s.animation_style);
       return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
         `<div class="body"><div class="line">${esc(s.line)}</div>` +
         `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.grip ? " · grip " + esc(String(s.grip)) : ""}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
         `<div style="margin-top:4px">${dots}<button class="small btn-solid" data-redo="${esc(s.scene)}">Redo scene</button> <button class="small btn-ghost" data-edit="${esc(s.scene)}">Edit</button></div>` +
         `<div class="sbedit hidden" data-for="${esc(s.scene)}" style="margin-top:8px">` +
         `<textarea rows="3" class="sb-text" style="width:100%;background:var(--inset);border:1px solid var(--line2);border-radius:8px;color:var(--txt);padding:9px" aria-label="Scene line">${esc(s.full_text || s.line)}</textarea>` +
-        `<div class="row" style="margin-top:6px"><input type="text" class="sb-shot" value="${esc(s.shot)}" aria-label="Shot size"><input type="text" class="sb-mood" value="${esc(s.mood)}" aria-label="Mood"><select class="sb-style" aria-label="Scene animation style" title="This scene's animation style"><option value="">Novel's look</option>${s.animation_style && !["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft"].includes(s.animation_style) ? `<option value="${esc(s.animation_style)}" selected>${esc(s.animation_style)} (custom)</option>` : ""}${[["cinematic", "Cinematic anime"], ["retro-cel", "Retro 90s cel"], ["painterly", "Painterly light"], ["gothic", "Dark gothic"], ["noir", "Ink noir"], ["soft", "Soft watercolor"]].map(([v, l]) => `<option value="${v}"${s.animation_style === v ? " selected" : ""}>${l}</option>`).join("")}</select><button class="small" data-save="${esc(s.scene)}">Save</button></div></div></div></div>`;
+        `<div class="row" style="margin-top:6px"><input type="text" class="sb-shot" value="${esc(s.shot)}" aria-label="Shot size"><input type="text" class="sb-mood" value="${esc(s.mood)}" aria-label="Mood"><select class="sb-style" aria-label="Scene animation style" title="This scene's animation style"><option value="">Novel's look</option>${s.animation_style && !ANIM_STYLES.some(x => x.k === s.animation_style) ? `<option value="${esc(s.animation_style)}" selected>${esc(s.animation_style)} (custom)</option>` : ""}${ANIM_STYLES.map(({k, label}) => `<option value="${k}"${s.animation_style === k ? " selected" : ""}>${label}</option>`).join("")}</select><button class="small" data-save="${esc(s.scene)}">Save</button></div><img class="sb-style-img${knownStyle ? "" : " hidden"}" src="${knownStyle ? styleImgSrc(knownStyle.k) : ""}" alt="" style="width:120px;border-radius:8px;margin-top:6px"></div></div></div></div>`;
     }).join("");
     grid.querySelectorAll("[data-redo]").forEach(btn => btn.onclick = async () => {
       grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = true);
@@ -1174,6 +1215,41 @@ $("new-novel-btn").onclick = async () => {
   } catch (e) { $("novel-msg").textContent = e.message; }
   finally { $("new-novel-btn").disabled = false; }
 };
+function hideRenameRow() {
+  $("rename-row")?.classList.add("hidden");
+  $("novel-create-row")?.classList.remove("hidden");
+}
+$("rename-novel-btn").onclick = () => {
+  const sel = $("novel");
+  if (!sel.value) { $("novel-msg").textContent = "Pick a novel first."; return; }
+  const inp = $("rename-input");
+  inp.value = sel.options[sel.selectedIndex]?.textContent || "";
+  $("novel-create-row").classList.add("hidden");
+  $("rename-row").classList.remove("hidden");
+  inp.focus(); inp.select();
+};
+$("rename-cancel").onclick = hideRenameRow;
+async function saveRename() {
+  const sel = $("novel"), id = sel.value;
+  if (!id) { $("novel-msg").textContent = "Pick a novel first."; return; }
+  const title = $("rename-input").value.trim();
+  try {
+    const r = await api(`/api/novels/${encodeURIComponent(id)}/rename`, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) });
+    const data = await r.json().catch(() => ({}));
+    const newTitle = data.title || title;
+    if (sel.selectedIndex >= 0) sel.options[sel.selectedIndex].textContent = newTitle;
+    const entry = novels.find(n => n.id === id); if (entry) entry.title = newTitle;
+    hideRenameRow();
+    $("novel-msg").textContent = `Renamed to “${newTitle}”.`;
+    toast(`Renamed to “${newTitle}”.`, "ok");
+  } catch (e) { toast(e.message, "err"); }
+}
+$("rename-save").onclick = saveRename;
+$("rename-input").addEventListener("keydown", e => {
+  if (e.key === "Enter") saveRename();
+  else if (e.key === "Escape") hideRenameRow();
+});
 $("delete-novel-btn").onclick = async () => {
   const btn = $("delete-novel-btn"), sel = $("novel"), msg = $("novel-msg");
   const id = sel.value;
@@ -1221,6 +1297,7 @@ async function refreshSettings() {
     if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
     syncSegs();
     if (v.animation_style) $("ov-animation-style").value = v.animation_style;
+    syncCreateStylePreview();
     loadMusicTracks(v.music_track || "");
     $("settings-summary").textContent = "Settings (live from pipeline server): " + (bits.join(" · ") || "—");
   } catch (e) { $("settings-summary").textContent = "Settings: pipeline server not responding (open the Settings tab to see details)"; }
@@ -1687,8 +1764,7 @@ if ($("problems-resolve")) $("problems-resolve").onclick = async () => {
 const STUDIO_STEPS = [["starting", "Start"], ["script", "Script"], ["characters", "Characters"],
   ["voice", "Voice"], ["images", "Pictures"], ["clips", "Clips"], ["cooling", "Cooling"],
   ["talking", "Talking heads"], ["assembly", "Assemble"]];
-const STUDIO_ANIM_STYLES = [["cinematic", "Cinematic anime"], ["retro-cel", "Retro 90s cel"],
-  ["painterly", "Painterly light"], ["gothic", "Dark gothic"], ["noir", "Ink noir"], ["soft", "Soft watercolor"]];
+const STUDIO_ANIM_STYLES = ANIM_STYLES.map(s => [s.k, s.label]);
 let studioScenes = [];
 function renderStudioSteps(currentIdx, doneAll) {
   const box = $("studio-steps"); if (!box) return;
@@ -1778,6 +1854,13 @@ function syncStudioSceneStyle() {
   if (cur && !known.includes(cur)) html += `<option value="${esc(cur)}" selected>${esc(cur)} (custom)</option>`;
   html += STUDIO_ANIM_STYLES.map(([v, l]) => `<option value="${v}"${cur === v ? " selected" : ""}>${l}</option>`).join("");
   styleSel.innerHTML = html;
+  syncStudioStyleImg();
+}
+function syncStudioStyleImg() {
+  const img = $("studio-scene-style-img"); if (!img) return;
+  const v = $("studio-scene-style")?.value || "";
+  const known = ANIM_STYLES.some(s => s.k === v);
+  img.src = known ? styleImgSrc(v) : ""; img.classList.toggle("hidden", !known);
 }
 async function loadStudioScenes(force) {
   const panel = $("panel-studio-scenes"); if (!panel) return;
@@ -1807,6 +1890,7 @@ async function loadStudioScenes(force) {
   }
 }
 if ($("studio-scene-select")) $("studio-scene-select").onchange = syncStudioSceneStyle;
+if ($("studio-scene-style")) $("studio-scene-style").onchange = syncStudioStyleImg;
 if ($("studio-scenes-reload")) $("studio-scenes-reload").onclick = () => loadStudioScenes(true);
 if ($("studio-scene-style-btn")) $("studio-scene-style-btn").onclick = async () => {
   const novel = $("novel").value, ch = parseInt($("chapter").value || "1", 10), sc = parseInt($("studio-scene-select").value || "0", 10);

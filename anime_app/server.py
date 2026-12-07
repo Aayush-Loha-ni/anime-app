@@ -95,7 +95,7 @@ OVERRIDE_SCHEMA = {
     "lufs_target": ("float", -30.0, 0.0, None),
     "music_track": ("string", None, None, None),
     "animation_style": ("select", None, None,
-                        ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft"]),
+                        ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft", "chibi"]),
     "image_seed_base": ("int", 0, 999999, None),
     "image_cfg": ("float", 0.0, 4.0, None),
     "face_check_enabled": ("bool", None, None, None),
@@ -193,6 +193,10 @@ PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
 
 class CreateNovelReq(BaseModel):
     title: str = Field(min_length=1, max_length=200)
+
+
+class RenameNovelReq(BaseModel):
+    title: str
 
 
 class RedoReq(BaseModel):
@@ -531,6 +535,16 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             raise HTTPException(404, "unknown font")
         return FileResponse(HERE / "static" / "fonts" / name,
                             media_type="font/woff2", filename=name)
+
+    _STYLES = {"cinematic.jpg", "retro-cel.jpg", "painterly.jpg", "gothic.jpg",
+               "noir.jpg", "soft.jpg", "chibi.jpg"}
+
+    @app.get("/static/styles/{name}")
+    def style_image(name: str):
+        if name not in _STYLES:
+            raise HTTPException(404, "unknown style")
+        return FileResponse(HERE / "static" / "styles" / name,
+                            media_type="image/jpeg", filename=name)
 
     @app.get("/api/health")
     def health():
@@ -995,6 +1009,26 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         except OSError as e:
             raise HTTPException(502, f"could not delete novel folder: {e}")
         return {"deleted": novel_id, "title": title}
+
+    @app.post("/api/novels/{novel_id}/rename")
+    def rename_novel_route(novel_id: str, req: RenameNovelReq):
+        """Rename a novel's display title; folder and id are unchanged
+        (ids are baked into job history)."""
+        title = req.title.strip()
+        if not title or len(title) > 120:
+            raise HTTPException(422, "title must be 1-120 characters")
+        _get_novel_or_404(novel_id, root=root)
+        rename = getattr(novels_module(), "rename_novel", None)
+        if rename is None:
+            raise HTTPException(
+                503, "novel rename unavailable (pipeline module missing)")
+        try:
+            novel = rename(novel_id, title, root=root)
+        except KeyError:
+            raise HTTPException(404, f"unknown novel: {novel_id}")
+        except ValueError as e:
+            raise HTTPException(422, str(e) or "title is required")
+        return {"id": novel.id, "title": novel.title}
 
     def _sheet_fresh(sheet, novel, chapter):
         """True when the sheet on disk is at least as new as every still it
