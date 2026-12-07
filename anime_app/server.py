@@ -45,7 +45,7 @@ HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
-APP_VERSION = "2.0.0"  # bump at release time; /api/update/check compares against this
+APP_VERSION = "2.1.0"  # bump at release time; /api/update/check compares against this
 
 # pipeline_server imports pipeline.* + json_util from the scripts dir; put it
 # on sys.path once so by-path pipeline modules (rights, publisher, release
