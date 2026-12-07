@@ -4751,6 +4751,12 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         "head cut off, decapitated, faceless, no face, 3d render"
         + (f", {_neg_extra}" if _neg_extra else "")
     )
+    if _animation_style(scene) == "chibi":
+        # The shared base negative above bans "bright colors / flat colors /
+        # childish" — exactly what chibi needs; drop those three tokens so
+        # the style fragment can actually land (other styles unaffected).
+        for _tok in ("childish, ", "flat colors, ", "bright colors, "):
+            negative = negative.replace(_tok, "")
 
     scene_num = scene.get("scene_number", index + 1)
 
