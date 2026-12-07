@@ -22,7 +22,7 @@
   :root[data-theme="light"] { color-scheme: light;
     --bg:#FAF8FF; --sidebar:#FFFFFF; --panel:#FFFFFF; --panel2:#F3EEFC; --inset:#FBF9FF;
     --line:#E6DEF3; --line2:#C9BCE6; --line-soft:rgba(27,18,41,.08); --topbar-bg:rgba(250,248,255,.85);
-    --txt:#1B1229; --dim:#4A415E; --muted:#716A86; --faint:#8B84A3;
+    --txt:#1B1229; --dim:#4A415E; --muted:#716A86; --faint:#716A86;
     --acc:#7C3AED; --acc-hi:#7C3AED; --acc-hover:#8B5CF6; --acc-wash:rgba(124,58,237,.10);
     --acc2:#DB2777; --grad:linear-gradient(90deg,#7C3AED,#EC4899);
     --ok:#047857; --warn:#B45309; --warn-txt:#B45309; --bad:#E11D48; --err:#BE123C;
@@ -35,7 +35,7 @@
   ::-webkit-scrollbar { width:6px; height:6px; }
   ::-webkit-scrollbar-thumb { background:var(--line2); border-radius:99px; }
   ::-webkit-scrollbar-thumb:hover { background:var(--line2); }
-  .mono { font-family:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace; font-size:12.5px; }
+  .mono { font-family:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,monospace; font-size:12.5px; }
   /* App shell: sidebar + main column, like the desktop apps in this niche. */
   .app { display:flex; min-height:100vh; }
   .sidebar { width:240px; flex:none; position:sticky; top:0; height:100vh; overflow-y:auto;
@@ -53,7 +53,7 @@
   .nav a svg { width:18px; height:18px; flex:none; }
   .nav a:hover { background:var(--panel2); color:var(--txt); }
   .nav a.active { background:var(--acc); color:#fff; }
-  .nav a kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--faint); }
+  .nav a kbd { margin-left:auto; font-family:"JetBrains Mono",ui-monospace,Consolas,monospace; font-size:11px; color:var(--faint); }
   .nav a.active kbd { color:rgba(255,255,255,.75); }
   .side-spacer { flex:1; }
   .svc-list { border-top:1px solid var(--line); padding-top:12px; display:flex; flex-direction:column; gap:7px; }
@@ -78,7 +78,7 @@
   .theme-btn .icon-sun { display:none; }
   :root[data-theme="light"] .theme-btn .icon-sun { display:block; }
   :root[data-theme="light"] .theme-btn .icon-moon { display:none; }
-  .cmdk-trigger kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
+  .cmdk-trigger kbd { margin-left:auto; font-family:"JetBrains Mono",ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
     border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
   main { padding:20px 24px 32px; width:100%; }
   .view { animation:viewin 160ms cubic-bezier(.2,.7,.2,1); }
@@ -114,13 +114,13 @@
     border-radius:12px; padding:16px; margin-bottom:16px;
     scroll-margin-top:76px; }
   section.panel:hover { border-color:var(--line2); }
-  section.panel h2 { font-size:12px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); font-weight:600; display:flex; align-items:center; gap:8px; }
+  section.panel h2 { font-size:13px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.08em; color:var(--txt); font-weight:600; display:flex; align-items:center; gap:8px; }
   section.panel h2 .sp { flex:1; }
   label { display:block; font-size:12.5px; font-weight:600; color:var(--dim); margin:12px 0 6px; letter-spacing:.02em; }
-  select, input[type=text], textarea { width:100%; min-height:38px; padding:8px 10px; border-radius:8px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; font-family:inherit; }
-  select:hover, input[type=text]:hover, textarea:hover { border-color:var(--line2); }
-  select:focus, input[type=text]:focus, textarea:focus { outline:none; border-color:var(--acc-hi); box-shadow:0 0 0 3px rgba(113,112,255,.25); }
-  button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--acc-hi); outline-offset:2px; }
+  select, input[type=text], input[type=number], input[type=file], textarea { width:100%; min-height:38px; padding:8px 10px; border-radius:8px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; font-family:inherit; }
+  input[type=checkbox] { accent-color:var(--acc); width:17px; height:17px; }
+  select:focus, input[type=text]:focus, textarea:focus { outline:none; border-color:var(--acc-hi); box-shadow:0 0 0 3px color-mix(in srgb, var(--acc-hi) 25%, transparent); }
+  button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible, input[type=number]:focus-visible, input[type=file]:focus-visible, input[type=checkbox]:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--acc-hi); outline-offset:2px; }
   select::placeholder, input::placeholder, textarea::placeholder { color:var(--faint); }
   button, a.dlbtn { min-height:36px; padding:7px 12px; border-radius:8px; border:1px solid var(--line2); background:var(--panel2); color:var(--txt); cursor:pointer; font-size:13.5px; font-weight:550; }
   button:hover, a.dlbtn:hover { border-color:var(--acc-hi); background:var(--panel2); }
@@ -132,7 +132,7 @@
   button.small, a.dlbtn.small { min-height:30px; padding:5px 10px; font-size:12.5px; border-radius:7px; }
   button.ghost, a.dlbtn.ghost { background:transparent; border-color:transparent; color:var(--dim); }
   button.ghost:hover, a.dlbtn.ghost:hover { background:var(--panel2); color:var(--txt); }
-  #cancel, #cancel-all { border-color:rgba(230,106,92,.45); color:#F3A399; }
+  #cancel, #cancel-all { border-color:rgba(230,106,92,.45); color:var(--err); }
   #cancel:hover, #cancel-all:hover { background:rgba(230,106,92,.10); }
   a.dlbtn { display:block; text-align:center; text-decoration:none; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
@@ -140,7 +140,7 @@
   .barrow .bar { flex:1; }
   .bar { height:8px; border:1px solid var(--line); border-radius:999px; overflow:hidden; background:var(--inset); }
   .bar > div { height:100%; width:0; background:var(--grad); transition:width .4s cubic-bezier(.2,.7,.2,1); }
-  pre.log { background:var(--inset); border:1px solid var(--line); border-radius:10px; padding:12px; height:180px; overflow:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace,"Cascadia Mono",Consolas,monospace; }
+  pre.log { background:var(--inset); border:1px solid var(--line); border-radius:10px; padding:12px; height:180px; overflow:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; margin:8px 0; font-family:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,monospace; }
   video { width:100%; border-radius:12px; border:1px solid var(--line-soft); background:#000; }
   table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); }
   th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; padding:8px; }
@@ -148,7 +148,7 @@
   tr.watched td { background:var(--acc-wash); }
   .tablewrap { overflow-x:auto; }
   td .mono, td.mono { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
-  .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:#6EE7B7; }
+  .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:var(--ok); }
   tbody td.dim { text-align:center; color:var(--muted); padding:28px 16px; }
   .hidden { display:none !important; }
   .sbrow { display:flex; gap:10px; padding:12px 4px; border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px; }
@@ -157,7 +157,7 @@
   .sbrow .num { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:12px; width:36px; flex:none; padding-top:2px; }
   .sbrow .body { flex:1; min-width:0; max-width:900px; } .sbrow .line { font-size:13.5px; line-height:1.45; }
   .dot { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line2); color:var(--muted); margin-right:4px; }
-  .dot.yes { color:#7CE8C3; border-color:rgba(16,185,129,.45); background:rgba(16,185,129,.12); }
+  .dot.yes { color:var(--ok); border-color:rgba(16,185,129,.45); background:rgba(16,185,129,.12); }
   .dot.warn { color:var(--warn-txt); border-color:rgba(230,178,60,.45); }
   /* Settings form rows (schema-driven Settings tab) */
   .set-row { display:flex; align-items:center; gap:10px; margin:8px 0; flex-wrap:wrap; }
@@ -165,7 +165,7 @@
   .set-row .hint { margin:0; }
   .set-row select, .set-row input[type=text], .set-row input[type=number] { width:280px; max-width:100%; flex:none; }
   .set-group { margin-top:18px; }
-  .set-group { margin-top:18px; }
+  .set-group h3 { font-size:15px; font-weight:600; }
   .render-card { display:flex; flex-direction:column; }
   .render-card pre.log { flex:1; min-height:150px; }
   .btn-solid { background:var(--acc); color:#fff; border-color:transparent; }
@@ -173,7 +173,7 @@
   .btn-ghost { background:transparent; border-color:transparent; color:var(--dim); }
   .btn-ghost:hover { color:var(--txt); background:var(--panel2); border-color:transparent; }
   .skel { height:86px; border-radius:10px; margin:10px 0;
-    background:linear-gradient(90deg,var(--panel2) 25%,#232B3D 50%,var(--panel2) 75%);
+    background:linear-gradient(90deg,var(--panel2) 25%,var(--line2) 50%,var(--panel2) 75%);
     background-size:200% 100%; animation:skel 1.2s infinite; }
   @keyframes skel { from { background-position:180% 0; } to { background-position:-20% 0; } }
   .view:focus-visible { outline:2px solid var(--acc2); outline-offset:-2px; }
@@ -196,7 +196,7 @@
     animation:toastin 200ms cubic-bezier(.2,.7,.2,1); }
   .toast.ok { border-left-color:var(--ok); } .toast.err { border-left-color:var(--bad); }
   .toast span { flex:1; }
-  .toast-x { min-height:0; padding:0 4px; background:transparent; border:none; color:var(--muted); font-size:16px; line-height:1; }
+  .toast-x { min-width:24px; min-height:24px; padding:0 4px; background:transparent; border:none; color:var(--muted); font-size:16px; line-height:1; }
   .toast-x:hover { background:transparent; color:var(--txt); border:none; }
   @keyframes toastin { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
   /* Command palette */
@@ -208,7 +208,7 @@
   #cmdk-list { padding:6px; max-height:50vh; overflow:auto; }
   .cmdk-row { display:flex; align-items:center; gap:8px; width:100%; min-height:36px; text-align:left;
     background:transparent; border:1px solid transparent; border-radius:8px; font-size:14px; }
-  .cmdk-row kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
+  .cmdk-row kbd { margin-left:auto; font-family:"JetBrains Mono",ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
     border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
   .cmdk-row.sel { background:var(--acc-wash); color:var(--txt); }
   .cmdk-empty { padding:14px; color:var(--muted); font-size:13px; }
@@ -222,16 +222,16 @@
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <div class="logo"><svg viewBox="0 0 24 24" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></div>
+      <div class="logo"><svg viewBox="0 0 24 24" fill="#fff" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg></div>
       <div><h1>Anime Creator</h1><div class="sub">Novel → Anime Studio</div></div>
     </div>
     <nav class="nav">
-      <a href="#/create" data-view="create" class="active" title="Create (1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create<kbd>1</kbd></a>
-      <a href="#/storyboard" data-view="storyboard" title="Storyboard (2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard<kbd>2</kbd></a>
-      <a href="#/history" data-view="history" title="History (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>3</kbd></a>
-      <a href="#/studio" data-view="studio" title="Studio (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio<kbd>4</kbd></a>
-      <a href="#/settings" data-view="settings" title="Settings (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>Settings<kbd>5</kbd></a>
-      <a href="#/connect" data-view="connect" title="Connect models (6)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>6</kbd></a>
+      <a href="#/create" data-view="create" class="active" title="Create (1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create<kbd>1</kbd></a>
+      <a href="#/storyboard" data-view="storyboard" title="Storyboard (2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard<kbd>2</kbd></a>
+      <a href="#/history" data-view="history" title="History (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>3</kbd></a>
+      <a href="#/studio" data-view="studio" title="Studio (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio<kbd>4</kbd></a>
+      <a href="#/settings" data-view="settings" title="Settings (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>Settings<kbd>5</kbd></a>
+      <a href="#/connect" data-view="connect" title="Connect models (6)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>6</kbd></a>
     </nav>
     <div class="side-spacer"></div>
     <div id="queue-summary" class="side-summary">No renders yet</div>
@@ -359,7 +359,7 @@
   <section class="view" data-view="studio" tabindex="-1"><div class="view-narrow">
     <section class="panel" id="panel-dashboard">
       <h2>Readiness</h2>
-      <p id="ready-verdict" class="dim">Press “Check readiness” for the selected novel and chapter (top of the Create tab). It can take a little while.</p>
+      <p id="ready-verdict" class="dim">Press “Check readiness” for the selected novel and chapter (uses the novel/chapter selected in Create). It can take a little while.</p>
       <div id="ready-hints" class="dim" style="white-space:pre-line;margin-top:6px" aria-live="polite"></div>
       <div class="row" style="margin-top:10px">
         <button id="ready-check" class="small btn-solid">Check readiness</button>
@@ -531,7 +531,7 @@ function viewFromHash(h) {
 function showView(name, focus) {
   if (!VIEWS.includes(name)) name = "create";
   document.querySelectorAll("[data-view].view").forEach(v => { v.hidden = v.dataset.view !== name; });
-  document.querySelectorAll(".nav a[data-view]").forEach(a => a.classList.toggle("active", a.dataset.view === name));
+  document.querySelectorAll(".nav a[data-view]").forEach(a => { a.classList.toggle("active", a.dataset.view === name); if (a.dataset.view === name) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
   const t = VIEW_TITLES[name];
   if ($("topbar-title")) $("topbar-title").textContent = t[0];
   if ($("topbar-crumb")) $("topbar-crumb").textContent = t[1];
@@ -687,7 +687,7 @@ async function refreshStoryboard() {
         .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("")
         + (s.no_face ? `<span class="dot warn">no-face</span>` : "");
       const img = s.still
-        ? `<img alt="" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
+        ? `<img alt="" loading="lazy" decoding="async" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
         : `<div class="nophoto"></div>`;
       return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
         `<div class="body"><div class="line">${esc(s.line)}</div>` +
@@ -711,7 +711,7 @@ async function refreshStoryboard() {
           : typeof data.detail === "string" ? data.detail : "no reason given";
         note.textContent = data.started === true
           ? `Scene ${btn.dataset.redo} redo started — Refresh in a bit to see the new still.`
-          : `Dashboard did not start the redo: ${why}`;
+          : `Pipeline server did not start the redo: ${why}`;
       } catch (e) {
         if (gen !== sbGen) return;
         note.textContent = "Redo failed: " + e.message;
@@ -791,7 +791,7 @@ async function refreshOutputs() {
       const url = `/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}`;
       const date = o.mtime ? new Date(o.mtime * 1000).toISOString().slice(0, 10) : "—";
       return `<tr><td>${esc(o.title)}${o.platform && o.platform !== "youtube" ? " · " + esc(o.platform) : ""}</td><td>${o.chapter}</td><td>${date}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
-        `<td><button class="small btn-solid" data-watch="${esc(url)}">Watch</button> <a class="dlbtn small btn-ghost" style="display:inline-block" href="${url}" target="_blank" rel="noopener" title="Open in new tab">↗</a> ` +
+        `<td><button class="small btn-solid" data-watch="${esc(url)}">Watch</button> <a class="dlbtn small btn-ghost" style="display:inline-block" href="${url}" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab">↗</a> ` +
         `<a class="dlbtn small" style="display:inline-block" href="${url}">Download</a></td></tr>`;
     }).join("")
       || '<tr><td colspan="5" class="dim">No finished episodes on disk yet.</td></tr>';
@@ -801,13 +801,6 @@ async function refreshOutputs() {
       p.scrollIntoView({ behavior: "smooth", block: "nearest" });
       p.play().catch(() => {});
     });
-    if (outs.length) {
-      const p = $("watch-player");
-      if (p && !p.dataset.src) {
-        p.dataset.src = "1";
-        p.src = `/api/outputs/${encodeURIComponent(outs[0].novel)}/${encodeURIComponent(outs[0].file)}`;
-      }
-    }
   } catch (e) {}
 }
 function showJob(j) {
@@ -1000,7 +993,7 @@ async function refreshSettings() {
     if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
     syncSegs();
     if (v.animation_style) $("ov-animation-style").value = v.animation_style;
-    if (v.music_track) loadMusicTracks(v.music_track);
+    loadMusicTracks(v.music_track || "");
     $("settings-summary").textContent = "Settings (live from pipeline server): " + (bits.join(" · ") || "—");
   } catch (e) { $("settings-summary").textContent = "Settings: pipeline server not responding (open the Settings tab to see details)"; }
 }
@@ -1058,7 +1051,6 @@ function syncCreateFromSettings(key, effective) {
     $("ov-subtitles").value = effective ? "1" : "0"; syncSegs();
   }
   refreshSettings();
-  primeOverridesFromSettings();
   refreshHealth();
 }
 function settingStatusText(key, res) {
@@ -1611,17 +1603,6 @@ async function loadMusicTracks(preselect) {
       `<option value="${esc(t)}" ${t === preselect ? "selected" : ""}>${esc(t)}</option>`).join("");
   } catch (e) {}
 }
-async function primeOverridesFromSettings() {
-  try {
-    const r = await fetch("/api/pipeline/settings");
-    if (!r.ok) return;
-    const v = (await r.json()).values || {};
-    if (v.subtitles !== undefined) $("ov-subtitles").value = v.subtitles ? "1" : "0";
-    syncSegs();
-    if (v.animation_style) $("ov-animation-style").value = v.animation_style;
-    loadMusicTracks(v.music_track || "");
-  } catch (e) {}
-}
 async function checkForUpdate() {
   try {
     const r = await fetch("/api/update/check");
@@ -1702,7 +1683,6 @@ async function pollDownloads() {
   fillPresets();
   setupDetect();
   refreshSettings();
-  primeOverridesFromSettings();
   loadDownloads();
   checkForUpdate();
   const jobs = await refreshJobs();
