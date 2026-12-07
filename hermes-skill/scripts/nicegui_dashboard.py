@@ -386,37 +386,39 @@ def _steps_text(phases):
 
 
 
-# Dark minimal tokens: bg #0B0C0E, surface #15171B, raised #1D2026, inset
-# #0E0F11, accent #7C3AED/#A78BFA, text #F2F4F8/#A3A8B3/#8E95A1. Radii 8/12/16.
+# Dark minimal tokens (aligned with anime_app): bg #08090A, surface #121417,
+# raised #171B22, inset #0A0B0E, accent #5E6AD2/#7170FF, sky #38BDF8,
+# text #F2F4F7/#C3CAD3/#8A8F98. Radii 8/12/16. Font: Inter.
 _DASH_CSS = """
-body{background:#0B0C0E;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F2F4F8;font-variant-numeric:tabular-nums}
-.nicegui-content{max-width:1280px;margin-inline:auto;width:100%;padding:24px;background:#0B0C0E}
-.q-layout,.q-page-container,.q-page{background:#0B0C0E}
-.q-btn{text-transform:none;letter-spacing:0;font-weight:500;border-radius:8px}
-.q-card{background:#15171B;border:1px solid rgba(255,255,255,.08);border-radius:12px;box-shadow:none}
-.q-dialog .q-card{border-radius:16px;background:#1D2026;box-shadow:0 24px 48px rgba(0,0,0,.45)}
-.q-field--outlined .q-field__control{background:#0E0F11;border-radius:8px}
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+body{background:#08090A;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F2F4F7;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+.nicegui-content{max-width:1280px;margin-inline:auto;width:100%;padding:24px;background:#08090A;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.q-layout,.q-page-container,.q-page{background:#08090A}
+.q-btn{text-transform:none;letter-spacing:0;font-weight:550;border-radius:8px}
+.q-card{background:#121417;border:1px solid rgba(255,255,255,.08);border-radius:12px;box-shadow:none}
+.q-dialog .q-card{border-radius:16px;background:#171B22;box-shadow:0 24px 48px rgba(0,0,0,.45)}
+.q-field--outlined .q-field__control{background:#0A0B0E;border-radius:8px}
 .q-field--outlined .q-field__control:before{border-color:rgba(255,255,255,.14)}
 .q-field--outlined .q-field__control:hover:before{border-color:rgba(255,255,255,.28)}
-.q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#A78BFA}
-.q-field--outlined .q-field__label{color:#A3A8B3}
-.q-tabs .q-tab{text-transform:none;font-weight:500;color:#A3A8B3}
-.q-tabs .q-tab--active{color:#C4B5FD}
-.q-tab__indicator{background:#A78BFA;height:2px}
+.q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7170FF}
+.q-field--outlined .q-field__label{color:#8A8F98}
+.q-tabs .q-tab{text-transform:none;font-weight:500;color:#C3CAD3}
+.q-tabs .q-tab--active{color:#A5B4FC}
+.q-tab__indicator{background:#5E6AD2;height:2px}
 .q-tabs{max-width:100%}
 .q-tabs__content{overflow-x:auto}
 .q-separator{background:rgba(255,255,255,.08)}
-:focus-visible{outline:2px solid #A78BFA;outline-offset:2px}
-.q-btn:focus-visible,.q-tab:focus-visible{box-shadow:inset 0 0 0 2px #A78BFA}
-.q-table th{color:#8E95A1;font-size:12px;font-weight:500;text-transform:none}
-.q-table tbody td{font-size:13px;color:#A3A8B3}
+:focus-visible{outline:2px solid #7170FF;outline-offset:2px}
+.q-btn:focus-visible,.q-tab:focus-visible{box-shadow:inset 0 0 0 2px #7170FF}
+.q-table th{color:#8A8F98;font-size:12px;font-weight:500;text-transform:none}
+.q-table tbody td{font-size:13px;color:#C3CAD3}
 .q-linear-progress{height:6px}
 .q-linear-progress__track{background:rgba(255,255,255,.08);opacity:1}
 .q-expansion-item .q-item{font-weight:500}
-.tx1{color:#F2F4F8}
-.tx2{color:#A3A8B3}
-.tx3{color:#8E95A1}
-.hint{font-size:13px;color:#A3A8B3}
+.tx1{color:#F2F4F7}
+.tx2{color:#C3CAD3}
+.tx3{color:#8A8F98}
+.hint{font-size:13px;color:#94A3C0}
 .q-field__native::placeholder{color:#8E95A1;opacity:1}
 .q-btn.btn-ghost{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.10)}
 .q-btn.btn-ghost .q-btn__content{color:#F2F4F8}
@@ -440,14 +442,14 @@ body.body--light .q-dialog .q-card{background:#FFFFFF;box-shadow:0 24px 48px rgb
 body.body--light .q-field--outlined .q-field__control{background:#F9FAFB}
 body.body--light .q-field--outlined .q-field__control:before{border-color:#D4D4D8}
 body.body--light .q-field--outlined .q-field__control:hover:before{border-color:#A1A1AA}
-body.body--light .q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#7C3AED}
+body.body--light .q-field--outlined.q-field--highlighted .q-field__control:after{border-color:#5E6AD2}
 body.body--light .q-field--outlined .q-field__label{color:#52525B}
 body.body--light .q-tabs .q-tab{color:#52525B}
-body.body--light .q-tabs .q-tab--active{color:#6D28D9}
-body.body--light .q-tab__indicator{background:#7C3AED}
+body.body--light .q-tabs .q-tab--active{color:#4F46E5}
+body.body--light .q-tab__indicator{background:#5E6AD2}
 body.body--light .q-separator{background:rgba(0,0,0,.08)}
-body.body--light :focus-visible{outline-color:#7C3AED}
-body.body--light .q-btn:focus-visible,body.body--light .q-tab:focus-visible{box-shadow:inset 0 0 0 2px #7C3AED}
+body.body--light :focus-visible{outline-color:#5E6AD2}
+body.body--light .q-btn:focus-visible,body.body--light .q-tab:focus-visible{box-shadow:inset 0 0 0 2px #5E6AD2}
 body.body--light .q-table th{color:#71717A}
 body.body--light .q-table tbody td{color:#3F3F46}
 body.body--light .q-linear-progress__track{background:rgba(0,0,0,.08)}
@@ -488,6 +490,15 @@ body.body--light .q-stepper .q-stepper__title{color:#52525B}
 body.body--light .q-stepper .q-stepper__tab--active .q-stepper__title{color:#17181C}
 @media (max-width:900px){.settings-nav-col{flex-direction:row;flex-wrap:wrap;width:100%!important}.settings-nav-col .q-btn{width:auto}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+.dash-side{position:fixed;left:0;top:0;width:240px;height:100vh;overflow-y:auto;padding:16px 12px;background:#0F1011;border-right:1px solid rgba(255,255,255,.08);z-index:6}
+.nicegui-content{margin-left:256px!important}
+.dash-side .q-tabs .q-tab{justify-content:flex-start;color:#C3CAD3;min-height:44px;border-radius:8px;margin:2px 0}
+.dash-side .q-tabs .q-tab--active{color:#EEF1F9;background:rgba(94,106,210,.18)}
+.dash-side .q-tab__indicator{background:#5E6AD2;width:3px;height:auto;left:0!important}
+@media (max-width:640px){.dash-side{position:static;width:auto;height:auto}.nicegui-content{margin-left:auto!important}.dash-side .q-tabs__content{flex-direction:row!important;overflow-x:auto}}
+body.body--light .dash-side{background:#FFFFFF;border-right-color:#E4E4E7}
+body.body--light .dash-side .q-tabs .q-tab{color:#52525B}
+body.body--light .dash-side .q-tabs .q-tab--active{color:#17181C;background:rgba(94,106,210,.12)}
 """
 
 
@@ -504,9 +515,9 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                  "render_cost": None, "tokens_enabled": False, "starting": False,
                  "queue": []}  # guard: chapter set_options/set_value refires on_change
         ui.add_css(_DASH_CSS)
-        ui.colors(primary="#7C3AED", secondary="#3A3F4A", accent="#A78BFA",
-                  info="#A78BFA", positive="#34D399", warning="#F59E0B",
-                  negative="#DC2626", dark="#15171B", dark_page="#0B0C0E")
+        ui.colors(primary="#5E6AD2", secondary="#23252A", accent="#38BDF8",
+                  info="#38BDF8", positive="#10B981", warning="#E6B23C",
+                  negative="#E66A5C", dark="#121417", dark_page="#08090A")
         # Theme persisted in a cookie (DarkMode itself has no storage);
         # no cookie -> dark, matching the previous default.
         dm = ui.dark_mode(value=request.cookies.get("studio_theme") != "light")
@@ -533,7 +544,6 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                 return f"{base}/videos/{name}"
             return f"{base}/novels/{nid}/videos/{name}"
         with ui.row().classes("items-center gap-4"):
-            ui.label("Studio").classes("text-xl font-semibold tx1")
             ui.space()
             els["b_tasks"] = ui.button("Progress", on_click=lambda: _switch_tab(tab_progress)).props("flat").classes("btn-ghost rounded-lg")
             els["b_problems"] = ui.button("Problems", on_click=lambda: _switch_tab(tab_problems)).props("flat").classes("btn-ghost rounded-lg")
@@ -590,24 +600,32 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
             except Exception:
                 pass
 
-        with ui.tabs(on_change=lambda e: _on_tab_change(e)).props('dense align="left"') as tabs:
-            tab_episode = ui.tab("Episode", icon="movie")
-            tab_progress = ui.tab("Progress", icon="sync")
-            tab_ready = ui.tab("Readiness", icon="check_circle")
-            tab_scenes = ui.tab("Scenes", icon="photo_library")
-            tab_watch = ui.tab("Watch", icon="play_circle")
-            tab_problems = ui.tab("Problems", icon="warning")
-            tab_settings = ui.tab("Settings", icon="settings")
-            with tab_progress:
-                els["tab_badge_progress"] = ui.badge("", color="warning").props("round")
-                els["tab_badge_progress"].set_visibility(False)
-            with tab_ready:
-                els["tab_badge_ready"] = ui.badge("!", color="negative")
-                els["tab_badge_ready"].set_visibility(False)
-            with tab_problems:
-                els["tab_badge_problems"] = ui.badge("", color="negative").props("round")
-                els["tab_badge_problems"].set_visibility(False)
-        with ui.tab_panels(tabs, value=tab_episode).classes("w-full pt-4"):
+        with ui.element("div").classes("dash-side"):
+            ui.label("Studio").classes("text-lg font-semibold tx1 pt-2 pb-1")
+            ui.label("Anime pipeline").classes("text-xs tx2 pb-2")
+            with ui.tabs(on_change=lambda e: _on_tab_change(e)).props('vertical dense') as tabs:
+                tab_episode = ui.tab("Episode", icon="movie")
+                tab_progress = ui.tab("Progress", icon="sync")
+                tab_ready = ui.tab("Readiness", icon="check_circle")
+                tab_scenes = ui.tab("Scenes", icon="photo_library")
+                tab_watch = ui.tab("Watch", icon="play_circle")
+                tab_problems = ui.tab("Problems", icon="warning")
+                tab_settings = ui.tab("Settings", icon="settings")
+                with tab_progress:
+                    els["tab_badge_progress"] = ui.badge("", color="warning").props("round")
+                    els["tab_badge_progress"].set_visibility(False)
+                with tab_ready:
+                    els["tab_badge_ready"] = ui.badge("!", color="negative")
+                    els["tab_badge_ready"].set_visibility(False)
+                with tab_problems:
+                    els["tab_badge_problems"] = ui.badge("", color="negative").props("round")
+                    els["tab_badge_problems"].set_visibility(False)
+        _initial_tab = {"Episode": tab_episode, "Progress": tab_progress,
+                        "Readiness": tab_ready, "Scenes": tab_scenes,
+                        "Watch": tab_watch, "Problems": tab_problems,
+                        "Settings": tab_settings}.get(
+            request.query_params.get("tab", ""), tab_episode)
+        with ui.tab_panels(tabs, value=_initial_tab).classes("w-full pt-4"):
             with ui.tab_panel(tab_episode):
                 with ui.card().classes("w-full p-5"):
                     ui.label("Make an episode").classes("text-base font-semibold tx1")
