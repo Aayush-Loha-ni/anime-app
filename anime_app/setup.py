@@ -35,7 +35,7 @@ from pathlib import Path
 import clients
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "hermes-skill" / "scripts"
+SCRIPTS = ROOT / "anime_app" / "hermes-skill" / "scripts"
 
 
 def _first_existing(candidates, root=None):
@@ -64,7 +64,7 @@ def _first_glob(pattern):
 def _root_config(root):
     """Config under THIS root (not clients.py's module-global path)."""
     try:
-        data = json.loads((root / "hermes-skill" / "scripts" / "config.json")
+        data = json.loads((root / "anime_app" / "hermes-skill" / "scripts" / "config.json")
                           .read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
@@ -149,7 +149,7 @@ def detect(root=None, cfg=None, home=None):
         except Exception:
             return False
 
-    cfg_path = root / "hermes-skill" / "scripts" / "config.json"
+    cfg_path = root / "anime_app" / "hermes-skill" / "scripts" / "config.json"
     if not cfg_path.is_file():
         cfg_state = "missing"
     else:
@@ -286,7 +286,7 @@ def _apply_unlocked(root=None, fields=None, home=None):
     the template value, explicit "" clears it."""
     root = Path(root) if root else ROOT
     home = Path(home) if home else Path.home()
-    scripts = root / "hermes-skill" / "scripts"
+    scripts = root / "anime_app" / "hermes-skill" / "scripts"
     if not scripts.is_dir():
         raise RuntimeError(
             f"pipeline scripts not found at {scripts} -- reinstall the full "
@@ -477,7 +477,7 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
         except Exception as e:
             result["errors"].append({"service": name, "error": str(e)})
 
-    scripts = root / "hermes-skill" / "scripts"
+    scripts = root / "anime_app" / "hermes-skill" / "scripts"
     if want.get("llama"):
         if _svc_ok(health, "llm"):
             result["skipped"].append({"service": "llama", "reason": "already serving"})

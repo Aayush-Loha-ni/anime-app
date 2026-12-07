@@ -31,7 +31,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-SCRIPTS = ROOT / "hermes-skill" / "scripts"
+SCRIPTS = HERE / "hermes-skill" / "scripts"
 DB_PATH = HERE / "jobs.db"
 LOG_DIR = HERE / "logs"
 PROGRESS_FILE = ROOT / "progress_live.json"

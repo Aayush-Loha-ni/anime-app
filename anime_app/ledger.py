@@ -136,7 +136,7 @@ def resolve_native(root, symptom=None):
     root = Path(root)
     ledger = root / "issues.json"
     lock_path = ledger.with_suffix(".lock")  # issues.lock, as the ledger uses
-    ju = _load_json_util(root / "hermes-skill" / "scripts")
+    ju = _load_json_util(root / "anime_app" / "hermes-skill" / "scripts")
     try:
         with _LOCK:
             if ju is not None:

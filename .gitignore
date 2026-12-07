@@ -92,3 +92,4 @@ cosy-server/variants33/direct/
 # Installer build staging + output (regenerable via installer\make_installer.ps1)
 installer/build/
 dist/
+anime_app/hermes-skill/scripts/config.json

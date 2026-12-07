@@ -23,7 +23,7 @@ from pathlib import Path
 
 import httpx
 
-SCRIPTS = Path(__file__).resolve().parent.parent / "hermes-skill" / "scripts"
+SCRIPTS = Path(__file__).resolve().parent / "hermes-skill" / "scripts"
 CONFIG_PATH = SCRIPTS / "config.json"
 DASHBOARD_URL = "http://127.0.0.1:8000"
 

@@ -3,7 +3,8 @@
   Builds the Anime App portable package (and Setup.exe if Inno Setup exists).
 
 .DESCRIPTION
-  Stages code only -- anime_app + hermes-skill/scripts + rules +
+  Stages code only -- anime_app (with the pipeline vendored inside it at
+  anime_app/hermes-skill/scripts) + rules +
   cosy-server/server.py + the curated voice-tooling scripts (prep/install/
   hybrid/score family, scripts only) + launchers -- into
   build\staging\AnimeApp, generates
@@ -74,14 +75,15 @@ if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
-    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py')
-Copy-Tree (Join-Path $Root 'hermes-skill\scripts') (Join-Path $Staging 'hermes-skill\scripts') `
-    @('__pycache__', '.pytest_cache') @('*.pyc', 'config.json', 'test_*.py', 'gen_heldout.py')
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json')
+# The pipeline (hermes-skill/scripts + pipeline_server + modules) is VENDORED
+# inside anime_app/hermes-skill/scripts since the standalone reorganization --
+# it ships with the anime_app copy above; no separate staging step anymore.
 # pipeline/config.yaml ships verbatim and carries the dev machine's
 # absolute ComfyUI paths (gap-filler defaults; config.json wins on any
 # disagreement, and the wizard rewrites config.json from the tokenized
 # template) -- tokenize the staged copy like the template.
-$yamlPath = Join-Path $Staging 'hermes-skill\scripts\pipeline\config.yaml'
+$yamlPath = Join-Path $Staging 'anime_app\hermes-skill\scripts\pipeline\config.yaml'
 if (Test-Path $yamlPath) {
     Write-Utf8NoBom $yamlPath (HomeToken (Get-Content $yamlPath -Raw))
 }
@@ -176,7 +178,7 @@ function Tokenize-Deep($o) {
     }
 }
 $null = Tokenize-Deep $cfg
-Write-Utf8NoBom (Join-Path $Staging 'hermes-skill\scripts\config.template.json') `
+Write-Utf8NoBom (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json') `
     ($cfg | ConvertTo-Json -Depth 12)
 
 # --- empty working layout (legacy novel at root + novels registry) ---

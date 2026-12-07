@@ -1122,7 +1122,7 @@ class SetupTests(AnimeAppCase):
 
     def _setup_world(self):
         root = self.tmp / "inst"
-        scripts = root / "hermes-skill" / "scripts"
+        scripts = root / "anime_app" / "hermes-skill" / "scripts"
         scripts.mkdir(parents=True)
         (scripts / "config.template.json").write_text(json.dumps({
             "llm_exe": "__HOME__/llama-server/llama-cpp/llama-server.exe",
@@ -1166,14 +1166,14 @@ class SetupTests(AnimeAppCase):
         self.assertTrue((root / "novels" / "index.json").is_file())
         cfg2, _ = setup_mod.apply(root=root, fields={"quality": "final"}, home=home)
         self.assertEqual(cfg2["quality"], "final")
-        self.assertTrue((root / "hermes-skill" / "scripts"
+        self.assertTrue((root / "anime_app" / "hermes-skill" / "scripts"
                          / "config.json.bak-animeapp").is_file())
 
     def test_apply_tolerates_bom_template(self):
         # PS 5.1 wrote the template with a UTF-8 BOM once; json.loads rejects
         # that ("Unexpected UTF-8 BOM"). utf-8-sig reads must tolerate both.
         root, home = self._setup_world()
-        tpl = root / "hermes-skill" / "scripts" / "config.template.json"
+        tpl = root / "anime_app" / "hermes-skill" / "scripts" / "config.template.json"
         tpl.write_bytes(b"\xef\xbb\xbf" + tpl.read_bytes())
         import setup as setup_mod
         cfg, _ = setup_mod.apply(root=root, fields={}, home=home)
@@ -1276,7 +1276,7 @@ class SetupTests(AnimeAppCase):
         self.assertIn("Connect models", r["errors"][0]["error"])
 
     def _add_template_keys(self, root, extra):
-        tpl = root / "hermes-skill" / "scripts" / "config.template.json"
+        tpl = root / "anime_app" / "hermes-skill" / "scripts" / "config.template.json"
         data = json.loads(tpl.read_text(encoding="utf-8"))
         data.update(extra)
         tpl.write_text(json.dumps(data), encoding="utf-8")
@@ -1325,7 +1325,7 @@ class SetupTests(AnimeAppCase):
         with ThreadPoolExecutor(max_workers=4) as ex:
             list(ex.map(lambda i: setup_mod.apply(
                 root=root, fields={"quality": f"q{i}"}, home=home), range(4)))
-        scripts = root / "hermes-skill" / "scripts"
+        scripts = root / "anime_app" / "hermes-skill" / "scripts"
         cfg = json.loads((scripts / "config.json").read_text(encoding="utf-8"))
         self.assertIn(cfg["quality"], {"q0", "q1", "q2", "q3"})
         self.assertEqual(list(scripts.glob("config.json.tmp-*")), [])
@@ -1397,7 +1397,7 @@ class SetupTests(AnimeAppCase):
     def test_detect_root_token_state_fallback_glob_and_relative_cfg(self):
         root, home = self._setup_world()
         import setup as setup_mod
-        scripts = root / "hermes-skill" / "scripts"
+        scripts = root / "anime_app" / "hermes-skill" / "scripts"
         (scripts / "config.json").write_text(
             json.dumps({"a": "__ROOT__/videos"}), encoding="utf-8")
         d = setup_mod.detect(root=root, cfg={}, home=home)
@@ -1520,7 +1520,7 @@ class SetupTests(AnimeAppCase):
                 "llm_gguf": str(home / "llama-server" / "models" / "m.gguf")})
             self.assertEqual(r.status_code, 200)
             self.assertTrue(r.json()["applied"])
-            cfg = json.loads((root / "hermes-skill" / "scripts"
+            cfg = json.loads((root / "anime_app" / "hermes-skill" / "scripts"
                               / "config.json").read_text(encoding="utf-8"))
             self.assertTrue(cfg["llm_gguf"].endswith("m.gguf"))
             self.assertNotIn("__HOME__", json.dumps(cfg))
@@ -1532,7 +1532,7 @@ class SetupTests(AnimeAppCase):
         root, home = self._setup_world()
         from fastapi.testclient import TestClient
         app = server_mod.create_app(store=self.make_store(), root=root)
-        cfg_path = root / "hermes-skill" / "scripts" / "config.json"
+        cfg_path = root / "anime_app" / "hermes-skill" / "scripts" / "config.json"
         with TestClient(app) as client:
             r = client.post("/api/setup/apply", json={"llm_gguf": ""})
             self.assertEqual(r.status_code, 200, r.text)
@@ -2007,7 +2007,7 @@ class ParityTests(AnimeAppCase):
             self.assertEqual(calls, [])  # never escaped the /api prefix
 
     def test_quality_default_reads_root_config(self):
-        scripts = self.root / "hermes-skill" / "scripts"
+        scripts = self.root / "anime_app" / "hermes-skill" / "scripts"
         scripts.mkdir(parents=True)
         (scripts / "config.json").write_text(
             json.dumps({"quality": "final"}), encoding="utf-8")
