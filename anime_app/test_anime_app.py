@@ -693,7 +693,9 @@ class ComparisonTests(AnimeAppCase):
                        'id="settings-form"', 'id="preset-best"',
                        'id="watch-player"', 'id="delete-novel-btn"',
                        'id="studio-render"', 'id="studio-phase"',
-                       'id="studio-scenes-body"', 'id="import-file"'):
+                       'id="studio-scenes-body"', 'id="import-file"',
+                       'id="studio-sub"', 'data-studio-panel="panel-studio-scenes"',
+                       'data-studio-panel="panel-problems"'):
             self.assertIn(marker, html)
 
     def test_delete_novel_removes_folder(self):
