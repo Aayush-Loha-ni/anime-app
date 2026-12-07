@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anime Creator — Novel to YouTube Episode</title>
 <link rel="icon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
   :root { color-scheme: dark;
     --bg:#0C0913; --sidebar:#120E1E; --panel:#171224; --panel2:#221A36; --inset:#0A0714;
@@ -15,7 +18,9 @@
     --ok:#10B981; --warn:#E6B23C; --warn-txt:#F9A532; --bad:#FB7185; --err:#FDA4AF;
   }
   * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.5 "Inter","Segoe UI",system-ui,-apple-system,"PingFang SC",sans-serif; background:var(--bg); color:var(--txt); }
+  body { margin:0; font:14px/1.5 "Inter","Segoe UI",system-ui,-apple-system,"PingFang SC",sans-serif; background:var(--bg); color:var(--txt);
+    -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility; font-variant-numeric:tabular-nums; font-feature-settings:"liga" 1,"calt" 1; }
+  h1,h2,h3 { letter-spacing:-.015em; }
   * { scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
   ::-webkit-scrollbar { width:6px; height:6px; }
   ::-webkit-scrollbar-thumb { background:var(--line2); border-radius:99px; }

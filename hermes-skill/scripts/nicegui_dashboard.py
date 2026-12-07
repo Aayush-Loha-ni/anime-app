@@ -390,7 +390,7 @@ def _steps_text(phases):
 # surface #171224, raised #1E1832, inset #0A0714, sidebar #120E1E, primary
 # #7C3AED, hi #A78BFA, pink accent #EC4899, text #F4F1FA/#C9C2DC/#9A92B3.
 _DASH_CSS = """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:wght@400;600&display=swap');
 body{background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#F4F1FA;font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
 .nicegui-content{max-width:1280px;margin-inline:auto;width:100%;padding:24px;background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .q-layout,.q-page-container,.q-page{background:#0C0913}
@@ -418,6 +418,7 @@ body{background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Rob
 .tx1{color:#F4F1FA}
 .tx2{color:#C9C2DC}
 .tx3{color:#9A92B3}
+.font-semibold{letter-spacing:-.01em}
 .hint{font-size:13px;color:#94A3C0}
 .q-field__native::placeholder{color:#8E95A1;opacity:1}
 .q-btn.btn-ghost{background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.10)}
@@ -428,7 +429,7 @@ body{background:#0C0913;font-family:Inter,system-ui,-apple-system,"Segoe UI",Rob
 .q-btn.btn-danger{background:transparent}
 .q-btn.btn-danger .q-btn__content{color:#FCA5A5}
 .q-btn.btn-danger:hover{background:rgba(248,113,113,.12)}
-.log-well{background:#0E0F11;border:1px solid rgba(255,255,255,.07);border-radius:8px;padding:12px;color:#A3A8B3}
+.log-well{background:#0E0F11;border:1px solid rgba(255,255,255,.07);border-radius:8px;padding:12px;color:#A3A8B3;font-family:"JetBrains Mono",ui-monospace,Consolas,monospace;font-size:12.5px}
 .ok-tx{color:#6EE7B7}
 .err-tx{color:#FCA5A5}
 .q-btn.preset-best{background:rgba(245,158,11,.10);border:1px solid rgba(245,158,11,.40)}
