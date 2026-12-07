@@ -18,9 +18,16 @@ name: Release
 permissions:
   contents: write
 
+# Serialize runs of the same ref so two rapid tag pushes (or a rerun racing
+# the original) cannot interleave uploads to the same release.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -31,18 +38,23 @@ jobs:
       - name: Determine version
         id: ver
         shell: powershell
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $v = $env:GITHUB_REF_NAME -replace '^v', ''
           } else {
-            $v = '${{ inputs.version }}'
+            $v = ($env:INPUT_VERSION -replace '^v', '').Trim()
+          }
+          if ($v -notmatch '^\d+(\.\d+)*([-\+][0-9A-Za-z.\-]+)?$') {
+            throw "invalid version '$v' (expected e.g. 1.0.0 or 1.1.0-beta.1, no leading v needed)"
           }
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
           Write-Host "version=$v"
 
       - name: Build installer and portable ZIP
         shell: powershell
-        run: .\installer\make_installer.ps1 -SetupExe -Version ${{ steps.ver.outputs.version }}
+        run: .\installer\make_installer.ps1 -SetupExe -Version "${{ steps.ver.outputs.version }}"
 
       - name: Verify artifacts and checksums
         shell: powershell
@@ -69,4 +81,5 @@ jobs:
             dist/AnimeApp-Portable.zip
             dist/SHA256SUMS.txt
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true

@@ -21,6 +21,12 @@ param(
     [switch]$SetupExe
 )
 $ErrorActionPreference = 'Stop'
+# $Version flows into the iscc /DAppVersion define and (in CI) an artifact
+# name, so it must be a plain dotted version: reject spaces/quotes/path
+# separators instead of letting them break Inno's command-line parsing.
+if ($Version -notmatch '^\d+(\.\d+)*([-\+][0-9A-Za-z.\-]+)?$') {
+    throw "invalid -Version '$Version' (expected e.g. 1.0.0 or 1.1.0-beta.1, no leading v)"
+}
 $Here = $PSScriptRoot
 $Root = Split-Path -Parent $Here
 if (-not $OutDir) { $OutDir = Join-Path $Root 'dist' }
@@ -42,15 +48,41 @@ function Write-Utf8NoBom($path, $text) {
     # json.loads on the file. Write BOM-free explicitly.
     [IO.File]::WriteAllText($path, $text, [Text.UTF8Encoding]::new($false))
 }
+# Tokenize THIS build machine's profile prefix ($env:USERPROFILE) -- plus,
+# generically, ANY C:\Users\<name>\ prefix (the committed config.json was
+# written on the dev machine; CI builds as a different user) -- so the
+# shipped template/config.yaml never embed a build machine's username.
+# The first-run wizard (anime_app/setup.py _substitute) reverses __HOME__
+# for every string value, so tokenizing any path-bearing value is safe.
+$HomePrefix = $env:USERPROFILE
+function HomeToken($s) {
+    if (-not $s) { return $s }
+    $out = [string]$s
+    if ($HomePrefix) {
+        $out = $out -replace [regex]::Escape($HomePrefix + '\'), '__HOME__\'
+        $out = $out -replace [regex]::Escape(($HomePrefix -replace '\\', '/') + '/'), '__HOME__/'
+    }
+    $out = $out -replace '(?i)[A-Z]:\\Users\\[^\\]+\\', '__HOME__\'
+    $out = $out -replace '(?i)[A-Z]:/Users/[^/]+/', '__HOME__/'
+    return $out
+}
 
 Write-Host "Staging -> $Staging"
 if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
-    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', '*.pyc')
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', '*.pyc', 'test_*.py')
 Copy-Tree (Join-Path $Root 'hermes-skill\scripts') (Join-Path $Staging 'hermes-skill\scripts') `
     @('__pycache__', '.pytest_cache') @('*.pyc', 'config.json', 'test_*.py', 'gen_heldout.py')
+# pipeline/config.yaml ships verbatim and carries the dev machine's
+# absolute ComfyUI paths (gap-filler defaults; config.json wins on any
+# disagreement, and the wizard rewrites config.json from the tokenized
+# template) -- tokenize the staged copy like the template.
+$yamlPath = Join-Path $Staging 'hermes-skill\scripts\pipeline\config.yaml'
+if (Test-Path $yamlPath) {
+    Write-Utf8NoBom $yamlPath (HomeToken (Get-Content $yamlPath -Raw))
+}
 Copy-Tree (Join-Path $Root 'rules') (Join-Path $Staging 'rules')
 
 New-Item -ItemType Directory -Force -Path (Join-Path $Staging 'cosy-server') | Out-Null
@@ -74,28 +106,6 @@ foreach ($f in 'install.bat', 'run_app.bat', 'requirements.txt', 'requirements-t
 
 # --- config.template.json from the live config, machine paths tokenized ---
 $cfg = Get-Content (Join-Path $Root 'hermes-skill\scripts\config.json') -Raw | ConvertFrom-Json
-# Tokenize THIS build machine's profile prefix ($env:USERPROFILE), not a
-# hard-coded username: building from any other account must produce the
-# same template instead of leaking that machine's absolute paths.
-$HomePrefix = $env:USERPROFILE
-function HomeToken($s) {
-    if (-not $s) { return $s }
-    $out = [string]$s
-    if ($HomePrefix) {
-        $out = $out -replace [regex]::Escape($HomePrefix + '\'), '__HOME__\'
-        $out = $out -replace [regex]::Escape(($HomePrefix -replace '\\', '/') + '/'), '__HOME__/'
-    }
-    # Any other C:\Users\<name>\ prefix (e.g. the committed config.json was
-    # written on the dev machine; CI builds as a different user): tokenize
-    # generically so the template never embeds a build machine's username.
-    $out = $out -replace '(?i)[A-Z]:\\Users\\[^\\]+\\', '__HOME__\'
-    $out = $out -replace '(?i)[A-Z]:/Users/[^/]+/', '__HOME__/'
-    return $out
-}
-foreach ($k in 'llm_gguf', 'llm_exe', 'llm_vlm_gguf', 'llm_vlm_mmproj',
-               'comfyui_input', 'comfyui_output') {
-    if ($cfg.PSObject.Properties.Name -contains $k) { $cfg.$k = HomeToken $cfg.$k }
-}
 Set-Prop $cfg 'comfyui_output_fallback' '__HOME__\AppData\Local\Comfy-Desktop\ComfyUI-Shared\output'
 Set-Prop $cfg 'comfy_exe' '__HOME__\AppData\Local\Programs\Comfy Desktop\Comfy Desktop.exe'
 Set-Prop $cfg 'output_dir' '__ROOT__\videos'
@@ -116,6 +126,25 @@ if ($lt) {
     $lt.extras = HomeToken $lt.extras
 }
 Set-Prop $cfg 'auto_tune' ([PSCustomObject]@{ image_steps = 25 })
+# Tokenize EVERY string value (not a fixed key list) so a path added to
+# config.json later cannot leak the build machine's username into the
+# template. Arrays/objects are mutated in place: returning an array
+# through the pipeline would unroll it ($null for [], scalar for length 1).
+function Tokenize-Deep($o) {
+    if ($o -is [string]) { return (HomeToken $o) }
+    if ($o -is [array]) {
+        for ($i = 0; $i -lt $o.Count; $i++) {
+            if ($o[$i] -is [string]) { $o[$i] = HomeToken $o[$i] }
+            else { $null = Tokenize-Deep $o[$i] }
+        }
+    } elseif ($o -is [PSCustomObject]) {
+        foreach ($p in $o.PSObject.Properties) {
+            if ($p.Value -is [string]) { $p.Value = HomeToken $p.Value }
+            else { $null = Tokenize-Deep $p.Value }
+        }
+    }
+}
+$null = Tokenize-Deep $cfg
 Write-Utf8NoBom (Join-Path $Staging 'hermes-skill\scripts\config.template.json') `
     ($cfg | ConvertTo-Json -Depth 12)
 
@@ -128,7 +157,10 @@ foreach ($d in 'chapters', 'videos', 'scenes', 'images', 'voice',
     # Safe extensions: chapter listing globs only *.txt/*.md.
     Write-Utf8NoBom (Join-Path $Staging "$d\.keep") ""
 }
-Write-Utf8NoBom (Join-Path $Staging 'novels\index.json') '{"version": 1, "novels": []}'
+# No novels\index.json is shipped: pipeline load_index() tolerates a
+# missing file ([]), and omitting it stops a Setup.exe upgrade from
+# overwriting the user's live novels registry with an empty one
+# ([Files] ignoreversion replaces every shipped file).
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $zip = Join-Path $OutDir 'AnimeApp-Portable.zip'
@@ -141,7 +173,8 @@ if ($SetupExe) {
     $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
     if (-not $iscc) {
         foreach ($cand in 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-                          'C:\Program Files\Inno Setup 6\ISCC.exe') {
+                          'C:\Program Files\Inno Setup 6\ISCC.exe',
+                          'C:\ProgramData\chocolatey\bin\ISCC.exe') {
             if (Test-Path $cand) { $iscc = $cand; break }
         }
     }

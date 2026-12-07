@@ -78,7 +78,7 @@ CONFIG_FILE = Path(__file__).parent / "config.json"
 
 def _home(*parts):
     # ponytail: portable %USERPROFILE% join. Identical to the old
-    # C:\Users\aayus literal on this machine; works on any box.
+    # literal home path on the dev machine; works on any box.
     return str(Path.home().joinpath(*parts))
 
 

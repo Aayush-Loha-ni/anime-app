@@ -46,7 +46,23 @@ AnimeApp/
   .venv/                created by install.bat
 ```
 
-Notes:
+## Releases (GitHub)
+
+Maintainer repo: `Aayush-Loha-ni/anime-app`. Each release attaches
+`AnimeApp-Setup.exe` (Inno Setup), `AnimeApp-Portable.zip`, and
+`SHA256SUMS.txt`. Verify any download against the sums file — e.g. in
+PowerShell, `(Get-FileHash .\AnimeApp-Setup.exe).Hash.ToLower()` should
+match the `AnimeApp-Setup.exe` line in `SHA256SUMS.txt`. Maintainers cut
+a release by pushing a `v*` tag (procedure in `.github/workflows/release.yml`
+in the repo); a manual workflow dispatch builds the same artifacts
+without publishing.
+
+Setup.exe installs per-user (no admin) to
+`%LOCALAPPDATA%\Programs\AnimeApp`; the optional post-install steps run
+`install.bat` (and `--tts` variant). Uninstall removes the program files
+and `.venv`; your novels, chapters and rendered videos are **not** deleted.
+
+## Notes:
 
 - Settings live in `hermes-skill/scripts/config.json`, generated from
   `config.template.json` by the wizard (previous file kept as
