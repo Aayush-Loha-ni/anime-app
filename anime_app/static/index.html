@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anime Creator — Novel to YouTube Episode</title>
+<script>try{var t=localStorage.getItem("anime-app-theme");if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme="dark";}</script>
 <link rel="icon" href="data:,">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -16,6 +17,15 @@
     --acc:#7C3AED; --acc-hi:#A78BFA; --acc-hover:#A78BFA; --acc-wash:rgba(124,58,237,.18);
     --acc2:#EC4899; --grad:linear-gradient(90deg,#7C3AED,#EC4899);
     --ok:#10B981; --warn:#E6B23C; --warn-txt:#F9A532; --bad:#FB7185; --err:#FDA4AF;
+    --topbar-bg:rgba(12,9,19,.82);
+  }
+  :root[data-theme="light"] { color-scheme: light;
+    --bg:#FAF8FF; --sidebar:#FFFFFF; --panel:#FFFFFF; --panel2:#F3EEFC; --inset:#FBF9FF;
+    --line:#E6DEF3; --line2:#C9BCE6; --line-soft:rgba(27,18,41,.08); --topbar-bg:rgba(250,248,255,.85);
+    --txt:#1B1229; --dim:#4A415E; --muted:#716A86; --faint:#8B84A3;
+    --acc:#7C3AED; --acc-hi:#7C3AED; --acc-hover:#8B5CF6; --acc-wash:rgba(124,58,237,.10);
+    --acc2:#DB2777; --grad:linear-gradient(90deg,#7C3AED,#EC4899);
+    --ok:#047857; --warn:#B45309; --warn-txt:#B45309; --bad:#E11D48; --err:#BE123C;
   }
   * { box-sizing: border-box; }
   body { margin:0; font:14px/1.5 "Inter","Segoe UI",system-ui,-apple-system,"PingFang SC",sans-serif; background:var(--bg); color:var(--txt);
@@ -24,7 +34,7 @@
   * { scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
   ::-webkit-scrollbar { width:6px; height:6px; }
   ::-webkit-scrollbar-thumb { background:var(--line2); border-radius:99px; }
-  ::-webkit-scrollbar-thumb:hover { background:#4A3F63; }
+  ::-webkit-scrollbar-thumb:hover { background:var(--line2); }
   .mono { font-family:ui-monospace,"Cascadia Mono","JetBrains Mono",Consolas,monospace; font-size:12.5px; }
   /* App shell: sidebar + main column, like the desktop apps in this niche. */
   .app { display:flex; min-height:100vh; }
@@ -48,7 +58,7 @@
   .nav-sub { display:none; flex-direction:column; gap:2px; margin:2px 0 4px 27px; }
   .nav-sub.open { display:flex; }
   .nav-sub a { padding:6px 10px; font-size:12.5px; border-radius:7px; }
-  .nav-sub a.active { background:var(--acc-wash, rgba(124,58,237,.20)); color:#fff; box-shadow:inset 0 0 0 1px rgba(167,139,250,.40); }
+  .nav-sub a.active { background:var(--acc-wash, rgba(124,58,237,.20)); color:var(--txt); box-shadow:inset 0 0 0 1px rgba(167,139,250,.40); }
   .side-spacer { flex:1; }
   .svc-list { border-top:1px solid var(--line); padding-top:12px; display:flex; flex-direction:column; gap:7px; }
   .svc { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--dim); }
@@ -58,7 +68,7 @@
   .side-foot { font-size:11px; color:var(--faint); margin-top:10px; }
   .mainwrap { flex:1; min-width:0; display:flex; flex-direction:column; }
   .topbar { display:flex; align-items:center; gap:12px; height:56px; padding:8px 24px;
-    border-bottom:1px solid var(--line-soft); background:rgba(8,9,10,.82);
+    border-bottom:1px solid var(--line-soft); background:var(--topbar-bg);
     position:sticky; top:0; backdrop-filter:blur(10px); z-index:5; }
   .topbar h2 { font-size:16px; margin:0; font-weight:600; line-height:1.3; }
   .topbar .crumb { color:var(--muted); font-size:12px; }
@@ -66,6 +76,12 @@
   .cmdk-trigger { display:flex; align-items:center; gap:8px; width:260px; height:34px; min-height:34px;
     padding:6px 10px; border-radius:8px; background:var(--inset); border:1px solid var(--line); color:var(--muted); font-size:12.5px; font-weight:400; }
   .cmdk-trigger:hover { border-color:var(--line2); background:var(--inset); }
+  .theme-btn { display:grid; place-items:center; width:34px; height:34px; border-radius:8px; background:var(--inset); border:1px solid var(--line); color:var(--muted); cursor:pointer; flex:none; }
+  .theme-btn:hover { color:var(--txt); border-color:var(--line2); background:var(--inset); }
+  .theme-btn svg { width:17px; height:17px; }
+  .theme-btn .icon-sun { display:none; }
+  :root[data-theme="light"] .theme-btn .icon-sun { display:block; }
+  :root[data-theme="light"] .theme-btn .icon-moon { display:none; }
   .cmdk-trigger kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
     border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
   main { padding:20px 24px 32px; width:100%; }
@@ -106,12 +122,12 @@
   section.panel h2 .sp { flex:1; }
   label { display:block; font-size:12.5px; font-weight:600; color:var(--dim); margin:12px 0 6px; letter-spacing:.02em; }
   select, input[type=text], textarea { width:100%; min-height:38px; padding:8px 10px; border-radius:8px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; font-family:inherit; }
-  select:hover, input[type=text]:hover, textarea:hover { border-color:#3A4048; }
+  select:hover, input[type=text]:hover, textarea:hover { border-color:var(--line2); }
   select:focus, input[type=text]:focus, textarea:focus { outline:none; border-color:var(--acc-hi); box-shadow:0 0 0 3px rgba(113,112,255,.25); }
   button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible, textarea:focus-visible, summary:focus-visible { outline:2px solid var(--acc-hi); outline-offset:2px; }
   select::placeholder, input::placeholder, textarea::placeholder { color:var(--faint); }
   button, a.dlbtn { min-height:36px; padding:7px 12px; border-radius:8px; border:1px solid var(--line2); background:var(--panel2); color:var(--txt); cursor:pointer; font-size:13.5px; font-weight:550; }
-  button:hover, a.dlbtn:hover { border-color:var(--acc-hi); background:#21242C; }
+  button:hover, a.dlbtn:hover { border-color:var(--acc-hi); background:var(--panel2); }
   button.primary { background:var(--acc); border:1px solid transparent; color:#fff; font-weight:600; width:100%; min-height:44px; padding:10px 16px; margin-top:0;
     border-radius:8px; font-size:14px; }
   button.primary:hover { filter:brightness(1.1); }
@@ -128,11 +144,11 @@
   .barrow .bar { flex:1; }
   .bar { height:8px; border:1px solid var(--line); border-radius:999px; overflow:hidden; background:var(--inset); }
   .bar > div { height:100%; width:0; background:var(--grad); transition:width .4s cubic-bezier(.2,.7,.2,1); }
-  pre.log { background:#050607; border:1px solid var(--line); border-radius:10px; padding:12px; height:180px; overflow:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace,"Cascadia Mono",Consolas,monospace; }
+  pre.log { background:var(--inset); border:1px solid var(--line); border-radius:10px; padding:12px; height:180px; overflow:auto; font-size:12px; line-height:1.55; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace,"Cascadia Mono",Consolas,monospace; }
   video { width:100%; border-radius:12px; border:1px solid var(--line-soft); background:#000; }
   table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:9px 8px; border-bottom:1px solid var(--line); }
   th { color:var(--muted); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; padding:8px; }
-  tbody tr:hover { background:rgba(255,255,255,.03); }
+  tbody tr:hover { background:rgba(124,58,237,.06); }
   tr.watched td { background:var(--acc-wash); }
   .tablewrap { overflow-x:auto; }
   td .mono, td.mono { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
@@ -149,7 +165,7 @@
   .dot.warn { color:var(--warn-txt); border-color:rgba(230,178,60,.45); }
   /* Embedded studio dashboard */
   .dash-window { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--inset); }
-  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:#101318; border-bottom:1px solid var(--line); }
+  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:var(--panel2); border-bottom:1px solid var(--line); }
   .dash-addr { flex:1; text-align:center; font-size:12px; color:var(--dim); background:var(--inset);
     border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-family:ui-monospace,Consolas,monospace; }
   .dash-window iframe { display:block; width:100%; height:calc(100vh - 152px); min-height:560px; border:0; background:var(--inset); }
@@ -178,7 +194,7 @@
   /* Toasts */
   #toasts { position:fixed; right:16px; bottom:16px; z-index:60; display:flex; flex-direction:column; gap:8px; }
   .toast { width:min(340px,calc(100vw - 32px)); display:flex; gap:8px; align-items:flex-start;
-    background:#171A20; border:1px solid var(--line2); border-left:3px solid var(--acc-hi); border-radius:10px;
+    background:var(--panel2); border:1px solid var(--line2); border-left:3px solid var(--acc-hi); border-radius:10px;
     padding:10px 12px; font-size:13px; color:var(--txt); box-shadow:0 12px 32px rgba(0,0,0,.45);
     animation:toastin 200ms cubic-bezier(.2,.7,.2,1); }
   .toast.ok { border-left-color:var(--ok); } .toast.err { border-left-color:var(--bad); }
@@ -188,7 +204,7 @@
   @keyframes toastin { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
   /* Command palette */
   #cmdk { position:fixed; inset:0; z-index:50; background:rgba(0,0,0,.55); }
-  .cmdk-panel { width:min(620px,92vw); margin:12vh auto 0; background:#14171C; border:1px solid rgba(255,255,255,.10);
+  .cmdk-panel { width:min(620px,92vw); margin:12vh auto 0; background:var(--panel2); border:1px solid var(--line2);
     border-radius:12px; box-shadow:0 24px 64px rgba(0,0,0,.5); overflow:hidden; }
   .cmdk-panel input[type=text] { border:none; border-radius:0; font-size:16px; min-height:48px; background:transparent; }
   .cmdk-panel input[type=text]:focus { box-shadow:none; border:none; }
@@ -197,7 +213,7 @@
     background:transparent; border:1px solid transparent; border-radius:8px; font-size:14px; }
   .cmdk-row kbd { margin-left:auto; font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--muted);
     border:1px solid var(--line2); border-radius:4px; padding:1px 5px; }
-  .cmdk-row.sel { background:var(--acc-wash); color:#fff; }
+  .cmdk-row.sel { background:var(--acc-wash); color:var(--txt); }
   .cmdk-empty { padding:14px; color:var(--muted); font-size:13px; }
   @media (prefers-reduced-motion: reduce) {
     .bar > div { transition:none; } .view, .toast { animation:none; }
@@ -243,6 +259,10 @@
       <div><h2 id="topbar-title">Create</h2><div class="crumb" id="topbar-crumb">Novel chapter → YouTube episode</div></div>
       <div class="sp"></div>
       <button type="button" id="cmdk-trigger" class="cmdk-trigger" title="Jump to a view or action (Ctrl+K)"><span class="cmdk-label">Jump to…</span><kbd>Ctrl K</kbd></button>
+      <button type="button" id="theme-toggle" class="theme-btn" title="Toggle light / dark mode" aria-label="Toggle light / dark mode">
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
       <a class="dlbtn small" href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener">Open Studio dashboard</a>
     </div>
 <main>
@@ -504,6 +524,26 @@ document.querySelectorAll("#studio-sub a").forEach(a => a.addEventListener("clic
 }));
 window.addEventListener("hashchange", () => showView(viewFromHash(location.hash), false));
 showView(viewFromHash(location.hash), false);
+// Light/dark theme: app choice is canonical; mirror it into the Studio
+// dashboard's studio_theme cookie (cookies ignore port) and reload the frame.
+function syncStudioTheme(reloadFrame) {
+  const th = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  document.cookie = `studio_theme=${th}; path=/; max-age=31536000; SameSite=Lax`;
+  const frame = $("dash-frame");
+  if (reloadFrame && frame && frame.src) frame.src = frame.src;
+  return th;
+}
+if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("anime-app-theme", next); } catch (e) {}
+  syncStudioTheme(true);
+});
+(function syncThemeOnLoad() {
+  const th = document.documentElement.dataset.theme === "light" ? "light" : "dark";
+  const m = document.cookie.match(/studio_theme=(light|dark)/);
+  if (!m || m[1] !== th) syncStudioTheme(true);
+})();
 // Command palette (Ctrl/Cmd+K).
 const COMMANDS = [
   { label: "Go to Create", hint: "1", run: () => showView("create", true) },
