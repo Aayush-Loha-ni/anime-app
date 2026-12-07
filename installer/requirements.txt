@@ -1,4 +1,4 @@
-# Anime App + pipeline runtime deps (installed into .venv by install.bat).
+# Anime Creator + pipeline runtime deps (installed into .venv by install.bat).
 # The producer runs under the same venv python (jobs spawn sys.executable),
 # so its imports live here too: requests/numpy/Pillow/PyYAML, plus slowapi
 # for the bundled :8000 dashboard.

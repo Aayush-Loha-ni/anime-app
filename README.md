@@ -1,67 +1,93 @@
-# Anime Series
+# Anime Creator
 
-Local anime episode pipeline: chapter text → script → images → clips → voice → assembly → QA → `videos/chNNN_youtube.mp4`.
-
-## Quick start
-
-1. From the project root, run `watchdog.bat`, then `Open Dashboard.bat`.
-2. Dashboard: `http://localhost:8000/` (source: `hermes-skill/scripts/pipeline_server.py`).
-3. Or CLI from `hermes-skill/`: `python scripts/episode_producer.py 63`.
-4. Tests from `hermes-skill/`: `python -m unittest discover -s scripts -p "test*.py"`.
-
-## Novels (more than one book)
-
-Each book is a self-contained folder with its own chapters, scripts, stills, voice, videos
-and cast. The engine (models, ComfyUI, the voice clone, the studio rules) is shared, and
-only one episode renders at a time.
-
-```
-novels/index.json      registry
-novels/<slug>/         one novel: chapters/ scenes/ images/ voice/ videos/ characters/ novel.json
-novels/Sinner's World/ the built-in book (`sinners_world`) lives here too
-```
-
-The built-in `sinners_world` novel lives at `novels/Sinner's World/` — its chapters, stills,
-voice, videos, characters, dataset, cast, pins and rights manifest all moved there together, so the
-project root holds only the shared engine.
-
-```bash
-cd hermes-skill
-python scripts/episode_producer.py --new-novel "My Novel"   # create novels/my_novel/
-python scripts/episode_producer.py 1 --novel my_novel        # render chapter 1 of it
-```
-
-The dashboard has a Novel picker and a "New novel" button; every API route takes
-`novel=<id>` and defaults to `sinners_world`.
-
-Each novel also owns its **look**: `novel.json` → `art_direction` sets the still/motion/negative
-prompt fragments (they replace the shared style's, and they reach the clip prompt too, so every
-episode of a book matches), and `art_direction.lora` attaches a per-novel style LoRA underneath the
-character's. The canon character designs live in that novel's `characters/characters.json`.
-
-A novel's style LoRA is trained from the book's **own stills**:
-
-```bash
-python _jobs/stage_style_dataset.py lotm_style lotm     # stills -> dataset/<key>_lora/
-python _jobs/train_style_lora.py lotm_style lotm        # ~2h, installs into ComfyUI
-```
-
-Then set `"lora": "lotm_style"` and `"trigger": "lotm_style"` in the novel's `art_direction`.
-
-An episode's length follows its chapter, not a policy: the breakdown asks for ~280 chars/scene
-(a scene per beat) and the only ceiling is what the LLM's answer fits in the context window, so
-every essential beat of the chapter lands on screen.
-
-Stack, config, and ownership notes: see `hermes-skill/README.md` and `hermes-skill/SKILL.md`.
-
-## Anime Creator app (this pipeline as an installable app)
-
-`anime_app/` is the whole pipeline behind one front door — creator UI,
-embedded Studio dashboard, service supervisor, and first-run model-connection
-wizard — shipped as `AnimeApp-Setup.exe` / portable ZIP from GitHub Releases
-(`Aayush-Loha-ni/anime-app`). Install → connect your existing models →
-novel chapter → episode, no watchdog/CLI needed.
+Turn novel chapters into finished anime episodes — locally, with your own AI models.
+One installable Windows app: create/import chapters → script → character stills →
+voice acting → animated clips → assembled episode with captions, publish kit included.
 
 ![Creator app](docs/shots/creator.jpg)
 
-![Embedded Studio dashboard](docs/shots/studio.jpg)
+## Download & install
+
+Grab the latest from [Releases](https://github.com/Aayush-Loha-ni/anime-creator/releases):
+`AnimeApp-Setup.exe` (installer) or `AnimeApp-Portable.zip` (extract anywhere).
+
+**You need on the machine** (the app connects to these; models are never bundled — they're tens of GB):
+
+- Windows 10/11, Python 3.11+ on PATH (tick "Add python.exe to PATH")
+- [ffmpeg](https://ffmpeg.org/download.html) on PATH (`winget install Gyan.FFmpeg.Shared`)
+- llama.cpp (`llama-server.exe`) with a script-model GGUF in `~/llama-server/models/`
+- ComfyUI (Desktop recommended) with a Qwen-Image stills model + MiniMax H3 video model
+- Optional voice stack: run `install.bat --tts` once (several GB), add your reference clip + transcript
+
+**First run:** run `install.bat` (once), then `run_app.bat` — the app opens at
+<http://127.0.0.1:8010/>. In **Connect models**: Detect → Apply settings → Start services.
+Status dots turn green as each model loads (1–4 min cold). Then create a novel, add
+chapters, and press **Generate**.
+
+## Features
+
+- **Create** — novels (create / rename / delete), multi-file chapter upload or paste,
+  batch rendering, episode presets, per-render overrides (quality, platform 16:9/9:16,
+  captions, voice speed, music), publish-kit download and direct publish behind a rights gate.
+- **Storyboard** — every scene with its still, hook score and status; edit lines/shot/mood,
+  set a per-scene animation style, redo individual scenes, contact sheet.
+- **History** — job queue with All/Running/Completed/Failed filters and search, distinct
+  cancel-current / cancel-all, plus finished episodes as thumbnail cards
+  (Watch / Download / Re-run with same settings / make a 9:16↔16:9 variant).
+- **Studio** — Episode, Progress (phase steps + live log), Scenes table, Readiness
+  (one-click preflight with rights/director approvals), and Problems diagnostics
+  with one-click native resolution. Left sub-menu jumps between panels.
+- **Settings** — all 31 pipeline settings grouped (Video/Voice/Audio/Look/Advanced/Expert)
+  with search, one-click presets (Fast draft / Balanced / Best quality), per-character
+  voice speeds and pronunciations, and a **visual animation-style picker**.
+- **Animation styles (7)** — Cinematic, Retro 90s cel, Painterly, Dark gothic, Ink noir,
+  Soft watercolor, and **Chibi cute** — each with a reference image rendered by the
+  pipeline itself; hover any thumbnail in Create/Storyboard/Studio/Settings to see it big.
+- **Connect models** — first-run detection wizard for llama.cpp/ComfyUI/TTS, model
+  downloads, voice preview and narrator-voice change, cost tracking, update checks.
+- Light/dark themes (follows your OS on first run), `Ctrl+K` command palette,
+  keyboard shortcuts `1–6`, fully local — nothing leaves your machine except an
+  optional update check and whatever *you* publish.
+
+## How it works
+
+```
+Browser UI (:8010) ── anime_app server (jobs, queue, supervisor, SQLite)
+                          │
+                          ├─ vendored pipeline (anime_app/hermes-skill/)
+                          │    producer + pipeline API (:8000, internal, auto-started)
+                          └─ llama.cpp :8080 · ComfyUI :8188 · Qwen3-TTS :5003
+```
+
+The pipeline (producer, style registry, ComfyUI workflows, pipeline API) is
+**vendored inside the app**, so an install is fully self-contained — no separate
+pipeline folder to set up. One episode renders at a time (single GPU); batch jobs queue.
+
+Data lives next to the install:
+
+```
+novels/<slug>/        one folder per book: chapters/ scenes/ images/ voice/ videos/
+anime_app/jobs.db     job queue + history        anime_app/logs/   render logs
+anime_app/hermes-skill/scripts/config.json      pipeline config (written by the wizard)
+```
+
+## Development
+
+```bash
+cd anime_app
+python -m uvicorn server:app --host 127.0.0.1 --port 8010
+python -m unittest discover -s . -p "test_*.py"     # app tests
+```
+
+- The vendored pipeline at `anime_app/hermes-skill/` is the source of truth for
+  rendering; the repo-root `hermes-skill/` tree is kept only for dev tooling (`_jobs/`).
+- Pipeline internals: `hermes-skill/SKILL.md`. Design audits: `anime_app/DESIGN_AUDIT.md`,
+  `anime_app/STANDALONE_AUDIT.md`.
+- Releases: tag `vX.Y.Z` → GitHub Actions builds `AnimeApp-Setup.exe` +
+  `AnimeApp-Portable.zip` + checksums (bump `APP_VERSION` in `anime_app/server.py`
+  and the sidebar footer in `anime_app/static/index.html` to match).
+
+## License
+
+MIT — see [LICENSE](LICENSE). Bring your own models; respect the licenses of the
+novels, voices, and models you use with it.

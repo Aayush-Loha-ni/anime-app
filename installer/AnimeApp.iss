@@ -1,4 +1,4 @@
-; Anime App -- Inno Setup script.
+; Anime Creator -- Inno Setup script.
 ; Build (needs Inno Setup 6 on the build machine):
 ;   installer\make_installer.ps1 -SetupExe
 ; or directly:
@@ -15,11 +15,11 @@
 
 [Setup]
 AppId={{7E3A1C4E-9B2D-4A61-8F0E-2C5D6B7A8010}
-AppName=Anime App
+AppName=Anime Creator
 AppVersion={#AppVersion}
-AppPublisher=Anime App
+AppPublisher=Anime Creator
 DefaultDirName={localappdata}\Programs\AnimeApp
-DefaultGroupName=Anime App
+DefaultGroupName=Anime Creator
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#OutDir}
@@ -27,14 +27,14 @@ OutputBaseFilename=AnimeApp-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayName=Anime App
+UninstallDisplayName=Anime Creator
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\Anime App"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
-Name: "{autodesktop}\Anime App"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
+Name: "{autoprograms}\Anime Creator"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
+Name: "{autodesktop}\Anime Creator"; Filename: "{app}\run_app.bat"; WorkingDir: "{app}"
 
 [UninstallDelete]
 ; Only the regenerable dependency tree (GBs). User data under {app}
@@ -55,4 +55,4 @@ Filename: "{app}\install.bat"; Parameters: "--tts --no-pause"; \
   Description: "Install dependencies + TTS voice stack (several GB)"; \
   Flags: postinstall skipifsilent unchecked
 Filename: "{app}\run_app.bat"; \
-  Description: "Launch Anime App"; Flags: nowait postinstall skipifsilent unchecked
+  Description: "Launch Anime Creator"; Flags: nowait postinstall skipifsilent unchecked

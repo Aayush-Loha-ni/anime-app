@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Builds the Anime App portable package (and Setup.exe if Inno Setup exists).
+  Builds the Anime Creator portable package (and Setup.exe if Inno Setup exists).
 
 .DESCRIPTION
   Stages code only -- anime_app (with the pipeline vendored inside it at

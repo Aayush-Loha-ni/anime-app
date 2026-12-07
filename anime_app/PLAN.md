@@ -122,7 +122,7 @@ template. Never blocks the render.
       folder, installing, applying, and hitting all-green health against
       this machine's real models. 50 tests pass. Models are NOT bundled
       (tens of GB, per-machine) — connected instead, as designed.
-- [x] GitHub distribution: private repo `Aayush-Loha-ni/anime-app` created
+- [x] GitHub distribution: public repo `Aayush-Loha-ni/anime-creator` created
       and pushed (release-inputs commit only; unrelated working-tree WIP
       not included). `.github/workflows/release.yml` builds Setup.exe
       (Inno via Chocolatey) + portable ZIP + SHA256SUMS on `v*` tags;

@@ -1,4 +1,4 @@
-# Anime App — install & first run
+# Anime Creator — install & first run
 
 This package contains the **code** (creator app + full anime pipeline +
 TTS server). It does **not** contain the AI models — those stay where they
@@ -24,7 +24,7 @@ You need on the machine:
 1. Extract the ZIP anywhere (short path, no special chars — e.g.
    `C:\AnimeApp`), or run Setup.exe.
 2. Run `install.bat` (add `--tts` for the voice stack). It creates `.venv`,
-   installs dependencies, and puts an "Anime App" shortcut on the Desktop.
+   installs dependencies, and puts an "Anime Creator" shortcut on the Desktop.
 3. Run `run_app.bat` → browser opens at http://127.0.0.1:8010/
 4. In the page's **Connect models** panel: **Detect** (fills in your
    llama/ComfyUI paths), **Apply settings**, then **Start services**.
