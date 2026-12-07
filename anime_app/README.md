@@ -68,6 +68,11 @@ python hermes-skill/scripts/episode_producer.py <chapter> --novel <id> --platfor
 | `GET /api/jobs/{id}/video` | Stream the rendered episode |
 | `GET /api/jobs/{id}/kit?refresh=1` | ZIP: mp4 + cover.jpg + copy.txt + subs.srt + script.json (as available); `refresh=1` rebuilds instead of serving the cache |
 | `GET /api/outputs`, `GET /api/outputs/{novel}/{file}` | Finished episodes on disk |
+| `POST /api/jobs/continue` | Resume interrupted episode(s) (`produce_episode(preserve=True)`, tracked as jobs) |
+| `POST /api/jobs/cancel-all` | Cancel every queued/running job |
+| `POST /api/novels` `{title}` | Create a novel folder (producer `--new-novel`) |
+| `GET /api/novels/{id}/chapters/{ch}/board` | Storyboard contact sheet JPEG (producer `--board`) |
+| `GET/POST/PUT/PATCH/DELETE /api/pipeline/{path}` | The full dashboard API, proxied untouched to :8000 (status/settings/workbench/pins/review/tokens/tuning/issues/approve/...) — 502 when the dashboard is down |
 | `GET /api/setup/status` | Detect installed llama/ComfyUI/models/TTS deps on this machine |
 | `POST /api/setup/apply` | Write `config.json` from the template (+ wizard paths; backup kept) |
 | `POST /api/services/start` `{llama,tts,comfyui,dashboard}` | Start down services only (healthy ones skipped) |
@@ -78,6 +83,24 @@ episode at a time anyway. A job left `running` by a restart becomes
 `interrupted`; its files on disk remain downloadable. If `jobs.db` is
 corrupt at startup it is renamed to `jobs.db.corrupt-<timestamp>` and
 recreated fresh (job history is lost; episode files are untouched).
+
+## Full-pipeline parity
+
+The app is the whole pipeline's front door now, in three layers:
+
+- **Native creator flow** — jobs (render/resume/cancel/cancel-all, batch,
+  platform youtube/landscape/tiktok), storyboard with grip/no-face,
+  contact sheets, new-novel creation, publish kits, voice preview.
+- **Embedded Studio dashboard** — the complete :8000 NiceGUI dashboard
+  (workbench, settings, readiness/rights, tuning) framed into the page;
+  the app supervises and auto-starts it like every other service.
+- **`/api/pipeline/*` proxy** — every remaining dashboard API route,
+  untouched, for anything the two UIs don't surface.
+
+A supervisor loop inside the app replaces `watchdog.bat`: it restarts
+downed services between jobs, recovers a dead ComfyUI port mid-render,
+never resurrects llama/TTS while a render owns the GPU, and kills only
+verified zombie llama-servers. Disable with `ANIME_APP_SUPERVISOR=0`.
 
 ## Install on a machine (installer)
 

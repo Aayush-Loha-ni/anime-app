@@ -11,3 +11,9 @@ numpy>=1.26
 Pillow>=10
 PyYAML>=6
 slowapi>=0.1.9
+# The bundled :8000 dashboard (pipeline_server.py) mounts its NiceGUI studio
+# UI at /v3 in __main__; without this the dashboard API serves but the
+# studio UI does not. The app iframes it, so it is part of the product.
+# <4: mount_v3 targets the 3.x API (dev-verified on 3.17.1); a future major
+# could break the mount silently (the dashboard only prints a warning).
+nicegui>=3,<4

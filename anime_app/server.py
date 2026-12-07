@@ -14,20 +14,25 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+import httpx
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 import clients
 import setup as setup_mod
-from jobs import JobStore, chapter_numbers, find_output, novels_module
+from jobs import (SCRIPTS, JobStore, chapter_numbers, find_output,
+                  novels_module)
+from supervisor import Supervisor
 
 HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
@@ -40,6 +45,15 @@ class CreateJobReq(BaseModel):
     chapter: int = Field(gt=0)
     end_chapter: int | None = None  # batch: every existing chapter in [chapter, end]
     quality: str | None = None  # "fast" | "final"; applied via dashboard
+    platform: str = "youtube"  # youtube|landscape|tiktok|vertical|reels|shorts
+
+
+PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
+                    "reels", "shorts"}
+
+
+class CreateNovelReq(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
 
 
 class RedoReq(BaseModel):
@@ -95,7 +109,8 @@ def _resolved_output(job, root=None):
     containment anyway so a stale/tampered row can never serve arbitrary
     files (same rule /api/outputs already applies)."""
     output = Path(job["output"]) if job.get("output") else find_output(
-        job["novel"], job["chapter"], root=root)
+        job["novel"], job["chapter"], root=root,
+        platform=job.get("platform") or "youtube")
     if not output or not Path(output).is_file():
         return None, None
     novel = novels_module().get_novel(job["novel"], root=root)
@@ -200,6 +215,43 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
     return dest
 
 
+_grip_fn = None
+_grip_tried = False
+_grip_lock = threading.Lock()
+
+
+def _scene_grip(line, first):
+    """pipeline.viral_narration.scene_grip, loaded by path (stdlib-only
+    module; same trick as novels.py). None when unavailable -- the
+    storyboard degrades to no grip score instead of failing."""
+    global _grip_fn, _grip_tried
+    if not _grip_tried:
+        # Lock + recheck: concurrent first calls (threadpool) must not
+        # exec the module twice or observe the half-loaded state. The
+        # flag is set only under the lock, after the attempt finished.
+        with _grip_lock:
+            if not _grip_tried:
+                _grip_tried = True
+                try:
+                    import importlib.util
+                    import sys as _sys
+                    path = SCRIPTS / "pipeline" / "viral_narration.py"
+                    spec = importlib.util.spec_from_file_location(
+                        "anime_viral", path)
+                    mod = importlib.util.module_from_spec(spec)
+                    _sys.modules[spec.name] = mod
+                    spec.loader.exec_module(mod)
+                    _grip_fn = mod.scene_grip
+                except Exception:
+                    _grip_fn = None
+    if _grip_fn is None:
+        return None
+    try:
+        return _grip_fn(str(line), bool(first))
+    except Exception:
+        return None
+
+
 def _redo_detail(body):
     """Human text from a dashboard redo body of unknown shape: FastAPI
     {"detail": ...}, slowapi {"error": ...}, redo {"reason": ...}, a
@@ -214,11 +266,14 @@ def _redo_detail(body):
     return str(detail)[:500] if detail else ""
 
 
-def create_app(store=None, root=None, kit_dir=None, service_starter=None):
+def create_app(store=None, root=None, kit_dir=None, service_starter=None,
+               supervisor_enabled=None):
     # Lazy default store: merely importing this module (uvicorn server:app,
     # or the test suite) must not open the production jobs.db -- JobStore's
     # boot recovery would mark a genuinely running job "interrupted".
     holder = {"store": store}
+    injected_store = store is not None
+    sup_holder = {"sup": None}
 
     def get_store():
         if holder["store"] is None:
@@ -227,10 +282,30 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
             app.state.store = holder["store"]
         return holder["store"]
 
+    def get_supervisor():
+        if sup_holder["sup"] is None:
+            sup_holder["sup"] = Supervisor(store=get_store(), root=root)
+        return sup_holder["sup"]
+
+    def supervisor_on():
+        # Real runs (uvicorn server:app, no injected store) supervise by
+        # default; tests inject a store and stay quiet unless they ask.
+        # ANIME_APP_SUPERVISOR=0/1 overrides either way.
+        if supervisor_enabled is not None:
+            return bool(supervisor_enabled)
+        env = os.environ.get("ANIME_APP_SUPERVISOR")
+        if env is not None:
+            return env != "0"
+        return not injected_store
+
     @asynccontextmanager
     async def lifespan(app):
         get_store().start()
+        if supervisor_on():
+            get_supervisor().start()
         yield
+        if sup_holder["sup"] is not None:
+            sup_holder["sup"].stop()
         get_store().stop()
 
     app = FastAPI(title="Anime App", lifespan=lifespan)
@@ -354,9 +429,12 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
                 chars = [str(c) for c in chars]
             else:
                 chars = []
+            full_line = str(s.get("narration") or s.get("dialogue") or "")
             out.append({
                 "scene": num,
-                "line": str(s.get("narration") or s.get("dialogue") or "")[:240],
+                "line": full_line[:240],
+                "grip": _scene_grip(full_line, num == 1),
+                "no_face": f"ch{chapter:03d}_echofail{num:02d}.flag" in names,
                 "shot": str(s.get("shot_size") or ""),
                 "mood": str(s.get("mood") or ""),
                 "characters": chars,
@@ -390,10 +468,13 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
             raise HTTPException(502, f"TTS server error: {e}")
         return Response(content=wav, media_type="audio/wav")
 
-    @app.post("/api/jobs", status_code=202)
-    def create_job(req: CreateJobReq):
+    def _enqueue(req: CreateJobReq, kind: str):
         if req.quality not in (None, "fast", "final"):
             raise HTTPException(422, "quality must be 'fast' or 'final'")
+        platform = str(req.platform or "youtube").lower()
+        if platform not in PLATFORM_CHOICES:
+            raise HTTPException(
+                422, f"platform must be one of {sorted(PLATFORM_CHOICES)}")
         # Range shape (422) before existence (404): a reversed/oversized
         # range is malformed whatever the novel holds. The cap counts the
         # span, not just existing chapters -- a typo'd end must not queue
@@ -420,7 +501,12 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
             if not targets:  # chapter files deleted between the checks above
                 raise HTTPException(
                     404, f"no chapters in {req.novel} {req.chapter}..{req.end_chapter}")
-        quality = req.quality or clients.engine_config().get("quality", "fast")
+        # Default quality reads THIS root's config (clients.engine_config
+        # is pinned to clients.py's own tree -- identical in the shipped
+        # layout, wrong for an injected/custom root).
+        _cfg = (setup_mod._root_config(Path(root)) if root
+                else clients.engine_config())
+        quality = req.quality or _cfg.get("quality") or "fast"
         # Quality is applied by the worker at launch time (config.json is
         # global -- applying at click time would let a later click rewrite
         # an earlier queued job's quality). quality_applied updates then.
@@ -428,10 +514,24 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
         # re-submitting a chapter that is already queued/running returns the
         # existing job instead of queueing a second identical render.
         jobs, deduped = get_store().create_many(
-            [(req.novel, c, quality) for c in targets])
+            [(req.novel, c, quality, platform, kind) for c in targets])
         return {"job_id": jobs[0]["id"], "job_ids": [j["id"] for j in jobs],
-                "deduplicated": deduped,
+                "deduplicated": deduped, "kind": kind, "platform": platform,
                 "poll_after_sec": POLL_AFTER_SEC, "job": jobs[0], "jobs": jobs}
+
+    @app.post("/api/jobs", status_code=202)
+    def create_job(req: CreateJobReq):
+        return _enqueue(req, "render")
+
+    @app.post("/api/jobs/continue", status_code=202)
+    def continue_job(req: CreateJobReq):
+        """Resume interrupted episode(s): producer preserve=True semantics
+        (dashboard /api/continue parity), tracked as app jobs."""
+        return _enqueue(req, "continue")
+
+    @app.post("/api/jobs/cancel-all")
+    def cancel_all_jobs():
+        return get_store().cancel_all()
 
     @app.get("/api/jobs")
     def list_jobs():
@@ -534,8 +634,12 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
             vdir = n.videos_dir()
             if not vdir.is_dir():
                 continue
-            for p in vdir.glob("*_youtube*.mp4"):
-                m = re.search(r"ch(\d+)_youtube", p.stem)
+            for p in vdir.glob("*_*.mp4"):
+                # Anchored like jobs.find_output: a stray file merely
+                # containing "ch<digits>_<platform>" ("snatch2_tiktok.mp4")
+                # is not an episode.
+                m = re.match(r"^ch(\d+)_(youtube|tiktok|landscape|reels|shorts|vertical)"
+                             r"(?:\.v\d+)?$", p.stem)
                 if not m:
                     continue
                 try:
@@ -543,7 +647,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
                 except OSError:
                     continue  # deleted mid-scan (e.g. rotation); not fatal
                 out.append({"novel": n.id, "title": n.title,
-                            "chapter": int(m.group(1)), "file": p.name,
+                            "chapter": int(m.group(1)), "platform": m.group(2),
+                            "file": p.name,
                             "size": st.st_size, "mtime": st.st_mtime})
         return sorted(out, key=lambda x: x["mtime"], reverse=True)[:100]
 
@@ -558,6 +663,147 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None):
         if vdir not in target.parents or not target.is_file():
             raise HTTPException(404, "file not found")
         return FileResponse(target, media_type="video/mp4", filename=filename)
+
+    # -- Native producer-CLI parity (no dashboard needed) ------------------
+    @app.post("/api/novels", status_code=201)
+    def create_novel(req: CreateNovelReq):
+        """Producer --new-novel as a subprocess (same create_novel code path
+        as the dashboard's POST /api/novels). Rights approval for the new
+        book still happens in the dashboard Readiness tab (or the
+        /api/pipeline proxy below) before its first render."""
+        title = req.title.strip()
+        if not title:
+            raise HTTPException(422, "title is required")
+        mod = novels_module()
+        try:
+            before_ids = {n.id for n in mod.list_novels(root=root)}
+        except Exception:
+            before_ids = set()
+        cmd = [sys.executable, str(SCRIPTS / "episode_producer.py"),
+               "--new-novel", title]
+        try:
+            r = subprocess.run(cmd, cwd=str(SCRIPTS.parent),
+                               capture_output=True, text=True, timeout=180,
+                               encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "creating the novel timed out")
+        if r.returncode != 0:
+            tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+            raise HTTPException(
+                502, "producer --new-novel failed: "
+                     + (" | ".join(tail[-3:]) if tail else f"exit {r.returncode}"))
+        # Find the novel this call CREATED, not slugify(title): on a slug
+        # collision create_novel suffixes the new id (<slug>_2), and
+        # slugify would happily return the pre-existing novel as if it
+        # were the one just created.
+        novel = None
+        try:
+            fresh = [n for n in mod.list_novels(root=root)
+                     if n.id not in before_ids]
+        except Exception:
+            fresh = []
+        if fresh:
+            novel = next((n for n in fresh if n.title == title), fresh[0])
+        if novel is None:
+            slug = mod.slugify(title) if hasattr(mod, "slugify") else title
+            novel = mod.get_novel(slug, root=root)
+        if novel is None:
+            for n in mod.list_novels(root=root):
+                if n.title == title:
+                    novel = n
+                    break
+        if novel is None:
+            raise HTTPException(
+                500, f"novel folder created but {title!r} not found in the registry")
+        return {"id": novel.id, "title": novel.title, "chapters": []}
+
+    def _sheet_fresh(sheet, novel, chapter):
+        """True when the sheet on disk is at least as new as every still it
+        is built from -- then serving it beats a producer subprocess (and
+        its threadpool thread) on every GET."""
+        if not sheet.is_file():
+            return False
+        try:
+            newest = sheet.stat().st_mtime
+            for p in novel.images_dir().glob(f"ch{chapter:03d}_*.png"):
+                try:
+                    newest = max(newest, p.stat().st_mtime)
+                except OSError:
+                    pass
+            return sheet.stat().st_mtime >= newest
+        except OSError:
+            return False
+
+    @app.get("/api/novels/{novel_id}/chapters/{chapter}/board")
+    def chapter_board(novel_id: str, chapter: int):
+        """Storyboard contact sheet (producer --board): regenerated from the
+        chapter's stills into the novel's videos dir and served."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        sheet = novel.videos_dir() / f"ch{chapter:03d}_storyboard.jpg"
+        if _sheet_fresh(sheet, novel, chapter):
+            return FileResponse(sheet, media_type="image/jpeg",
+                                filename=sheet.name)
+        cmd = [sys.executable, str(SCRIPTS / "episode_producer.py"),
+               "--board", str(chapter), "--novel", novel_id]
+        try:
+            r = subprocess.run(cmd, cwd=str(SCRIPTS.parent),
+                               capture_output=True, text=True, timeout=900,
+                               encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "contact sheet generation timed out")
+        except OSError as e:
+            raise HTTPException(502, f"could not run board generator: {e}")
+        # A producer that failed (or exited 0 having found no stills) must
+        # not resurrect a STALE sheet from an earlier render as a 200.
+        if sheet.is_file() and (r.returncode == 0
+                                or _sheet_fresh(sheet, novel, chapter)):
+            return FileResponse(sheet, media_type="image/jpeg",
+                                filename=sheet.name)
+        tail = ((r.stdout or "") + (r.stderr or "")).strip().splitlines()
+        detail = ": " + " | ".join(tail[-2:]) if tail else (
+            f": exit {r.returncode}" if r.returncode else "")
+        raise HTTPException(
+            404, f"no storyboard for chapter {chapter} (render stills first)"
+                 + detail)
+
+    # -- Full dashboard API parity, proxied (registered last) --------------
+    @app.api_route("/api/pipeline/{path:path}",
+                   methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"])
+    async def pipeline_proxy(path: str, request: Request):
+        """Every other pipeline_server route (status/settings/workbench/
+        pins/review/tokens/tuning/issues/approve/...), proxied untouched to
+        the bundled dashboard on :8000. The dashboard is a subprocess the
+        supervisor keeps alive; when it is down this is a clear 502, never
+        a silent empty answer. Specific /api/* routes above always win."""
+        if ".." in re.split(r"[/\\]", path):
+            raise HTTPException(404, "unknown pipeline route")
+        url = f"{clients.DASHBOARD_URL}/api/{path}"
+        body = await request.body()
+        headers = {}
+        if request.headers.get("content-type"):
+            headers["content-type"] = request.headers["content-type"]
+        try:
+            async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(600, connect=10)) as cl:
+                # multi_items(): a plain QueryParams mapping collapses
+                # repeated keys to their LAST value in httpx.
+                resp = await cl.request(
+                    request.method, url,
+                    params=list(request.query_params.multi_items()),
+                    content=body or None, headers=headers)
+        except httpx.HTTPError as e:
+            raise HTTPException(
+                502, "dashboard :8000 not responding (start it from "
+                     f"Connect models): {e}")
+        # set-cookie stays behind too: a dashboard cookie must not land on
+        # this app's origin (the NiceGUI UI talks to :8000 directly).
+        out_headers = {k: v for k, v in resp.headers.items()
+                       if k.lower() not in ("content-length", "content-type",
+                                            "transfer-encoding", "connection",
+                                            "set-cookie")}
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type"),
+                        headers=out_headers)
 
     return app
 

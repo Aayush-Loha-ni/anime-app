@@ -28,7 +28,14 @@ if not exist .venv (
 echo Installing app + pipeline dependencies ...
 .venv\Scripts\python -m pip install -r requirements.txt || goto :fail
 if defined WITHTTS (
-  echo Installing TTS dependencies ^(torch etc. - this is the big one^) ...
+  echo Installing TTS dependencies ^(torch CUDA build first, then the rest^) ...
+  rem Plain PyPI torch on Windows is the CPU wheel (verified: 2.15.0+cpu) -
+  rem voice on CPU is minutes per line. The cu128 index serves the CUDA
+  rem build the existing installs use; requirements-tts then sees it met.
+  rem If that index is unreachable, warn and fall through: requirements-tts
+  rem still installs torch (possibly the slow CPU build) instead of the
+  rem whole install failing on one index outage.
+  .venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128 || echo [warn] CUDA torch install failed - falling back to the default torch ^(may be slow CPU^); re-run with --tts to retry the CUDA build
   .venv\Scripts\python -m pip install -r requirements-tts.txt || goto :fail
 )
 

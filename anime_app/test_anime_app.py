@@ -101,7 +101,7 @@ class AnimeAppCase(unittest.TestCase):
         out = self.novel / "videos" / "ch001_youtube.mp4"
         srt = self.novel / "videos" / "ch001_youtube.srt"
 
-        def cmd(novel_id, chapter):
+        def cmd(novel_id, chapter, platform="youtube"):
             return [sys.executable, "-c", FAKE_PRODUCER, str(out),
                     str(self.progress), str(srt), str(self.stop_file), mode]
         return cmd
@@ -262,11 +262,11 @@ class HardeningTests(AnimeAppCase):
         # not strip the stop request and render anyway.
         store_holder = {}
 
-        def cancelling_cmd(novel_id, chapter):
+        def cancelling_cmd(novel_id, chapter, platform="youtube"):
             store = store_holder["store"]
             running = [j for j in store.list() if j["status"] == "running"]
             store.cancel(running[0]["id"])
-            return self.fake_command("ok")(novel_id, chapter)
+            return self.fake_command("ok")(novel_id, chapter, platform)
 
         self.store = JobStore(
             db_path=self.tmp / "jobs.db", command_fn=cancelling_cmd,
@@ -348,7 +348,7 @@ class HardeningTests(AnimeAppCase):
         (folder / "chapters" / "Chapter 1 - Rain.txt").write_text(
             "Rain over the city.", encoding="utf-8")
 
-        def cmd(novel_id, chapter):
+        def cmd(novel_id, chapter, platform="youtube"):
             out = folder / "videos" / "ch001_youtube.mp4"
             srt = folder / "videos" / "ch001_youtube.srt"
             return [sys.executable, "-c", FAKE_PRODUCER, str(out),
@@ -428,7 +428,7 @@ class HardeningTests(AnimeAppCase):
         events.write_text("", encoding="utf-8")
         out = self.novel / "videos" / "ch001_youtube.mp4"
 
-        def cmd(novel_id, chapter):
+        def cmd(novel_id, chapter, platform="youtube"):
             return [sys.executable, "-c", FAKE_RECORDING, str(out), str(events)]
 
         def applier(q):
@@ -518,7 +518,7 @@ class HardeningTests(AnimeAppCase):
     def test_grandchild_holding_stdout_does_not_block_job(self):
         out = self.novel / "videos" / "ch001_youtube.mp4"
 
-        def cmd(novel_id, chapter):
+        def cmd(novel_id, chapter, platform="youtube"):
             return [sys.executable, "-c", FAKE_HOLDPIPE, str(out)]
 
         self.store = JobStore(
@@ -1064,6 +1064,51 @@ class SetupTests(AnimeAppCase):
         cfg, _ = setup_mod.apply(root=root, fields={}, home=home)
         self.assertTrue(cfg["llm_gguf"].endswith("m.gguf"))
 
+    def test_ref_reason_is_specific(self):
+        root, home = self._setup_world()
+        import setup as setup_mod
+        cosy = root / "cosy-server"
+        cosy.mkdir(parents=True, exist_ok=True)
+        (cosy / "ref.json").write_text(json.dumps({
+            "text": "hello", "wav": "missing.wav",
+            "hybrid_prompt": "cosy-server/hybrid.wavprompt"}), encoding="utf-8")
+        d = setup_mod.detect(root=root, cfg={}, home=home)
+        self.assertFalse(d["tts_ref_ready"])
+        self.assertIn("hybrid prompt file missing", d["tts_ref_reason"])
+        (cosy / "hybrid.wavprompt").write_bytes(b"x")
+        d = setup_mod.detect(root=root, cfg={}, home=home)
+        self.assertTrue(d["tts_ref_ready"])
+        self.assertEqual(d["tts_ref_reason"], "")
+
+    def test_comfy_headless_preferred_over_gui_exe(self):
+        root, home = self._setup_world()
+        import setup as setup_mod
+        inst = (home / "AppData" / "Local" / "Comfy-Desktop"
+                / "ComfyUI-Installs" / "Inst")
+        (inst / "ComfyUI").mkdir(parents=True)
+        (inst / "ComfyUI" / "main.py").write_text("# stub", encoding="utf-8")
+        (inst / "standalone-env").mkdir(parents=True)
+        (inst / "standalone-env" / "python.exe").write_bytes(b"x")
+        gui = home / "comfy.exe"
+        gui.write_bytes(b"x")
+        d = setup_mod.detect(root=root, cfg={}, home=home)
+        self.assertTrue(d["comfy_headless"]["python"].endswith("python.exe"), d)
+        calls = []
+
+        def fake_spawn(cmd, cwd, log):
+            calls.append((cmd, cwd))
+            return object()
+
+        def health(_cfg):
+            return {"comfyui": {"ok": False}}
+
+        setup_mod.start_services(root=root, want={"comfyui": True},
+                                 cfg={"comfy_exe": str(gui)},
+                                 spawn=fake_spawn, health_fn=health, home=home)
+        self.assertEqual(calls[0][0][2:], ["--listen", "127.0.0.1",
+                                           "--port", "8188"])
+        self.assertTrue(calls[0][0][1].endswith("main.py"))
+
     def test_start_services_branches(self):
         root, home = self._setup_world()
         import setup as setup_mod
@@ -1087,7 +1132,7 @@ class SetupTests(AnimeAppCase):
                                                       "comfyui": True,
                                                       "dashboard": True},
                                      cfg=cfg, spawn=fake_spawn,
-                                     health_fn=health)
+                                     health_fn=health, home=home)
         self.assertEqual(r["started"], ["llama", "comfyui"])
         self.assertEqual([s["service"] for s in r["skipped"]],
                          ["tts", "dashboard"])
@@ -1100,14 +1145,15 @@ class SetupTests(AnimeAppCase):
         (root / "comfy_launch.ps1").write_text("# stub", encoding="utf-8")
         calls.clear()
         setup_mod.start_services(root=root, want={"comfyui": True}, cfg=cfg,
-                                 spawn=fake_spawn, health_fn=health)
+                                 spawn=fake_spawn, health_fn=health, home=home)
         self.assertEqual(calls[0][0][0], "powershell")
 
         # Missing llama files -> guided error, no spawn.
         calls.clear()
         r = setup_mod.start_services(root=root, want={"llama": True},
                                      cfg={"llm_exe": "", "llm_gguf": ""},
-                                     spawn=fake_spawn, health_fn=health)
+                                     spawn=fake_spawn, health_fn=health,
+                                     home=home)
         self.assertEqual(calls, [])
         self.assertIn("Connect models", r["errors"][0]["error"])
 
@@ -1194,6 +1240,41 @@ class SetupTests(AnimeAppCase):
         # A wav that only exists cosy-server-relative is NOT ready for the
         # server (it would look at <root>/ref.wav) -- documented convention.
         self.assertFalse(ready({"text": "hi", "wav": "ref.wav"}))
+
+    def test_ref_malformed_narrator_blocks(self):
+        # Server _narrator() calls narrator.get(...) -- a truthy non-dict
+        # narrator kills TTS startup even with a valid wav+text clone.
+        root, home = self._setup_world()
+        import setup as setup_mod
+        cosy = root / "cosy-server"
+        cosy.mkdir(parents=True, exist_ok=True)
+        (cosy / "ref.wav").write_bytes(b"x")
+        (cosy / "ref.json").write_text(json.dumps({
+            "text": "hi", "wav": "cosy-server/ref.wav",
+            "narrator": "yes"}), encoding="utf-8")
+        d = setup_mod.detect(root=root, cfg={}, home=home)
+        self.assertFalse(d["tts_ref_ready"])
+        self.assertIn("narrator must be an object", d["tts_ref_reason"])
+
+    def test_comfy_headless_prefers_cfg_install(self):
+        root, home = self._setup_world()
+        import setup as setup_mod
+        base = (home / "AppData" / "Local" / "Comfy-Desktop"
+                / "ComfyUI-Installs")
+        for name in ("Ainst", "Binst"):
+            inst = base / name / "ComfyUI"
+            inst.mkdir(parents=True)
+            (inst / "main.py").write_text("# stub", encoding="utf-8")
+            (inst / "output").mkdir(parents=True, exist_ok=True)
+            env = base / name / "standalone-env"
+            env.mkdir(parents=True, exist_ok=True)
+            (env / "python.exe").write_bytes(b"x")
+        cfg = {"comfyui_output": str(base / "Binst" / "ComfyUI" / "output")}
+        d = setup_mod.detect(root=root, cfg=cfg, home=home)
+        self.assertIn("Binst", d["comfy_headless"]["cwd"], d)
+        # No cfg pointer: alphabetically-first install (previous rule).
+        d = setup_mod.detect(root=root, cfg={}, home=home)
+        self.assertIn("Ainst", d["comfy_headless"]["cwd"], d)
 
     def test_detect_root_token_state_fallback_glob_and_relative_cfg(self):
         root, home = self._setup_world()
@@ -1311,6 +1392,557 @@ class SetupTests(AnimeAppCase):
             self.assertEqual(r.status_code, 200, r.text)
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertTrue(cfg["llm_gguf"].endswith("m.gguf"))
+
+
+class ParityTests(AnimeAppCase):
+    """Pipeline-parity surface: platform/continue jobs, cancel-all, schema
+    migration, board sheet, new novel, pipeline proxy, supervisor rules,
+    scene grip/no_face."""
+
+    def test_platform_and_continue_jobs(self):
+        seen = {}
+
+        def cont_cmd(novel_id, chapter, platform="youtube"):
+            seen["platform"] = platform
+            return self.fake_command("ok")(novel_id, chapter, platform)
+
+        self.store = JobStore(
+            db_path=self.tmp / "jobs.db", command_fn=self.fake_command("ok"),
+            continue_command_fn=cont_cmd,
+            progress_file=self.progress, stop_file=self.stop_file,
+            root=self.root)
+        job = self.store.create("testnovel", 1, platform="tiktok",
+                                kind="continue")
+        self.assertEqual(job["platform"], "tiktok")
+        self.store.start()
+        job = self.poll_job(self.store, job["id"], timeout=30)
+        self.assertEqual(job["status"], "completed", job)
+        self.assertEqual(seen["platform"], "tiktok")
+
+    def test_cancel_all(self):
+        store = JobStore(db_path=self.tmp / "j.db", root=self.root,
+                         progress_file=self.progress, stop_file=self.stop_file)
+        a = store.create("testnovel", 1)
+        b = store.create("testnovel", 2)
+        done = store.cancel_all()
+        self.assertEqual(len(done), 2)
+        self.assertEqual(store.get(a["id"])["status"], "cancelled")
+        self.assertEqual(store.get(b["id"])["status"], "cancelled")
+
+    def test_old_schema_migrates(self):
+        import sqlite3 as _sq
+        db = self.tmp / "old.db"
+        c = _sq.connect(db)
+        c.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, novel TEXT NOT NULL,"
+                  " chapter INTEGER NOT NULL, quality TEXT DEFAULT 'fast',"
+                  " quality_applied INTEGER DEFAULT 0, status TEXT NOT NULL,"
+                  " stage TEXT, detail TEXT, progress INTEGER, eta TEXT,"
+                  " error TEXT, output TEXT, log_tail TEXT,"
+                  " created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+                  " started_at REAL, finished_at REAL)")
+        c.commit()
+        c.close()
+        store = JobStore(db_path=db, root=self.root,
+                         progress_file=self.progress, stop_file=self.stop_file)
+        job = store.create("testnovel", 5, platform="tiktok", kind="continue")
+        self.assertEqual(job["platform"], "tiktok")
+        self.assertEqual(job["kind"], "continue")
+
+    def test_scenes_grip_and_no_face(self):
+        (self.novel / "scenes" / "ch001.json").write_text(json.dumps([
+            {"scene_number": 1, "narration": "A secret nobody knew was hidden here...",
+             "shot_size": "close-up", "mood": "tense", "characters": []},
+        ]), encoding="utf-8")
+        (self.novel / "images").mkdir(exist_ok=True)
+        (self.novel / "images" / "ch001_echofail01.flag").write_text("x", encoding="utf-8")
+        with self.make_client() as client:
+            s = client.get("/api/novels/testnovel/chapters/1/scenes").json()["scenes"][0]
+            self.assertTrue(s["no_face"])
+            self.assertIsInstance(s["grip"], str)
+            self.assertTrue(s["grip"])
+
+    def test_board_and_new_novel(self):
+        from types import SimpleNamespace
+
+        def fake_run(cmd, cwd=None, capture_output=None, text=None,
+                     timeout=None, encoding=None, errors=None):
+            if "--board" in cmd:
+                sheet = self.novel / "videos" / "ch001_storyboard.jpg"
+                sheet.parent.mkdir(parents=True, exist_ok=True)
+                sheet.write_bytes(b"jpeg-bytes")
+            elif "--new-novel" in cmd:
+                created = self.root / "novels" / "created_book"
+                (created / "chapters").mkdir(parents=True, exist_ok=True)
+                (created / "novel.json").write_text(json.dumps(
+                    {"id": "created_book", "title": "Created Book"}),
+                    encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.object(server_mod.subprocess, "run", fake_run), \
+             self.make_client() as client:
+            r = client.get("/api/novels/testnovel/chapters/1/board")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.content, b"jpeg-bytes")
+            r = client.post("/api/novels", json={"title": "Created Book"})
+            self.assertEqual(r.status_code, 201)
+            self.assertEqual(r.json()["id"], "created_book")
+
+    def test_pipeline_proxy_passthrough_and_502(self):
+        import httpx as _httpx
+
+        class FakeResp:
+            status_code = 200
+            content = b'{"ok": true}'
+            headers = {"content-type": "application/json"}
+
+        class FakeClient:
+            seen = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def request(self, method, url, params=None, content=None,
+                              headers=None):
+                FakeClient.seen = {"method": method, "url": url}
+                return FakeResp()
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: FakeClient()), \
+             self.make_client() as client:
+            r = client.get("/api/pipeline/status?novel=x")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json(), {"ok": True})
+            self.assertTrue(FakeClient.seen["url"].endswith("/api/status"))
+
+        class BoomClient(FakeClient):
+            async def request(self, *a, **kw):
+                raise _httpx.ConnectError("refused")
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: BoomClient()), \
+             self.make_client() as client:
+            r = client.get("/api/pipeline/status")
+            self.assertEqual(r.status_code, 502)
+            self.assertIn("dashboard", r.json()["detail"])
+
+    def test_api_platform_validation_and_continue_endpoint(self):
+        with self.make_client() as client:
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1, "platform": "reels"})
+            self.assertEqual(r.status_code, 202)
+            self.assertEqual(r.json()["platform"], "reels")
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1, "platform": "bogus"})
+            self.assertEqual(r.status_code, 422)
+            # Case is normalized, not rejected.
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1, "platform": "YouTube"})
+            self.assertEqual(r.status_code, 202)
+            self.assertEqual(r.json()["platform"], "youtube")
+            r = client.post("/api/jobs/continue", json={
+                "novel": "testnovel", "chapter": 1})
+            # deduped against the still-queued reels job above
+            self.assertEqual(r.status_code, 202)
+            self.assertIn(1, r.json()["deduplicated"])
+
+    def test_old_db_rows_survive_migration_with_defaults(self):
+        import sqlite3 as _sq
+        db = self.tmp / "oldrows.db"
+        c = _sq.connect(db)
+        c.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, novel TEXT NOT NULL,"
+                  " chapter INTEGER NOT NULL, quality TEXT DEFAULT 'fast',"
+                  " quality_applied INTEGER DEFAULT 0, status TEXT NOT NULL,"
+                  " stage TEXT, detail TEXT, progress INTEGER, eta TEXT,"
+                  " error TEXT, output TEXT, log_tail TEXT,"
+                  " created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+                  " started_at REAL, finished_at REAL)")
+        c.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                  ("oldrow000001", "testnovel", 3, "final", 1, "completed",
+                   "done", None, 100, None, None, "/x/ch003_youtube.mp4",
+                   "log", 111.0, 222.0, 111.0, 222.0))
+        c.commit()
+        c.close()
+        store = JobStore(db_path=db, root=self.root,
+                         progress_file=self.progress, stop_file=self.stop_file)
+        old = store.get("oldrow000001")
+        self.assertEqual(old["quality"], "final")
+        self.assertEqual(old["output"], "/x/ch003_youtube.mp4")
+        self.assertEqual(old["platform"], "youtube")  # migration default
+        self.assertEqual(old["kind"], "render")       # migration default
+        # Mixed-length create_many tuples (3 / 4 / 5) all land correctly.
+        jobs, deduped = store.create_many([
+            ("testnovel", 5, "fast"),
+            ("testnovel", 6, "fast", "tiktok"),
+            ("testnovel", 7, "fast", "reels", "continue")])
+        self.assertEqual(deduped, [])
+        self.assertEqual([(j["platform"], j["kind"]) for j in jobs],
+                         [("youtube", "render"), ("tiktok", "render"),
+                          ("reels", "continue")])
+
+    def test_two_arg_injected_callables_still_work(self):
+        # Pre-platform fakes take (novel, chapter) only for command_fn,
+        # continue_command_fn AND output_finder; none may hard-fail a job.
+        base = self.fake_command("ok")
+        out = self.novel / "videos" / "ch001_youtube.mp4"
+
+        def cmd2(novel_id, chapter):
+            return base(novel_id, chapter)
+
+        self.store = JobStore(
+            db_path=self.tmp / "j.db", command_fn=cmd2,
+            continue_command_fn=cmd2,
+            output_finder=lambda n, c: out,
+            progress_file=self.progress, stop_file=self.stop_file,
+            root=self.root, log_dir=self.tmp / "logs")
+        job = self.store.create("testnovel", 1)
+        self.store.start()
+        job = self.poll_job(self.store, job["id"], timeout=30)
+        self.assertEqual(job["status"], "completed", job)
+        cont = self.store.create("testnovel", 1, kind="continue")
+        cont = self.poll_job(self.store, cont["id"], timeout=30)
+        self.assertEqual(cont["status"], "completed", cont)
+
+    def test_continue_command_fn_none_falls_back_to_default(self):
+        store = JobStore(db_path=self.tmp / "j.db", root=self.root,
+                         progress_file=self.progress,
+                         stop_file=self.stop_file,
+                         continue_command_fn=None)
+        self.assertIs(store.continue_command_fn, jobs_mod.continue_command)
+
+    def test_cancel_all_beyond_list_window(self):
+        store = self.make_store()  # worker not started
+        queued = store.create("testnovel", 1)
+        store._update(queued["id"], created_at=1000.0)  # oldest row
+        with store._conn() as c:
+            for i in range(205):  # newer than list(limit=200) would show
+                c.execute(
+                    "INSERT INTO jobs (id, novel, chapter, quality, status,"
+                    " created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                    (f"bulk{i:04d}", "testnovel", 2, "fast", "completed",
+                     2000.0 + i, 2000.0 + i))
+        done = store.cancel_all()
+        self.assertEqual([j["id"] for j in done], [queued["id"]])
+        self.assertEqual(store.get(queued["id"])["status"], "cancelled")
+
+    def test_platform_case_and_alias_normalized(self):
+        store = self.make_store()
+        job = store.create("testnovel", 1, platform="TikTok")
+        self.assertEqual(job["platform"], "tiktok")
+        self.assertEqual(jobs_mod.default_command("testnovel", 1, "TikTok")[-2:],
+                         ["--platform", "tiktok"])
+        self.assertEqual(jobs_mod.default_command("testnovel", 1, "reels")[-1],
+                         "tiktok")
+        self.assertEqual(jobs_mod._platform_file_suffix("YouTube"), "youtube")
+
+    def test_new_novel_slug_collision_returns_created(self):
+        from types import SimpleNamespace
+
+        def fake_run(cmd, cwd=None, capture_output=None, text=None,
+                     timeout=None, encoding=None, errors=None):
+            if "--new-novel" in cmd:
+                created = self.root / "novels" / "testnovel_2"
+                (created / "chapters").mkdir(parents=True, exist_ok=True)
+                (created / "novel.json").write_text(json.dumps(
+                    {"id": "testnovel_2", "title": "Testnovel"}),
+                    encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch.object(server_mod.subprocess, "run", fake_run), \
+             self.make_client() as client:
+            # slugify("Testnovel") == "testnovel" (already exists):
+            # the endpoint must return the CREATED testnovel_2, not the
+            # pre-existing novel.
+            r = client.post("/api/novels", json={"title": "Testnovel"})
+            self.assertEqual(r.status_code, 201, r.text)
+            self.assertEqual(r.json()["id"], "testnovel_2")
+
+    def test_board_fresh_cache_served_and_stale_not_resurrected(self):
+        from types import SimpleNamespace
+        img = self.novel / "images"
+        img.mkdir(exist_ok=True)
+        still = img / "ch001_s01_a.png"
+        still.write_bytes(b"png")
+        sheet = self.novel / "videos" / "ch001_storyboard.jpg"
+        sheet.write_bytes(b"jpeg-bytes")
+        t = time.time()
+        os.utime(still, (t - 100, t - 100))
+        os.utime(sheet, (t, t))  # sheet newer than every still: fresh
+
+        def boom(*a, **kw):
+            raise AssertionError("producer must not run for a fresh sheet")
+
+        with mock.patch.object(server_mod.subprocess, "run", boom), \
+             self.make_client() as client:
+            r = client.get("/api/novels/testnovel/chapters/1/board")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.content, b"jpeg-bytes")
+
+        os.utime(sheet, (t - 200, t - 200))  # sheet now stale vs the still
+
+        def failing(cmd, cwd=None, capture_output=None, text=None,
+                    timeout=None, encoding=None, errors=None):
+            return SimpleNamespace(returncode=1,
+                                   stdout="No reference images yet.",
+                                   stderr="")
+
+        with mock.patch.object(server_mod.subprocess, "run", failing), \
+             self.make_client() as client:
+            r = client.get("/api/novels/testnovel/chapters/1/board")
+            self.assertEqual(r.status_code, 404, r.text)
+            self.assertIn("No reference images", r.json()["detail"])
+
+    def test_outputs_ignores_stray_mp4_names(self):
+        vids = self.novel / "videos"
+        (vids / "ch001_youtube.mp4").write_bytes(b"x" * 10)
+        (vids / "snatch2_tiktok.mp4").write_bytes(b"x" * 10)
+        (vids / "backup_ch002_tiktok.mp4").write_bytes(b"x" * 10)
+        with self.make_client() as client:
+            outs = [o for o in client.get("/api/outputs").json()
+                    if o["novel"] == "testnovel"]
+            self.assertEqual([o["file"] for o in outs], ["ch001_youtube.mp4"])
+
+    def test_proxy_multi_value_params_and_cookie_strip(self):
+        seen = {}
+
+        class FakeResp:
+            status_code = 200
+            content = b'{"ok": true}'
+            headers = {"content-type": "application/json",
+                       "set-cookie": "dashboard=secret",
+                       "x-keep": "yes"}
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def request(self, method, url, params=None, content=None,
+                              headers=None):
+                seen["params"] = params
+                return FakeResp()
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: FakeClient()), \
+             self.make_client() as client:
+            r = client.get("/api/pipeline/status?a=1&a=2&b=3")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(list(seen["params"]),
+                             [("a", "1"), ("a", "2"), ("b", "3")])
+            self.assertNotIn("set-cookie", r.headers)
+            self.assertEqual(r.headers.get("x-keep"), "yes")
+
+    def test_pipeline_proxy_traversal_rejected(self):
+        calls = []
+
+        class FakeResp:
+            status_code = 200
+            content = b"{}"
+            headers = {"content-type": "application/json"}
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def request(self, method, url, params=None, content=None,
+                              headers=None):
+                calls.append(url)
+                return FakeResp()
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: FakeClient()), \
+             self.make_client() as client:
+            for p in ("/api/pipeline/%2e%2e/jobs", "/api/pipeline/..%2fjobs"):
+                r = client.get(p)
+                self.assertEqual(r.status_code, 404, p)
+            self.assertEqual(calls, [])  # never escaped the /api prefix
+
+    def test_quality_default_reads_root_config(self):
+        scripts = self.root / "hermes-skill" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "config.json").write_text(
+            json.dumps({"quality": "final"}), encoding="utf-8")
+        with self.make_client() as client:
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1})
+            self.assertEqual(r.status_code, 202, r.text)
+            self.assertEqual(r.json()["jobs"][0]["quality"], "final")
+
+
+class SupervisorTests(AnimeAppCase):
+    def _sup(self, healthy, active, port_open_map, now):
+        from supervisor import Supervisor
+        starts = []
+        kills = []
+
+        class FakeStore:
+            def has_active(self):
+                return active
+
+        sup = Supervisor(
+            store=FakeStore(), root=self.root, interval=60,
+            health_fn=lambda: {k: {"ok": v} for k, v in healthy.items()},
+            starter_fn=lambda want: starts.append(dict(want)),
+            port_open_fn=lambda p: port_open_map.get(p, False),
+            killer_fn=lambda p: kills.append(p),
+            now_fn=lambda: now[0])
+        return sup, starts, kills
+
+    def test_idle_down_services_all_spawn(self):
+        now = [1000.0]
+        sup, starts, _ = self._sup(
+            {"llm": False, "tts": False, "comfyui": False, "dashboard": False},
+            active=False, port_open_map={}, now=now)
+        want = sup.tick()
+        self.assertEqual(set(want), {"llama", "tts", "comfyui", "dashboard"})
+        self.assertEqual(starts, [want])
+
+    def test_active_job_recovers_only_dead_comfy_and_dashboard(self):
+        now = [1000.0]
+        sup, starts, _ = self._sup(
+            {"llm": False, "tts": False, "comfyui": False, "dashboard": False},
+            active=True, port_open_map={}, now=now)
+        # Comfy (dead port blocks the render) + dashboard (cheap API
+        # process, watchdog parity); llama/tts stay with the producer.
+        self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})
+        # Comfy port open (booting) mid-render: hands off entirely --
+        # except the still-dead dashboard, which a render does not need
+        # but also does not conflict with.
+        now2 = [2000.0]
+        sup2, starts2, _ = self._sup(
+            {"llm": False, "tts": False, "comfyui": False, "dashboard": False},
+            active=True, port_open_map={8188: True}, now=now2)
+        self.assertEqual(sup2.tick(), {"dashboard": True})
+        self.assertEqual(starts2, [{"dashboard": True}])
+
+    def test_cooldown_and_zombie_kill(self):
+        now = [1000.0]
+        sup, starts, kills = self._sup(
+            {"llm": False, "tts": True, "comfyui": True, "dashboard": True},
+            active=False, port_open_map={}, now=now)
+        sup.tick()
+        self.assertEqual(len(starts), 1)
+        now[0] += 10  # inside llama cooldown: no second spawn
+        sup.tick()
+        self.assertEqual(len(starts), 1)
+        # Port opens (booting): the zombie clock starts NOW, not at the
+        # first unhealthy tick -- no kill on the opening tick itself.
+        now[0] += 400
+        sup.port_open_fn = lambda p: p == 8080
+        sup.tick()
+        self.assertEqual(kills, [])
+        # Still listening-but-unhealthy >180s later: zombie kill, no spawn.
+        now[0] += 200
+        sup.tick()
+        self.assertEqual(kills, [8080])
+        self.assertEqual(len(starts), 1)
+
+    def test_zombie_clock_ignores_closed_port_time(self):
+        # Regression: long outage with the port CLOSED (spawn keeps
+        # failing), then the port opens -- the old unhealthy-since clock
+        # fired the zombie kill on the very tick it opened.
+        now = [1000.0]
+        sup, starts, kills = self._sup(
+            {"llm": False, "tts": True, "comfyui": True, "dashboard": True},
+            active=False, port_open_map={}, now=now)
+        sup.tick()
+        now[0] += 400
+        sup.tick()  # second spawn attempt, port still closed
+        sup.port_open_fn = lambda p: p == 8080
+        sup.tick()  # port JUST opened: booting, hands off
+        self.assertEqual(kills, [])
+
+    def test_health_fn_raising_tick_is_safe(self):
+        from supervisor import Supervisor
+        starts = []
+
+        def boom():
+            raise RuntimeError("probe exploded")
+
+        sup = Supervisor(store=None, health_fn=boom,
+                         starter_fn=lambda w: starts.append(w),
+                         now_fn=lambda: 1000.0)
+        self.assertEqual(sup.tick(), {})
+        self.assertEqual(starts, [])
+
+    def test_bad_store_fails_closed(self):
+        class BadStore:
+            def has_active(self):
+                raise RuntimeError("database is locked")
+
+        from supervisor import Supervisor
+        starts = []
+        sup = Supervisor(
+            store=BadStore(),
+            health_fn=lambda: {k: {"ok": False} for k in
+                               ("llm", "tts", "comfyui", "dashboard")},
+            starter_fn=lambda w: starts.append(dict(w)),
+            port_open_fn=lambda p: False, now_fn=lambda: 5000.0)
+        # Unknown render state: llama/tts (VRAM) stay down; comfy +
+        # dashboard (dead-port / no-VRAM exceptions) still recover.
+        self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})
+
+    def test_first_spawn_at_small_clock(self):
+        now = [10.0]  # monotonic-style small clock: cooldown starts open
+        sup, starts, _ = self._sup(
+            {"llm": False, "tts": False, "comfyui": False, "dashboard": False},
+            active=False, port_open_map={}, now=now)
+        self.assertEqual(set(sup.tick()),
+                         {"llama", "tts", "comfyui", "dashboard"})
+
+    def test_stop_joins_and_restart_revives(self):
+        from supervisor import Supervisor
+        ok = lambda: {"llm": {"ok": True}, "tts": {"ok": True},
+                      "comfyui": {"ok": True}, "dashboard": {"ok": True}}
+        sup = Supervisor(store=None, interval=60, health_fn=ok,
+                         starter_fn=lambda w: None, now_fn=time.time)
+        sup.start()
+        sup.stop()
+        self.assertFalse(sup._thread.is_alive())  # joined, not dying later
+        sup.start()  # lifespan re-entry: a NEW thread must actually run
+        self.assertTrue(sup._thread.is_alive())
+        sup.stop()
+        self.assertFalse(sup._thread.is_alive())
+
+    def test_supervisor_wiring_injected_store_and_env(self):
+        events = []
+
+        class FakeSup:
+            def __init__(self, store=None, root=None):
+                events.append("init")
+
+            def start(self):
+                events.append("start")
+
+            def stop(self):
+                events.append("stop")
+
+        from fastapi.testclient import TestClient
+        with mock.patch.object(server_mod, "Supervisor", FakeSup):
+            app = server_mod.create_app(store=self.make_store(),
+                                        root=self.root,
+                                        supervisor_enabled=True)
+            with TestClient(app) as client:
+                self.assertEqual(client.get("/api/novels").status_code, 200)
+            self.assertEqual(events, ["init", "start", "stop"])
+
+            events.clear()
+            with mock.patch.dict(os.environ,
+                                 {"ANIME_APP_SUPERVISOR": "1"}):
+                app = server_mod.create_app(store=self.make_store(),
+                                            root=self.root,
+                                            supervisor_enabled=False)
+                with TestClient(app) as client:
+                    self.assertEqual(client.get("/api/novels").status_code,
+                                     200)
+            self.assertEqual(events, [])  # explicit param beats env
 
 
 if __name__ == "__main__":

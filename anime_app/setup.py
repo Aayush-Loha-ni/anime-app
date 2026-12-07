@@ -70,36 +70,60 @@ def _root_config(root):
         return {}
 
 
-def _ref_ready(root):
-    """Mirror cosy-server/server.py _get()'s loading order -- it is the
-    loader, so its notion of 'ready' wins: finetuned checkpoint >
-    narrator preset > saved hybrid prompt > wav+text clone. Relative
-    paths resolve against ROOT (the server's HERE.parent), NOT against
-    cosy-server/. (episode_producer._tts_fingerprint uses ref.parent --
-    a pre-existing disagreement, reported not fixed here.)"""
+def _ref_check(root):
+    """(ready, reason) mirroring cosy-server/server.py _get()'s loading
+    order -- it is the loader, so its notion of 'ready' wins: finetuned
+    checkpoint > narrator preset > saved hybrid prompt > wav+text clone.
+    Relative paths resolve against ROOT (the server's HERE.parent), NOT
+    against cosy-server/. (episode_producer._tts_fingerprint uses
+    ref.parent -- a pre-existing disagreement, reported not fixed here.)
+    Note there is NO fallback: a set hybrid_prompt whose file is missing
+    makes the server die at startup (torch.load raises), hence the wizard
+    refusing with this specific reason beats a doomed spawn+died-log."""
     ref = root / "cosy-server" / "ref.json"
     if not ref.is_file():
-        return False
+        return False, ("cosy-server/ref.json missing -- copy ref.json.example, "
+                       "set your reference clip + its exact transcript")
     try:
         data = json.loads(ref.read_text(encoding="utf-8-sig"))
-    except Exception:
-        return False
+    except Exception as e:
+        return False, f"cosy-server/ref.json is not valid JSON ({e})"
     if not isinstance(data, dict):
-        return False
+        return False, "cosy-server/ref.json is not a JSON object"
 
     def _root_rel(v):
         p = Path(str(v or ""))
         return p if p.is_absolute() else root / p
 
+    # A truthy non-dict narrator kills the TTS server outright (it calls
+    # narrator.get(...) in _narrator/_ref_fingerprint) whatever else is
+    # configured -- mirror that instead of falling through to wav+text.
+    if data.get("narrator") and not isinstance(data.get("narrator"), dict):
+        return False, ("narrator must be an object like "
+                       "{\"enabled\": true, ...} in cosy-server/ref.json "
+                       f"(got {type(data.get('narrator')).__name__})")
     if data.get("finetuned_model"):
-        return (_root_rel(data.get("finetuned_model")) / "config.json").is_file()
+        cfg_path = _root_rel(data.get("finetuned_model")) / "config.json"
+        return cfg_path.is_file(), ("" if cfg_path.is_file() else
+                                     f"fine-tuned checkpoint config missing: {cfg_path}")
     nar = data.get("narrator")
     if isinstance(nar, dict) and nar.get("enabled"):
-        return True
+        return True, ""
     if data.get("hybrid_prompt"):
-        return _root_rel(data.get("hybrid_prompt")).is_file()
-    return bool(str(data.get("text") or "").strip() and data.get("wav")) \
-        and _root_rel(data.get("wav")).is_file()
+        p = _root_rel(data.get("hybrid_prompt"))
+        return p.is_file(), ("" if p.is_file() else
+                              f"hybrid prompt file missing: {p} (the TTS server loads "
+                              "this exact file at startup; restore it, or remove "
+                              "hybrid_prompt to clone from wav+text instead)")
+    wav_ok = bool(data.get("wav")) and _root_rel(data.get("wav")).is_file()
+    text_ok = bool(str(data.get("text") or "").strip())
+    return bool(wav_ok and text_ok), ("" if wav_ok and text_ok else
+                                       f"wav+text clone needs both a reference wav "
+                                       f"(exists={wav_ok}) and its transcript (set={text_ok})")
+
+
+def _ref_ready(root):
+    return _ref_check(root)[0]
 
 
 def detect(root=None, cfg=None, home=None):
@@ -136,7 +160,37 @@ def detect(root=None, cfg=None, home=None):
         except Exception:
             cfg_state = "unreadable"
 
-    ref_ready = _ref_ready(root)
+    ref_ready, ref_reason = _ref_check(root)
+
+    # Headless cold-start candidate: a Comfy Desktop install carries its own
+    # python next to ComfyUI/main.py (standalone-env). Spawning that pair
+    # with --listen/--port is the recorded-launch recipe minus the GUI, and
+    # unlike launching Comfy Desktop.exe it reliably brings :8188 up in a
+    # non-interactive session (the pipeline learned that the hard way).
+    comfy_headless = None
+    if installs.is_dir():
+        cands = []
+        for inst in sorted(installs.glob("*/ComfyUI")):
+            py = inst.parent / "standalone-env" / "python.exe"
+            if (inst / "main.py").is_file() and py.is_file():
+                cands.append({"python": str(py),
+                              "main_py": str(inst / "main.py"),
+                              "cwd": str(inst)})
+        if cands:
+            # Prefer the install the config already points at (its output
+            # dir) over the alphabetically-first one -- with several
+            # installs only one carries the user's models.
+            comfy_headless = cands[0]
+            wanted = set()
+            for key in ("comfyui_output", "comfyui_output_fallback"):
+                v = str(cfg.get(key) or "")
+                if v:
+                    wanted.add(str(Path(v).resolve()))
+            for c in cands:
+                # cwd is the install's ComfyUI dir itself.
+                if str((Path(c["cwd"]) / "output").resolve()) in wanted:
+                    comfy_headless = c
+                    break
 
     return {
         "llama_exe": _first_existing([
@@ -166,9 +220,11 @@ def detect(root=None, cfg=None, home=None):
             str(installs / "*" / "ComfyUI" / "output"))
         or str(cfg.get("comfyui_output_fallback") or ""),
         "comfy_launch_cache": (root / ".comfy_launch.json").is_file(),
+        "comfy_headless": comfy_headless,
         "tts_deps": {"torch": spec("torch"), "qwen_tts": spec("qwen_tts"),
                      "soundfile": spec("soundfile")},
         "tts_ref_ready": ref_ready,
+        "tts_ref_reason": ref_reason,
         "ffmpeg": shutil.which(str(cfg.get("ffmpeg") or "ffmpeg")) or "",
         "python": sys.version.split()[0],
         "config_state": cfg_state,
@@ -309,13 +365,15 @@ def spawn_detached(cmd, cwd, log_path):
 _start_lock = threading.Lock()
 
 
-def start_services(root=None, want=None, cfg=None, spawn=None, health_fn=None):
+def start_services(root=None, want=None, cfg=None, spawn=None, health_fn=None,
+                   home=None):
     # Health-probe-then-spawn is check-then-act: two concurrent starts
     # (double-click, two tabs) would both see "down" and launch twice.
     # The lock serializes the whole probe+spawn sequence in-process.
     with _start_lock:
         return _start_services_locked(root=root, want=want, cfg=cfg,
-                                      spawn=spawn, health_fn=health_fn)
+                                      spawn=spawn, health_fn=health_fn,
+                                      home=home)
 
 
 def _svc_ok(health, name):
@@ -324,11 +382,15 @@ def _svc_ok(health, name):
 
 
 def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
-                           health_fn=None):
+                           health_fn=None, home=None):
     """Start the wanted down-services once. Healthy ones are skipped --
     never relaunch a serving model (the bind-race zombie lesson)."""
     root = Path(root) if root else ROOT
-    cfg = clients.engine_config() if cfg is None else cfg
+    # This root's config first (clients.engine_config is pinned to
+    # clients.py's own tree: identical in the shipped layout, wrong for a
+    # custom root); fall back to it only when this root has none.
+    cfg = (_root_config(root) or clients.engine_config()) \
+        if cfg is None else cfg
     spawn = spawn or spawn_detached
     health = (health_fn or clients.health)(cfg)
     want = want or {}
@@ -356,7 +418,7 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
         if _svc_ok(health, "tts"):
             result["skipped"].append({"service": "tts", "reason": "already serving"})
         else:
-            d = detect(root, cfg)
+            d = detect(root, cfg, home=home)
             deps = d["tts_deps"]
             missing = [k for k, ok in deps.items() if not ok]
             server = root / "cosy-server" / "server.py"
@@ -368,11 +430,10 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
                     f"TTS server missing: {server}"})
             elif not d["tts_ref_ready"]:
                 # Spawning anyway would load the model for minutes, then
-                # die in lifespan on the missing reference -- say so now.
+                # die in lifespan on the missing reference -- say which
+                # piece is missing instead of a generic refusal.
                 result["errors"].append({"service": "tts", "error":
-                    "TTS reference not set up -- create cosy-server/ref.json "
-                    "from ref.json.example (your clip + its exact transcript, "
-                    "or enable the narrator preset), then retry"})
+                    f"TTS reference not ready: {d.get('tts_ref_reason') or 'see Connect models'}"})
             else:
                 run("tts", [sys.executable, str(server)], server.parent)
     if want.get("comfyui"):
@@ -383,12 +444,20 @@ def _start_services_locked(root=None, want=None, cfg=None, spawn=None,
             run("comfyui", ["powershell", "-NoProfile", "-NonInteractive",
                             "-ExecutionPolicy", "Bypass", "-File",
                             str(root / "comfy_launch.ps1")], root)
+        elif (hl := detect(root, cfg, home=home).get("comfy_headless")) \
+                and hl.get("python"):
+            # No recorded recipe yet: the install's own bundled python +
+            # main.py, headless. Reliable in a non-interactive session,
+            # unlike launching the Comfy Desktop GUI exe.
+            run("comfyui", [hl["python"], hl["main_py"],
+                            "--listen", "127.0.0.1", "--port", "8188"], hl["cwd"])
         elif Path(str(cfg.get("comfy_exe") or "")).is_file():
             run("comfyui", [str(cfg["comfy_exe"])], root)
         else:
             result["errors"].append({"service": "comfyui", "error":
-                "no recorded ComfyUI launch (.comfy_launch.json) and no Comfy "
-                "Desktop exe -- install ComfyUI, launch it once, then retry"})
+                "no recorded ComfyUI launch (.comfy_launch.json), no headless "
+                "ComfyUI install found, and no Comfy Desktop exe -- install "
+                "ComfyUI, launch it once, then retry"})
     if want.get("dashboard"):
         if _svc_ok(health, "dashboard"):
             result["skipped"].append({"service": "dashboard", "reason": "already serving"})

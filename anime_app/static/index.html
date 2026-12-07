@@ -5,50 +5,136 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Anime Creator — Novel to YouTube Episode</title>
 <style>
-  :root { color-scheme: dark; --bg:#12151c; --panel:#1b2029; --line:#2b323f; --txt:#e8ecf3; --dim:#9aa7ba; --acc:#e5484d; --ok:#46a758; --bad:#e5484d; }
+  :root { color-scheme: dark;
+    --bg:#0B0D14; --panel:#141926; --panel2:#1C2438; --inset:#0D1017;
+    --line:#232B42; --line2:#2E3852;
+    --txt:#EEF1F9; --dim:#94A3C0; --faint:#8494B8;
+    --acc:#6366FF; --acc2:#38BDF8; --grad:linear-gradient(135deg,#6366FF,#38BDF8);
+    --ok:#34D399; --bad:#FB7185;
+  }
   * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.45 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--txt); }
-  header { padding:14px 20px; border-bottom:1px solid var(--line); display:flex; flex-wrap:wrap; gap:12px; align-items:center; }
-  header h1 { font-size:19px; margin:0; } header h1 .sub { color:var(--dim); font-size:13px; font-weight:400; }
-  .pill { font-size:12px; padding:2px 9px; border-radius:99px; border:1px solid var(--line); color:var(--dim); }
-  .pill.on { color:#b8f0c4; border-color:var(--ok); } .pill.off { color:#ffc1c4; border-color:var(--bad); }
-  main { display:grid; grid-template-columns:360px 1fr; gap:16px; padding:16px 20px; max-width:1400px; margin:0 auto; }
-  @media (max-width: 900px) { main { grid-template-columns:1fr; } }
-  section.panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; margin-bottom:16px; }
-  section.panel h2 { font-size:14px; margin:0 0 10px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); }
-  label { display:block; font-size:13px; color:var(--dim); margin:10px 0 4px; }
-  select, input[type=text] { width:100%; padding:8px; border-radius:6px; border:1px solid var(--line); background:#0e1117; color:var(--txt); }
-  button, a.dlbtn { padding:9px 14px; border-radius:6px; border:1px solid var(--line); background:#242b38; color:var(--txt); cursor:pointer; font-size:14px; }
-  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; font-weight:600; width:100%; padding:12px; margin-top:14px; }
+  body { margin:0; font:14.5px/1.5 system-ui, "Segoe UI", sans-serif; background:var(--bg); color:var(--txt); }
+  /* App shell: sidebar + main column, like the desktop apps in this niche. */
+  .app { display:flex; min-height:100vh; }
+  .sidebar { width:230px; flex:none; position:sticky; top:0; height:100vh; overflow-y:auto;
+    background:linear-gradient(180deg,#131829,#0C0F18); border-right:1px solid var(--line);
+    display:flex; flex-direction:column; padding:18px 14px; }
+  .brand { display:flex; gap:11px; align-items:center; margin:2px 4px 24px; }
+  .logo { width:39px; height:39px; flex:none; border-radius:11px; background:var(--grad);
+    display:grid; place-items:center; box-shadow:0 6px 18px rgba(99,102,255,.45); }
+  .logo svg { width:20px; height:20px; }
+  .brand h1 { font-size:15.5px; margin:0; line-height:1.2; font-weight:650; }
+  .brand .sub { font-size:11px; color:var(--dim); }
+  .nav { display:flex; flex-direction:column; gap:4px; }
+  .nav a { display:flex; align-items:center; gap:10px; padding:9px 11px; border-radius:9px;
+    color:var(--dim); text-decoration:none; font-size:13.5px; font-weight:550; }
+  .nav a svg { width:17px; height:17px; flex:none; }
+  .nav a:hover { background:var(--panel2); color:var(--txt); }
+  .nav a.active { background:linear-gradient(135deg,rgba(99,102,255,.20),rgba(56,189,248,.12));
+    color:#fff; box-shadow:inset 0 0 0 1px rgba(99,102,255,.38); }
+  .side-spacer { flex:1; }
+  .svc-list { border-top:1px solid var(--line); padding-top:12px; display:flex; flex-direction:column; gap:7px; }
+  .svc { display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--dim); }
+  .svc .sdot { width:8px; height:8px; border-radius:99px; background:#3A435F; flex:none; }
+  .svc.on { color:var(--txt); } .svc.on .sdot { background:var(--ok); box-shadow:0 0 8px var(--ok); }
+  .svc.off .sdot { background:var(--bad); }
+  .side-foot { font-size:11px; color:var(--faint); margin-top:10px; }
+  .mainwrap { flex:1; min-width:0; display:flex; flex-direction:column; }
+  .topbar { display:flex; align-items:center; gap:12px; padding:13px 22px;
+    border-bottom:1px solid var(--line); background:rgba(11,13,20,.82);
+    position:sticky; top:0; backdrop-filter:blur(10px); z-index:5; }
+  .topbar h2 { font-size:16px; margin:0; font-weight:650; }
+  .topbar .crumb { color:var(--faint); font-size:12px; }
+  .topbar .sp { flex:1; }
+  main { display:grid; grid-template-columns:352px 1fr; gap:16px; padding:18px 22px 28px; max-width:1400px; width:100%; margin:0 auto; }
+  @media (max-width: 900px) {
+    .app { flex-direction:column; }
+    .sidebar { width:auto; height:auto; position:static; flex-direction:row; flex-wrap:wrap; align-items:center; }
+    .brand { margin-bottom:8px; }
+    .nav { flex-direction:row; overflow-x:auto; scrollbar-width:none; }
+    .nav::-webkit-scrollbar { display:none; }
+    .side-spacer { display:none; }
+    .svc-list { flex-direction:row; flex-wrap:wrap; border-top:none; padding-top:0; margin-left:auto; }
+    .side-foot { display:none; }
+    main { grid-template-columns:1fr; }
+    .dash-window iframe { height:60vh; }
+  }
+  @media (max-width: 1150px) { main { grid-template-columns:1fr; } }
+  section.panel { background:linear-gradient(180deg,var(--panel),#111624); border:1px solid var(--line);
+    border-radius:14px; padding:16px; margin-bottom:16px; box-shadow:0 10px 30px rgba(0,0,0,.28);
+    scroll-margin-top:84px; }
+  section.panel h2 { font-size:12px; margin:0 0 12px; text-transform:uppercase; letter-spacing:.09em; color:var(--dim); font-weight:650; display:flex; align-items:center; gap:8px; }
+  section.panel h2 .sp { flex:1; }
+  label { display:block; font-size:12.5px; font-weight:600; color:var(--dim); margin:11px 0 5px; letter-spacing:.02em; }
+  select, input[type=text] { width:100%; padding:9px 11px; border-radius:9px; border:1px solid var(--line2); background:var(--inset); color:var(--txt); font-size:14px; }
+  select:focus, input[type=text]:focus { outline:none; border-color:var(--acc); box-shadow:0 0 0 3px rgba(99,102,255,.25); }
+  button:focus-visible, a:focus-visible, select:focus-visible, input[type=text]:focus-visible { outline:2px solid var(--acc2); outline-offset:2px; }
+  button, a.dlbtn { padding:9px 14px; border-radius:9px; border:1px solid var(--line2); background:var(--panel2); color:var(--txt); cursor:pointer; font-size:13.5px; font-weight:550; }
+  button:hover, a.dlbtn:hover { border-color:var(--acc); }
+  button.primary { background:linear-gradient(135deg,#4F46E5,#0369A1); border:none; color:#fff; font-weight:650; width:100%; padding:12px; margin-top:14px;
+    box-shadow:0 8px 22px rgba(99,102,255,.35); border-radius:11px; }
+  button.primary:hover { filter:brightness(1.12); }
   button:disabled { opacity:.45; cursor:wait; }
-  button.small { padding:5px 10px; font-size:13px; }
+  button.small { padding:6px 11px; font-size:12.5px; }
   a.dlbtn { display:block; text-align:center; text-decoration:none; }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
-  .bar { height:14px; border:1px solid var(--line); border-radius:7px; overflow:hidden; background:#0e1117; margin:8px 0; }
-  .bar > div { height:100%; width:0; background:var(--acc); transition:width .6s; }
-  pre.log { background:#0b0e13; border:1px solid var(--line); border-radius:6px; padding:10px; height:180px; overflow:auto; font-size:12px; white-space:pre-wrap; margin:8px 0; }
-  video { width:100%; border-radius:8px; background:#000; }
-  table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
-  th { color:var(--dim); font-weight:600; } .dim { color:var(--dim); font-size:13px; } .err { color:#ffc1c4; }
-  .hidden { display:none; }
+  .bar { height:12px; border:1px solid var(--line); border-radius:99px; overflow:hidden; background:var(--inset); margin:8px 0; }
+  .bar > div { height:100%; width:0; background:var(--grad); transition:width .6s; }
+  pre.log { background:#080B12; border:1px solid var(--line); border-radius:10px; padding:11px; height:180px; overflow:auto; font-size:12px; white-space:pre-wrap; margin:8px 0; font-family:ui-monospace, Consolas, monospace; }
+  video { width:100%; border-radius:12px; background:#000; }
+  table { width:100%; border-collapse:collapse; font-size:13px; } th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; } .dim { color:var(--dim); font-size:13px; } .err { color:#FDA4AF; }
+  .hidden { display:none !important; }
   .sbrow { display:flex; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); align-items:flex-start; }
-  .sbrow img { width:120px; height:68px; object-fit:cover; border-radius:5px; background:#0b0e13; flex:none; }
-  .sbrow .nophoto { width:120px; height:68px; border-radius:5px; background:#0b0e13; flex:none; }
+  .sbrow img { width:120px; height:68px; object-fit:cover; border-radius:8px; background:#0b0e13; flex:none; }
+  .sbrow .nophoto { width:120px; height:68px; border-radius:8px; background:#0b0e13; flex:none; }
   .sbrow .num { color:var(--dim); font-size:12px; width:34px; flex:none; padding-top:2px; }
   .sbrow .body { flex:1; min-width:0; } .sbrow .line { font-size:13px; }
-  .dot { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line); color:var(--dim); margin-right:4px; }
-  .dot.yes { color:#b8f0c4; border-color:var(--ok); }
+  .dot { font-size:11px; padding:1px 7px; border-radius:99px; border:1px solid var(--line2); color:var(--faint); margin-right:4px; }
+  .dot.yes { color:#6EE7B7; border-color:rgba(52,211,153,.5); background:rgba(52,211,153,.10); }
+  /* Embedded studio dashboard as an app window */
+  .dash-window { border:1px solid var(--line); border-radius:14px; overflow:hidden; background:#0B0E16; box-shadow:0 14px 40px rgba(0,0,0,.35); }
+  .dash-chrome { display:flex; align-items:center; gap:8px; padding:9px 12px; background:#101524; border-bottom:1px solid var(--line); }
+  .tl { width:11px; height:11px; border-radius:99px; flex:none; opacity:.85; }
+  .tl.r { background:#FB7185; } .tl.y { background:#FBBF24; } .tl.g { background:#34D399; }
+  .dash-addr { flex:1; text-align:center; font-size:12px; color:var(--dim); background:var(--inset);
+    border:1px solid var(--line); border-radius:7px; padding:4px 10px; font-family:ui-monospace, Consolas, monospace; }
+  .dash-window iframe { display:block; width:100%; height:720px; border:0; background:#0B0E16; }
+  @media (prefers-reduced-motion: reduce) { .bar > div { transition:none; } }
 </style>
 </head>
 <body>
-<header>
-  <h1>Anime Creator <span class="sub">— novel chapter → YouTube episode (llama script · ComfyUI stills+clips · Qwen3-TTS voice)</span></h1>
-  <span id="svc-llm" class="pill">llama</span><span id="svc-comfyui" class="pill">ComfyUI</span>
-  <span id="svc-tts" class="pill">TTS</span><span id="svc-ffmpeg" class="pill">ffmpeg</span>
-</header>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo"><svg viewBox="0 0 24 24" fill="#fff"><path d="M8 5.5v13l11-6.5z"/></svg></div>
+      <div><h1>Anime Creator</h1><div class="sub">Novel → Anime Studio</div></div>
+    </div>
+    <nav class="nav">
+      <a href="#panel-create" class="active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create</a>
+      <a href="#panel-storyboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard</a>
+      <a href="#panel-history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History</a>
+      <a href="#panel-dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio dashboard</a>
+      <a href="#panel-connect"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models</a>
+    </nav>
+    <div class="side-spacer"></div>
+    <div class="svc-list">
+      <div class="svc" id="svc-llm"><span class="sdot"></span><span class="sname">llama :8080</span></div>
+      <div class="svc" id="svc-comfyui"><span class="sdot"></span><span class="sname">ComfyUI :8188</span></div>
+      <div class="svc" id="svc-tts"><span class="sdot"></span><span class="sname">TTS :5003</span></div>
+      <div class="svc" id="svc-ffmpeg"><span class="sdot"></span><span class="sname">ffmpeg</span></div>
+    </div>
+    <div class="side-foot">Local pipeline · v1.1.0</div>
+  </aside>
+  <div class="mainwrap">
+    <div class="topbar">
+      <div><h2>Creator</h2><div class="crumb">Novel chapter → YouTube episode</div></div>
+      <div class="sp"></div>
+      <a class="dlbtn small" href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener">Open Studio dashboard</a>
+    </div>
 <main>
   <div>
-    <section class="panel">
+    <section class="panel" id="panel-create">
       <h2>Episode</h2>
       <label for="novel">Novel</label><select id="novel"></select>
       <p id="novel-style" class="dim"></p>
@@ -57,18 +143,27 @@
       <input type="text" id="end-chapter" inputmode="numeric" placeholder="same chapter">
       <label for="quality">Quality</label>
       <select id="quality"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
+      <label for="platform">Platform</label>
+      <select id="platform"><option value="youtube">YouTube (16:9)</option><option value="landscape">Landscape</option><option value="tiktok">Vertical 9:16 (TikTok/Reels/Shorts)</option></select>
+      <div class="row" style="margin-top:10px">
+        <input type="text" id="new-novel-title" placeholder="New novel title" aria-label="New novel title">
+        <button id="new-novel-btn" class="small">Create novel</button>
+      </div>
+      <p id="novel-msg" class="dim"></p>
+      <p id="settings-summary" class="dim">Settings: (dashboard not queried yet)</p>
       <p class="dim">Quality is applied through the dashboard (:8000) when it is running.
       One episode renders at a time; batch jobs queue in order (max 25).</p>
       <div class="row">
-        <input type="text" id="preset-name" placeholder="preset name">
+        <input type="text" id="preset-name" placeholder="preset name" aria-label="Preset name">
         <button id="preset-save" class="small">Save preset</button>
       </div>
       <label for="preset">Preset (novel + quality)</label><select id="preset"><option value="">— none —</option></select>
       <p id="preset-error" class="err"></p>
       <button id="generate" class="primary">Generate episode</button>
+      <button id="resume" class="hidden" style="width:100%;margin-top:8px">Resume interrupted render</button>
       <button id="cancel" class="hidden" style="width:100%;margin-top:8px">Stop rendering</button>
     </section>
-    <section class="panel">
+    <section class="panel" id="panel-connect">
       <h2>Connect models</h2>
       <p id="su-status" class="dim">First run? Detect your installed llama.cpp / ComfyUI, apply, then start the services.</p>
       <label for="su-llama-exe">llama-server.exe</label><input type="text" id="su-llama-exe">
@@ -83,6 +178,9 @@
         <button id="su-start" class="small">Start services</button>
       </div>
       <p id="su-msg" class="err"></p>
+      <div class="row" style="margin-top:6px">
+        <button id="su-resolve" class="small">Resolve blocking issues</button>
+      </div>
       <p class="dim">Blank fields keep the template value. No llama/ComfyUI yet? Install llama.cpp and Comfy Desktop, put a GGUF in
       <code>~/llama-server/models</code>, then Detect again. Voice needs a reference clip +
       transcript in <code>cosy-server/ref.json</code> (see ref.json.example) and
@@ -114,14 +212,13 @@
         <a id="dl-kit" class="hidden dlbtn" href="#">Download publish kit (.zip)</a>
       </div>
     </section>
-    <section class="panel">
-      <h2>Storyboard <span id="sb-title" class="dim"></span>
-        <button id="sb-refresh" class="small" style="float:right">Refresh</button></h2>
+    <section class="panel" id="panel-storyboard">
+      <h2>Storyboard <span id="sb-title" class="dim"></span><span class="sp"></span><a id="sb-board" class="dlbtn small hidden" href="#" target="_blank" rel="noopener">Contact sheet</a><button id="sb-refresh" class="small">Refresh</button></h2>
       <p id="sb-note" class="dim">Pick a novel and chapter to see its scenes and stills.</p>
       <div id="sb-grid"></div>
     </section>
-    <section class="panel">
-      <h2>Job history</h2>
+    <section class="panel" id="panel-history">
+      <h2>Job history<span class="sp"></span><button id="cancel-all" class="small">Cancel all</button></h2>
       <table><thead><tr><th>Job</th><th>Novel</th><th>Ch</th><th>Status</th><th>Stage</th><th>Time</th><th></th></tr></thead>
       <tbody id="jobs"></tbody></table>
     </section>
@@ -130,8 +227,18 @@
       <table><thead><tr><th>Episode</th><th>Chapter</th><th>Size</th><th></th></tr></thead>
       <tbody id="outputs"></tbody></table>
     </section>
+    <section class="panel" id="panel-dashboard">
+      <h2>Studio dashboard <a href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener" class="dim">open full-screen</a></h2>
+      <p class="dim">The full pipeline dashboard (workbench, settings, readiness, tuning) runs on :8000 and is supervised by this app. If the frame is blank, press Start services above.</p>
+      <div class="dash-window">
+        <div class="dash-chrome"><span class="tl r"></span><span class="tl y"></span><span class="tl g"></span><span class="dash-addr">127.0.0.1:8000/v3 — Studio</span></div>
+        <iframe id="dash-frame" title="Studio dashboard" src="http://127.0.0.1:8000/v3/"></iframe>
+      </div>
+    </section>
   </div>
 </main>
+  </div>
+</div>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -150,9 +257,18 @@ async function api(path, opts) {
 }
 function svcPill(key, label, ok, detail) {
   const el = $("svc-" + key); if (!el) return;
-  el.className = "pill " + (ok ? "on" : "off"); el.textContent = label + (ok ? "" : " — down");
+  el.className = "svc " + (ok ? "on" : "off");
+  const nm = el.querySelector(".sname");
+  if (nm) nm.textContent = label + (ok ? "" : " — down");
+  el.setAttribute("aria-label", (nm ? nm.textContent : label));
   el.title = detail || "";
 }
+// Sidebar nav: active state follows clicks (sections scroll into view).
+document.querySelectorAll(".nav a").forEach(a => a.addEventListener("click", () => {
+  document.querySelectorAll(".nav a").forEach(x => x.classList.toggle("active", x === a));
+}));
+{ const h0 = location.hash && document.querySelector(".nav a[href='" + location.hash + "']");
+  if (h0) document.querySelectorAll(".nav a").forEach(x => x.classList.toggle("active", x === h0)); }
 async function refreshHealth() {
   try {
     const h = await (await fetch("/api/health")).json();
@@ -185,6 +301,9 @@ async function refreshStoryboard() {
   const novel = $("novel").value, ch = $("chapter").value;
   const grid = $("sb-grid"), note = $("sb-note");
   $("sb-title").textContent = novel && ch ? `— ch${ch}` : "";
+  const boardLink = $("sb-board");
+  boardLink.classList.toggle("hidden", !(novel && ch));
+  if (novel && ch) boardLink.href = `/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/board`;
   if (!novel || !ch) {
     grid.innerHTML = "";
     note.textContent = "Pick a novel and chapter to see its scenes and stills.";
@@ -200,13 +319,14 @@ async function refreshStoryboard() {
       : "No scenes in the script yet.";
     grid.innerHTML = data.scenes.map(s => {
       const dots = [["still", s.has_still], ["clip", s.has_clip], ["voice", s.has_voice]]
-        .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("");
+        .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("")
+        + (s.no_face ? `<span class="dot">no-face</span>` : "");
       const img = s.still
         ? `<img alt="" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
         : `<div class="nophoto"></div>`;
       return `<div class="sbrow"><div class="num">s${esc(s.scene)}</div>${img}` +
         `<div class="body"><div class="line">${esc(s.line)}</div>` +
-        `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
+        `<div class="dim">${esc(s.shot)} · ${esc(s.mood)}${s.grip ? " · grip " + esc(String(s.grip)) : ""}${s.characters && s.characters.length ? " · " + esc(s.characters.join(", ")) : ""}</div>` +
         `<div style="margin-top:4px">${dots}<button class="small" data-redo="${esc(s.scene)}">Redo scene</button></div></div></div>`;
     }).join("");
     grid.querySelectorAll("[data-redo]").forEach(btn => btn.onclick = async () => {
@@ -240,7 +360,7 @@ async function refreshJobs() {
     const jobs = await (await fetch("/api/jobs")).json();
     jobsById = Object.fromEntries(jobs.map(j => [j.id, j]));
     $("jobs").innerHTML = jobs.map(j =>
-      `<tr><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}</td>` +
+      `<tr><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}${j.kind === "continue" ? " (resume)" : ""}${j.platform && j.platform !== "youtube" ? " · " + esc(j.platform) : ""}</td>` +
       `<td>${esc(j.status)}</td><td>${esc(j.stage || "")}</td><td>${fmtDur(j)}</td>` +
       `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
       || '<tr><td colspan="7" class="dim">No jobs yet.</td></tr>';
@@ -251,6 +371,8 @@ async function refreshJobs() {
       $("novel").value = j.novel; fillChapters(j.novel);
       $("chapter").value = String(j.chapter);
       if (j.quality) { $("quality").value = j.quality; qualityTouched = true; }
+      if (j.platform) $("platform").value =
+        ["vertical", "reels", "shorts"].includes(j.platform) ? "tiktok" : j.platform;
       refreshStoryboard();
     });
     return jobs;
@@ -261,7 +383,7 @@ async function refreshOutputs() {
     const outs = await (await fetch("/api/outputs")).json();
     $("outputs").innerHTML = outs.map(o =>
       `<tr><td>${esc(o.title)}</td><td>${o.chapter}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
-      `<td><a href="/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}"><button class="small">Download</button></a></td></tr>`).join("")
+      `<td><a class="dlbtn small" style="display:inline-block" href="/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}">Download</a></td></tr>`).join("")
       || '<tr><td colspan="4" class="dim">No finished episodes on disk yet.</td></tr>';
   } catch (e) {}
 }
@@ -272,6 +394,8 @@ function showJob(j) {
   $("bar").setAttribute("aria-valuenow", pct);
   const busy0 = ["queued", "running"].includes(j.status);
   $("job-line").textContent = `${j.novel} · chapter ${j.chapter} · ${j.status}` +
+    (j.platform && j.platform !== "youtube" ? ` · ${j.platform}` : "") +
+    (j.kind === "continue" ? " · resume" : "") +
     (j.stage ? ` · ${j.stage}` : "") + (j.eta ? ` · ETA ${j.eta}` : "") +
     (busy0 ? batchNote : "") +  // batchNote describes the queue, not a finished job
     (j.quality_applied ? "" : (j.quality ? ` · quality ${j.quality} (dashboard not applied)` : ""));
@@ -298,6 +422,7 @@ function showJob(j) {
   const busy = ["queued", "running"].includes(j.status);
   $("generate").disabled = busy || !$("chapter").value;
   $("cancel").classList.toggle("hidden", !busy);
+  $("resume").classList.toggle("hidden", j.status !== "interrupted");
   return busy;
 }
 function watchJob(id, note) {
@@ -322,7 +447,7 @@ $("generate").onclick = async () => {
   }
   $("generate").disabled = true;  // synchronously: a double-click must not queue two jobs
   try {
-    const body = { novel: $("novel").value, chapter: parseInt($("chapter").value, 10), quality: $("quality").value };
+    const body = { novel: $("novel").value, chapter: parseInt($("chapter").value, 10), quality: $("quality").value, platform: $("platform").value };
     const endRaw = $("end-chapter").value.trim();
     if (endRaw) {
       const end = parseInt(endRaw, 10);
@@ -346,6 +471,63 @@ $("cancel").onclick = async () => {
   await api(`/api/jobs/${currentJob.id}/cancel`, { method: "POST" }).catch(() => {});
   watchJob(currentJob.id, batchNote);  // cancelling job 1 of a batch keeps the batch note
 };
+$("resume").onclick = async () => {
+  if (!currentJob) return;
+  $("job-error").textContent = "";
+  try {
+    const r = await api("/api/jobs/continue", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ novel: currentJob.novel, chapter: currentJob.chapter,
+        quality: currentJob.quality, platform: currentJob.platform || "youtube" }) });
+    const data = await r.json();
+    watchJob(data.job_id); refreshJobs();
+  } catch (e) { $("job-error").textContent = e.message; }
+};
+$("cancel-all").onclick = async () => {
+  try {
+    await api("/api/jobs/cancel-all", { method: "POST" });
+    refreshJobs();
+    if (currentJob) watchJob(currentJob.id, batchNote);
+  } catch (e) { $("job-error").textContent = e.message; }
+};
+$("new-novel-btn").onclick = async () => {
+  const title = $("new-novel-title").value.trim();
+  if (!title) { $("novel-msg").textContent = "Type a novel title first."; return; }
+  $("new-novel-btn").disabled = true;
+  try {
+    const r = await api("/api/novels", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }) });
+    const data = await r.json();
+    $("novel-msg").textContent = `Created "${data.title}" — approve its rights in the dashboard Readiness tab before rendering.`;
+    $("new-novel-title").value = "";
+    novels = await (await fetch("/api/novels")).json();
+    $("novel").innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
+    $("novel").value = data.id; fillChapters(data.id);
+  } catch (e) { $("novel-msg").textContent = e.message; }
+  finally { $("new-novel-btn").disabled = false; }
+};
+$("su-resolve").onclick = async () => {
+  $("su-msg").textContent = "";
+  try {
+    const r = await api("/api/pipeline/issues/resolve", { method: "POST" });
+    const d = await r.json().catch(() => ({}));
+    $("su-msg").textContent = "Critical blockers cleared: " + JSON.stringify(d);
+  } catch (e) { $("su-msg").textContent = e.message; }
+};
+async function refreshSettings() {
+  try {
+    const r = await fetch("/api/pipeline/settings");
+    if (!r.ok) throw new Error("dashboard down");
+    const d = await r.json();
+    const v = d.values || {};
+    const bits = [];
+    if (v.quality) bits.push("quality " + v.quality);
+    if (v.platform) bits.push("platform " + v.platform);
+    if (v.subtitles !== undefined) bits.push("subtitles " + v.subtitles);
+    if (v.voice_speed !== undefined) bits.push("voice " + v.voice_speed + "x");
+    $("settings-summary").textContent = "Settings (live from dashboard): " + (bits.join(" · ") || "—");
+  } catch (e) { $("settings-summary").textContent = "Settings: dashboard not responding (full settings in the dashboard below)"; }
+}
 $("preview-btn").onclick = async () => {
   $("preview-error").textContent = "";
   $("preview-btn").disabled = true;
@@ -422,7 +604,7 @@ $("su-start").onclick = async () => {
     if (d.skipped && d.skipped.length) bits.push("already up: " + d.skipped.map(s => s.service).join(", "));
     if (d.errors && d.errors.length) bits.push("errors: " + d.errors.map(s => s.service + " — " + s.error).join("; "));
     $("su-msg").textContent = bits.join(" · ") || "Nothing to start.";
-    setTimeout(refreshHealth, 5000);
+    setTimeout(() => { refreshHealth(); refreshSettings(); }, 5000);
   } catch (e) { $("su-msg").textContent = e.message; }
   finally { btn.disabled = false; }
 };
@@ -471,6 +653,7 @@ $("preset").onchange = e => {
   } catch (e) {}
   fillPresets();
   setupDetect();
+  refreshSettings();
   const jobs = await refreshJobs();
   refreshOutputs(); setInterval(refreshJobs, 15000);
   const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));

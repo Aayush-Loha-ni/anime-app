@@ -122,6 +122,28 @@ template. Never blocks the render.
       folder, installing, applying, and hitting all-green health against
       this machine's real models. 50 tests pass. Models are NOT bundled
       (tens of GB, per-machine) — connected instead, as designed.
+- [x] GitHub distribution: private repo `Aayush-Loha-ni/anime-app` created
+      and pushed (release-inputs commit only; unrelated working-tree WIP
+      not included). `.github/workflows/release.yml` builds Setup.exe
+      (Inno via Chocolatey) + portable ZIP + SHA256SUMS on `v*` tags;
+      dry-run dispatch verified green, then **v1.0.0 published** with all
+      three assets. Flip the repo to public (Settings → Change visibility)
+      when ready for anyone to download. **v1.0.1** (post-QA hardening:
+      version validation, generic template tokenization, no shipped
+      novels registry/tests, tokenized config.yaml) published and audited
+      clean — hashes match, no leaks. v1.0.0 assets predate those fixes.
+- [x] Full-pipeline parity (so the app replaces the local workflow):
+      embedded Studio dashboard (iframe, supervisor-started :8000),
+      generic `/api/pipeline/*` proxy to the dashboard API, native
+      continue/resume jobs (`produce_episode(preserve=True)` subprocess),
+      platform choice, cancel-all, contact-sheet board endpoint,
+      new-novel endpoint, scene grip/no-face in storyboard, in-app
+      supervisor replacing `watchdog.bat` (render-aware recovery,
+      zombie-llama kill, cooldowns), CUDA-torch pin in `install.bat --tts`,
+      specific TTS-ref reasons + headless ComfyUI cold-start. Live-verified:
+      supervisor respawned a killed dashboard in <60s, embedded NiceGUI
+      fully interactive in a real browser, board sheet generated from
+      real stills. 70 tests pass.
 
 ## Explicitly skipped in v1
 

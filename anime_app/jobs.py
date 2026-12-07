@@ -12,6 +12,7 @@ Producer contracts reused here (episode_producer.py):
   * output:   novels/<novel>/videos/chNNN_youtube.mp4 (+ .v1/.v2 rotations)
 """
 import importlib.util
+import inspect
 import json
 import re
 import sqlite3
@@ -107,23 +108,70 @@ def chapter_numbers(novel):
     return sorted(set(out))
 
 
-def default_command(novel, chapter):
+PLATFORMS = ("youtube", "landscape", "tiktok", "vertical", "reels", "shorts")
+
+
+def _platform_file_suffix(platform):
+    """Producer naming: assembly writes chNNN_{platform}.mp4 using CONFIG's
+    platform verbatim, and the vertical aliases (vertical/reels/shorts) are
+    identical 1080x1920 presets -- so the app normalizes all of them to
+    'tiktok' before they reach the producer or the output lookup, keeping
+    the two in agreement. Case is normalized here too (the producer CLI's
+    --platform choices are lowercase)."""
+    p = str(platform or "youtube").lower()
+    return "tiktok" if p in ("vertical", "reels", "shorts") else p
+
+
+def default_command(novel, chapter, platform="youtube"):
     return [sys.executable, str(SCRIPTS / "episode_producer.py"),
-            str(chapter), "--novel", novel, "--platform", "youtube"]
+            str(chapter), "--novel", novel, "--platform",
+            _platform_file_suffix(platform)]
 
 
-def find_output(novel_id, chapter, root=None):
-    """Fresh episode for a chapter: the exact chNNN_youtube.mp4 if present
+def _call_with_platform(fn, novel, chapter, platform):
+    """Call an injected command/output callable with the platform arg when
+    it accepts one, else with the historical (novel, chapter) pair -- fakes
+    written against the pre-platform signatures must keep working."""
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return fn(novel, chapter, platform)
+    if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params):
+        return fn(novel, chapter, platform)
+    n = sum(1 for p in params if p.kind in
+            (inspect.Parameter.POSITIONAL_ONLY,
+             inspect.Parameter.POSITIONAL_OR_KEYWORD))
+    return fn(novel, chapter, platform) if n != 2 else fn(novel, chapter)
+
+
+def continue_command(novel, chapter, platform="youtube"):
+    """Resume an interrupted episode. The producer CLI has no --continue
+    flag; the dashboard calls produce_episode(preserve=True) in-process
+    (pipeline_server /api/continue). Same call, as a tracked subprocess:
+    platform rides CONFIG exactly like the CLI's --platform handling."""
+    code = (
+        "import sys; sys.path.insert(0, %r); "
+        "import episode_producer as ep; "
+        "ep.CONFIG['platform'] = %r; "
+        "ep.produce_episode(%d, preserve=True, novel=%r)"
+        % (str(SCRIPTS), _platform_file_suffix(platform),
+           int(chapter), str(novel)))
+    return [sys.executable, "-c", code]
+
+
+def find_output(novel_id, chapter, root=None, platform="youtube"):
+    """Fresh episode for a chapter: the exact chNNN_{platform}.mp4 if present
     (the producer publishes there via rotate+replace, so exact is newest),
     else the newest .vN rotation. None if the novel/dir/file is absent."""
     novel = novels_module().get_novel(novel_id, root=root)
     if novel is None:
         return None
     chapter = int(chapter)
+    suffix = _platform_file_suffix(platform)
     vdir = novel.videos_dir()
     # Anchored pattern: ch0*1 must not match ch12 (the old unpadded fallback
     # glob "ch1_youtube*" did exactly that for chapter 1).
-    pat = re.compile(rf"^ch0*{chapter}_youtube(?:\.v\d+)?\.mp4$")
+    pat = re.compile(rf"^ch0*{chapter}_{re.escape(suffix)}(?:\.v\d+)?\.mp4$")
     try:
         entries = list(vdir.iterdir())
     except (FileNotFoundError, NotADirectoryError):
@@ -139,7 +187,7 @@ def find_output(novel_id, chapter, root=None):
             continue  # vanished between listing and stat; not fatal
     if not cands:
         return None
-    exact = vdir / f"ch{chapter:03d}_youtube.mp4"
+    exact = vdir / f"ch{chapter:03d}_{suffix}.mp4"
     if exact in cands:
         return exact
     return max(cands, key=lambda p: p.stat().st_mtime)
@@ -149,11 +197,14 @@ class JobStore:
     def __init__(self, db_path=DB_PATH, command_fn=default_command,
                  output_finder=None, progress_file=PROGRESS_FILE,
                  stop_file=STOP_FILE, root=ROOT, quality_applier=None,
-                 log_dir=None):
+                 log_dir=None, continue_command_fn=continue_command):
         self.db_path = Path(db_path)
         self.command_fn = command_fn
+        # Explicit None means "use the real continue command", not "crash
+        # on the first continue job".
+        self.continue_command_fn = continue_command_fn or continue_command
         self.output_finder = output_finder or (
-            lambda n, c: find_output(n, c, root=root))
+            lambda n, c, p="youtube": find_output(n, c, root=root, platform=p))
         self.progress_file = Path(progress_file)
         self.stop_file = Path(stop_file)
         self.root = Path(root) if root else ROOT
@@ -201,6 +252,16 @@ class JobStore:
                     " eta TEXT, error TEXT, output TEXT, log_tail TEXT,"
                     " created_at REAL NOT NULL, updated_at REAL NOT NULL,"
                     " started_at REAL, finished_at REAL)")
+                # Parity additions (platform + continue kind), appended to
+                # pre-existing tables (inserts name their columns, so the
+                # append order is not load-bearing).
+                cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
+                if "platform" not in cols:
+                    c.execute("ALTER TABLE jobs ADD COLUMN "
+                              "platform TEXT DEFAULT 'youtube'")
+                if "kind" not in cols:
+                    c.execute("ALTER TABLE jobs ADD COLUMN "
+                              "kind TEXT DEFAULT 'render'")
         try:
             create()
         except sqlite3.DatabaseError as e:
@@ -217,20 +278,31 @@ class JobStore:
 
     # -- CRUD -------------------------------------------------------------
     @staticmethod
-    def _job_row(novel, chapter, quality, quality_applied=False):
+    def _job_row(novel, chapter, quality, quality_applied=False,
+                 platform="youtube", kind="render"):
         now = time.time()
         return (uuid.uuid4().hex[:12], novel, int(chapter), quality,
                 1 if quality_applied else 0, "queued", None, None, None,
-                None, None, None, "", now, now, None, None)
+                None, None, None, "", now, now, None, None,
+                str(platform or "youtube").lower(), str(kind or "render"))
 
-    _INSERT = ("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    # Explicit column lists, never positional VALUES: migration appends
+    # platform/kind to old tables, and a positional INSERT would silently
+    # break (or misalign) if the column order ever differs.
+    _COLS = ("id, novel, chapter, quality, quality_applied, status, stage,"
+             " detail, progress, eta, error, output, log_tail, created_at,"
+             " updated_at, started_at, finished_at, platform, kind")
+    _MARKS = ", ".join("?" * 19)
+    _INSERT = f"INSERT INTO jobs ({_COLS}) VALUES ({_MARKS})"
     _INSERT_IF_ABSENT = (
-        "INSERT INTO jobs SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? "
+        f"INSERT INTO jobs ({_COLS}) SELECT {_MARKS} "
         "WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE novel=? AND chapter=? "
         "AND status IN ('queued','running'))")
 
-    def create(self, novel, chapter, quality="fast", quality_applied=False):
-        row = self._job_row(novel, chapter, quality, quality_applied)
+    def create(self, novel, chapter, quality="fast", quality_applied=False,
+               platform="youtube", kind="render"):
+        row = self._job_row(novel, chapter, quality, quality_applied,
+                            platform, kind)
         with self._lock, self._conn() as c:
             c.execute(self._INSERT, row)
         return self.get(row[0])
@@ -243,8 +315,12 @@ class JobStore:
         client retries). Returns (jobs in input order, deduped chapters)."""
         jobs, deduped = [], []
         with self._lock, self._conn() as c:
-            for novel, chapter, quality in items:
-                row = self._job_row(novel, chapter, quality)
+            for item in items:
+                novel, chapter, quality = item[0], item[1], item[2]
+                platform = item[3] if len(item) > 3 else "youtube"
+                kind = item[4] if len(item) > 4 else "render"
+                row = self._job_row(novel, chapter, quality,
+                                    platform=platform, kind=kind)
                 cur = c.execute(self._INSERT_IF_ABSENT,
                                 (*row, novel, int(chapter)))
                 if cur.rowcount == 1:
@@ -336,6 +412,22 @@ class JobStore:
                 threading.Thread(target=self._kill_after_grace,
                                  args=(job_id, proc), daemon=True).start()
         return self.get(job_id)
+
+    def cancel_all(self):
+        """Cancel every queued/running job (dashboard cancel-all parity).
+        Selects active rows directly (no list() window to fall out of) and
+        reports only jobs that actually ended up cancelled -- one that
+        completed on its own mid-sweep is not claimed as cancelled."""
+        with self._lock, self._conn() as c:
+            ids = [r["id"] for r in c.execute(
+                "SELECT id FROM jobs WHERE status IN ('queued','running') "
+                "ORDER BY created_at, rowid")]
+        done = []
+        for job_id in ids:
+            r = self.cancel(job_id)
+            if r and r["status"] == "cancelled":
+                done.append(r)
+        return done
 
     def _kill_after_grace(self, job_id, proc):
         deadline = time.time() + CANCEL_GRACE_S
@@ -432,7 +524,13 @@ class JobStore:
         job_id = job["id"]
         self.log_dir.mkdir(parents=True, exist_ok=True)
         log_path = self.log_dir / f"{job_id}.log"
-        cmd = self.command_fn(job["novel"], job["chapter"])
+        platform = job.get("platform") or "youtube"
+        if job.get("kind") == "continue":
+            cmd = _call_with_platform(self.continue_command_fn,
+                                      job["novel"], job["chapter"], platform)
+        else:
+            cmd = _call_with_platform(self.command_fn,
+                                      job["novel"], job["chapter"], platform)
         tail = deque(maxlen=120)
         try:
             self.stop_file.unlink()  # stale stop request must not kill this run
@@ -518,7 +616,8 @@ class JobStore:
             self._update(job_id, stage="cancelled", finished_at=time.time(),
                          only_status=("cancelled",))
             return
-        out = self.output_finder(job["novel"], job["chapter"])
+        out = _call_with_platform(self.output_finder,
+                                  job["novel"], job["chapter"], platform)
         if rc == 0 and out:
             self._update(job_id, status="completed", stage="done", progress=100,
                          detail="", output=str(out), finished_at=time.time(),
