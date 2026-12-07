@@ -685,6 +685,8 @@ class ComparisonTests(AnimeAppCase):
             html = r.text
         self.assertIn('id="dash-frame"', html)
         self.assertIn("8000/v3", html)
+        # exactly one dashboard entry point: the Studio tab (no top-bar button)
+        self.assertNotIn(">Open Studio dashboard</a>", html)
         self.assertNotIn('id="settings-form"', html)
         self.assertNotIn('id="ready-check"', html)
         self.assertIn('id="watch-player"', html)

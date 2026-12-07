@@ -251,7 +251,6 @@
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
         <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
       </button>
-      <a class="dlbtn small" href="http://127.0.0.1:8000/v3/" target="_blank" rel="noopener">Open Studio dashboard</a>
     </div>
 <main>
   <section class="view" data-view="create" tabindex="-1">
@@ -536,7 +535,6 @@ const COMMANDS = [
   { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
   { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },
   { label: "Start services", hint: "5", run: () => { showView("connect", true); const b = $("su-start"); if (b) b.focus(); } },
-  { label: "Open Studio dashboard", hint: "4", run: () => showView("studio", true) },
   { label: "Play voice preview", run: () => { showView("connect", false); const b = $("preview-btn"); if (b) b.click(); } },
 ];
 let cmdkIdx = 0, cmdkFiltered = COMMANDS, cmdkReturn = null;
