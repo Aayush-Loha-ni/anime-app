@@ -963,6 +963,32 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 500, f"novel folder created but {title!r} not found in the registry")
         return {"id": novel.id, "title": novel.title, "chapters": []}
 
+    @app.delete("/api/novels/{novel_id}")
+    def delete_novel(novel_id: str):
+        """Permanently delete a novel's folder (chapters, scenes, stills,
+        voice, videos). Refused while an app job for this novel is queued or
+        running, and the resolved folder must sit directly under the novels
+        root -- a wrong path refuses instead of deleting the wrong tree.
+        Job history rows are kept (their video links will 404)."""
+        novel = _get_novel_or_404(novel_id, root=root)
+        store = get_store()
+        active = [j for j in store.list(limit=5000)
+                  if j.get("novel") == novel_id
+                  and j.get("status") in ("queued", "running")]
+        if active:
+            raise HTTPException(
+                409, "a render for this novel is queued or running -- "
+                     "cancel it before deleting the novel")
+        target = novel.root.resolve()
+        novels_root = novels_module().novels_dir(root).resolve()
+        if novels_root is None or target.parent != novels_root \
+                or target == novels_root or not target.is_dir():
+            raise HTTPException(
+                500, f"refusing to delete unexpected path for {novel_id!r}")
+        title = novel.title
+        shutil.rmtree(target)
+        return {"deleted": novel_id, "title": title}
+
     def _sheet_fresh(sheet, novel, chapter):
         """True when the sheet on disk is at least as new as every still it
         is built from -- then serving it beats a producer subprocess (and

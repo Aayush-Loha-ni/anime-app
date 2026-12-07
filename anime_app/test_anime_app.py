@@ -691,8 +691,19 @@ class ComparisonTests(AnimeAppCase):
                        'data-view="settings"', 'data-view="connect"',
                        'id="ready-check"', 'id="problems-refresh"',
                        'id="settings-form"', 'id="preset-best"',
-                       'id="watch-player"'):
+                       'id="watch-player"', 'id="delete-novel-btn"',
+                       'id="studio-render"', 'id="studio-phase"',
+                       'id="studio-scenes-body"', 'id="import-file"'):
             self.assertIn(marker, html)
+
+    def test_delete_novel_removes_folder(self):
+        with self.make_client() as client:
+            r = client.delete("/api/novels/testnovel")
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["deleted"], "testnovel")
+            self.assertFalse(self.novel.exists())
+            self.assertEqual(client.get("/api/novels/testnovel/chapters").status_code, 404)
+            self.assertEqual(client.delete("/api/novels/testnovel").status_code, 404)
 
     def _scenes_file(self, entries, chapter=1):
         (self.novel / "scenes" / f"ch{chapter:03d}.json").write_text(

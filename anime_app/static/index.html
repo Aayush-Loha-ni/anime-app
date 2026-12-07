@@ -175,6 +175,9 @@
   .set-row .hint { margin:0; }
   .set-row select, .set-row input[type=text], .set-row input[type=number] { width:280px; max-width:100%; flex:none; }
   .set-group { margin-top:18px; scroll-margin-top:150px; }
+  .step-chip { font-size:11.5px; padding:4px 9px; border-radius:999px; border:1px solid var(--line2); color:var(--muted); }
+  .step-chip.on { background:var(--acc); border-color:transparent; color:#fff; font-weight:600; }
+  .step-chip.done { background:var(--acc-wash); color:var(--txt); border-color:transparent; }
   .set-group h3 { font-size:15px; font-weight:600; }
   .set-tools { position:sticky; top:56px; z-index:4; background:var(--panel); padding:var(--sp-2) 0 6px; }
   .set-nav { display:flex; gap:6px; flex-wrap:wrap; margin-top:var(--sp-2); }
@@ -314,6 +317,14 @@
         <button type="button" class="seg-btn" data-seg-for="ov-subtitles" data-seg-val="0" aria-pressed="false">Sidecar .srt only</button>
       </div>
       <select id="ov-subtitles" class="hidden" aria-hidden="true" tabindex="-1"><option value="1">Burned in</option><option value="0">Sidecar .srt only</option></select>
+      <label style="margin-top:14px">Add chapters to this novel</label>
+      <textarea id="import-text" rows="3" placeholder="Paste chapter text, or choose .txt/.md files below…"></textarea>
+      <input type="file" id="import-file" accept=".txt,.md,text/plain" multiple style="margin-top:6px;color:var(--dim);font-size:12px">
+      <div class="row" style="margin-top:8px">
+        <button id="import-btn" class="small btn-solid">Import chapter(s)</button>
+      </div>
+      <p id="import-msg" class="dim"></p>
+      <p class="hint">Files import in order as the next chapters. Pasting imports as one chapter. Nothing is overwritten.</p>
       <details class="advanced">
         <summary>Advanced options</summary>
       <label for="end-chapter">Through chapter (optional — batch)</label>
@@ -324,18 +335,11 @@
       <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option></select>
       <label for="ov-music-track">Music track</label>
       <select id="ov-music-track"><option value="">Automatic</option></select>
-      <details style="margin-top:10px">
-        <summary class="dim" style="cursor:pointer">Add a chapter (paste or file)</summary>
-        <label for="import-text">Chapter text</label>
-        <textarea id="import-text" rows="4" placeholder="Paste chapter text…"></textarea>
-        <input type="file" id="import-file" accept=".txt,.md,text/plain" style="margin-top:6px;color:var(--dim);font-size:12px">
-        <button id="import-btn" class="small" style="margin-top:8px">Import chapter</button>
-        <p id="import-msg" class="dim"></p>
-      </details>
       </details>
       <div class="row" style="margin-top:10px">
         <input type="text" id="new-novel-title" placeholder="New novel title" aria-label="New novel title">
         <button id="new-novel-btn" class="small">Create novel</button>
+        <button id="delete-novel-btn" class="small btn-ghost" style="color:var(--bad);flex:none" title="Permanently delete the selected novel and all its files">Delete novel</button>
       </div>
       <p id="novel-msg" class="dim"></p>
       <p id="settings-summary" class="dim">Settings: (not queried yet)</p>
@@ -402,7 +406,38 @@
   </div>
   </section>
   <section class="view" data-view="studio" tabindex="-1"><div class="view-narrow">
-    <section class="panel" id="panel-dashboard">
+    <section class="panel" id="panel-studio-episode">
+      <h2>Episode</h2>
+      <p id="studio-ep-context" class="dim">Uses the novel/chapter selected in Create.</p>
+      <div class="row" style="margin-top:8px">
+        <button id="studio-render" class="small btn-solid">Render this episode</button>
+        <button id="studio-resume" class="small hidden">Resume</button>
+        <button id="studio-stop" class="small hidden">Stop</button>
+        <button id="studio-services" class="small btn-ghost">Start maker tools</button>
+        <button id="studio-check" class="small btn-ghost">Check readiness</button>
+      </div>
+      <p id="studio-ready-mini" class="dim" style="margin-top:8px">Readiness: not checked yet for this selection.</p>
+    </section>
+    <section class="panel" id="panel-studio-progress" style="margin-top:16px">
+      <h2>Progress</h2>
+      <p id="studio-phase" class="dim">Nothing rendering yet</p>
+      <div class="barrow"><div class="bar" id="studio-bar" role="progressbar" aria-label="Render progress (Studio)" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="studio-bar-fill"></div></div><span id="studio-bar-pct" class="mono">0%</span></div>
+      <div class="row" id="studio-steps" style="margin-top:8px"></div>
+      <pre id="studio-log" class="log" style="height:140px">Log will appear here while rendering…</pre>
+    </section>
+    <section class="panel" id="panel-studio-scenes" style="margin-top:16px">
+      <h2>Scenes<span class="sp"></span><button id="studio-scenes-reload" class="small">Reload scenes</button></h2>
+      <div class="row">
+        <select id="studio-scene-select" aria-label="Scene"></select>
+        <select id="studio-scene-style" aria-label="Scene style"></select>
+        <button id="studio-scene-style-btn" class="small">Set scene style</button>
+        <button id="studio-scene-redo" class="small btn-solid">Redo this scene</button>
+      </div>
+      <div class="tablewrap" style="margin-top:10px"><table><thead><tr><th>Scene</th><th>Hook</th><th>Shot</th><th>Still</th><th>Clip</th><th>Voice</th><th>Line</th></tr></thead>
+      <tbody id="studio-scenes-body"></tbody></table></div>
+      <p id="studio-scenes-empty" class="dim hidden">No script yet — render once from Create.</p>
+    </section>
+    <section class="panel" id="panel-dashboard" style="margin-top:16px">
       <h2>Readiness</h2>
       <p id="ready-verdict" class="dim">Press “Check readiness” for the selected novel and chapter (uses the novel/chapter selected in Create). It can take a little while.</p>
       <div id="ready-hints" class="dim" style="white-space:pre-line;margin-top:6px" aria-live="polite"></div>
@@ -591,6 +626,7 @@ function showView(name, focus) {
   if (name === "settings" && $("settings-form") && !$("settings-form").dataset.loaded) {
     loadSettings();
   }
+  if (name === "studio") loadStudioScenes(false);
   if (name === "studio") {
     const pl = $("problems-list");
     if (pl && !pl.dataset.autoloaded) { pl.dataset.autoloaded = "1"; refreshProblems(); }
@@ -973,6 +1009,7 @@ function showJob(j) {
   $("generate").disabled = busy || !$("chapter").value;
   $("cancel").classList.toggle("hidden", !busy);
   $("resume").classList.toggle("hidden", j.status !== "interrupted");
+  updateStudioProgress(j);
   return busy;
 }
 function watchJob(id, note) {
@@ -1119,6 +1156,31 @@ $("new-novel-btn").onclick = async () => {
     $("novel").value = data.id; fillChapters(data.id);
   } catch (e) { $("novel-msg").textContent = e.message; }
   finally { $("new-novel-btn").disabled = false; }
+};
+$("delete-novel-btn").onclick = async () => {
+  const btn = $("delete-novel-btn"), sel = $("novel"), msg = $("novel-msg");
+  const id = sel.value;
+  if (!id) { msg.textContent = "Pick a novel first."; return; }
+  const title = sel.options[sel.selectedIndex]?.textContent || id;
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = "1";
+    btn.textContent = `Confirm delete “${title}”?`;
+    msg.textContent = "This permanently deletes the novel folder (chapters, scenes, stills, voice, videos). Click the button again within 5 seconds to confirm.";
+    setTimeout(() => { if (btn.dataset.armed) { delete btn.dataset.armed; btn.textContent = "Delete novel"; } }, 5000);
+    return;
+  }
+  btn.disabled = true;
+  try {
+    await api(`/api/novels/${encodeURIComponent(id)}`, { method: "DELETE" });
+    delete btn.dataset.armed; btn.textContent = "Delete novel";
+    msg.textContent = `Deleted “${title}”.`;
+    toast(`Deleted “${title}”.`, "ok");
+    novels = await (await fetch("/api/novels")).json();
+    sel.innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
+    if (novels.length) { sel.value = novels[0].id; fillChapters(novels[0].id); }
+    else { fillChapters(""); msg.textContent = "No novels left — create one above."; }
+  } catch (e) { msg.textContent = e.message; toast("Delete failed: " + e.message, "err"); }
+  finally { btn.disabled = false; }
 };
 $("su-resolve").onclick = async () => {
   $("su-msg").textContent = "";
@@ -1416,6 +1478,16 @@ function resetReadiness() {
   if (h) h.textContent = "";
   if (a) a.textContent = "";
   ["ready-approve-rights", "ready-approve-director", "ready-approve-all"].forEach(id => { const b = $(id); if (b) b.disabled = false; });
+  const mini = $("studio-ready-mini");
+  if (mini) { mini.textContent = "Readiness: not checked yet for this selection."; mini.className = "dim"; }
+  const ctxEl = $("studio-ep-context");
+  if (ctxEl) {
+    const nv = $("novel"), cv = $("chapter");
+    const t = nv && nv.selectedIndex >= 0 ? nv.options[nv.selectedIndex]?.textContent : "";
+    ctxEl.textContent = (t && cv && cv.value) ? `For ${t} › Chapter ${cv.value} (selected in Create).` : "Uses the novel/chapter selected in Create.";
+  }
+  const sp = $("panel-studio-scenes");
+  if (sp && sp.dataset.loaded) loadStudioScenes(true);
 }
 function plainApprovalDetail(text) {
   return String(text || "")
@@ -1432,6 +1504,8 @@ function renderReady(pf, ctx) {
   verdict.textContent = (ready ? `Ready ✔ — ${where} — press “Generate episode” (Create tab)`
                                 : `Not ready yet — ${where} — fix the ✘ items below`);
   verdict.className = ready ? "okmsg" : "err";
+  const mini = $("studio-ready-mini");
+  if (mini) { mini.textContent = verdict.textContent; mini.className = ready ? "okmsg" : "err"; }
   hints.textContent = (pf.hints && pf.hints.length ? pf.hints.map(h => "- " + h).join("\n") : "- No blockers found.");
   const labels = { rights: "Story & voice rights", director: "Director plan" };
   const seen = {};
@@ -1565,6 +1639,127 @@ if ($("problems-resolve")) $("problems-resolve").onclick = async () => {
     refreshProblems();
   } catch (e) { toast(e.message, "err"); }
 };
+// ---- Studio Episode / Progress / Scenes panels (dashboard-tab parity) -----
+// Episode/Progress reuse the Create tab's job controls and polling (showJob
+// feeds updateStudioProgress); Scenes mirrors the dashboard's compact table
+// using this app's scenes endpoint + the pipeline scene-update route.
+const STUDIO_STEPS = [["starting", "Start"], ["script", "Script"], ["characters", "Characters"],
+  ["voice", "Voice"], ["images", "Pictures"], ["clips", "Clips"], ["cooling", "Cooling"],
+  ["talking", "Talking heads"], ["assembly", "Assemble"]];
+const STUDIO_ANIM_STYLES = [["cinematic", "Cinematic anime"], ["retro-cel", "Retro 90s cel"],
+  ["painterly", "Painterly light"], ["gothic", "Dark gothic"], ["noir", "Ink noir"], ["soft", "Soft watercolor"]];
+let studioScenes = [];
+function renderStudioSteps(currentIdx, doneAll) {
+  const box = $("studio-steps"); if (!box) return;
+  box.innerHTML = STUDIO_STEPS.map(([key, label], i) => {
+    const cls = doneAll || i < currentIdx ? "step-chip done" : i === currentIdx ? "step-chip on" : "step-chip";
+    return `<span class="${cls}">${esc(label)}</span>`;
+  }).join("");
+}
+function updateStudioProgress(j) {
+  const phase = $("studio-phase"); if (!phase) return;
+  const pct = j ? (j.progress ?? 0) : 0;
+  const fill = $("studio-bar-fill"); if (fill) fill.style.width = pct + "%";
+  const pctEl = $("studio-bar-pct"); if (pctEl) pctEl.textContent = pct + "%";
+  const bar = $("studio-bar"); if (bar) bar.setAttribute("aria-valuenow", pct);
+  if (!j) { phase.textContent = "Nothing rendering yet"; renderStudioSteps(-1, false); return; }
+  phase.textContent = `${j.novel} · chapter ${j.chapter} · ${j.status}` +
+    (j.stage ? ` · ${j.stage}` : "") + (j.detail ? ` — ${j.detail}` : "");
+  const hay = `${j.stage || ""} ${j.detail || ""}`.toLowerCase();
+  let idx = STUDIO_STEPS.findIndex(([k]) => hay.includes(k));
+  if (idx < 0 && j.status === "running") idx = 0;
+  renderStudioSteps(idx, j.status === "completed");
+  const log = $("studio-log");
+  if (log) {
+    const near = log.scrollHeight - log.scrollTop - log.clientHeight < 48;
+    log.textContent = j.log_tail || "Log will appear here while rendering…";
+    if (near) log.scrollTop = log.scrollHeight;
+  }
+  const busy = ["queued", "running"].includes(j.status);
+  const stop = $("studio-stop"), resume = $("studio-resume");
+  if (stop) stop.classList.toggle("hidden", !busy);
+  if (resume) resume.classList.toggle("hidden", j.status !== "interrupted");
+}
+if ($("studio-render")) $("studio-render").onclick = () => $("generate").click();
+if ($("studio-resume")) $("studio-resume").onclick = () => $("resume").click();
+if ($("studio-stop")) $("studio-stop").onclick = () => $("cancel").click();
+if ($("studio-services")) $("studio-services").onclick = async () => {
+  try {
+    const res = await pipeJson("/api/pipeline/services/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }, 180000);
+    toast(res.started ? "Services starting — status dots turn green as they come up." : ("Not started: " + (res.reason || "already running?")), res.started ? "ok" : "err");
+    setTimeout(refreshHealth, 3000);
+  } catch (e) { toast("Start services failed: " + e.message + pipelineDown(e), "err"); }
+};
+if ($("studio-check")) $("studio-check").onclick = () => {
+  const p = document.getElementById("panel-dashboard");
+  if (p) p.scrollIntoView({ behavior: "smooth", block: "start" });
+  checkReadiness();
+};
+function syncStudioSceneStyle() {
+  const sel = $("studio-scene-select"), styleSel = $("studio-scene-style");
+  if (!sel || !styleSel) return;
+  const sc = studioScenes.find(s => String(s.scene) === String(sel.value));
+  const cur = (sc && sc.animation_style) || "";
+  const known = STUDIO_ANIM_STYLES.map(([v]) => v);
+  let html = `<option value="">Novel's look</option>`;
+  if (cur && !known.includes(cur)) html += `<option value="${esc(cur)}" selected>${esc(cur)} (custom)</option>`;
+  html += STUDIO_ANIM_STYLES.map(([v, l]) => `<option value="${v}"${cur === v ? " selected" : ""}>${l}</option>`).join("");
+  styleSel.innerHTML = html;
+}
+async function loadStudioScenes(force) {
+  const panel = $("panel-studio-scenes"); if (!panel) return;
+  if (!force && panel.dataset.loaded) return;
+  const novel = $("novel").value, ch = $("chapter").value;
+  const body = $("studio-scenes-body"), empty = $("studio-scenes-empty"), sel = $("studio-scene-select");
+  if (!novel || !ch) {
+    if (body) body.innerHTML = "";
+    if (empty) { empty.textContent = "Pick a novel and chapter in Create first."; empty.classList.remove("hidden"); }
+    return;
+  }
+  try {
+    const r = await fetch(`/api/novels/${encodeURIComponent(novel)}/chapters/${ch}/scenes`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    const data = await r.json();
+    studioScenes = data.scenes || [];
+    panel.dataset.loaded = "1";
+    if (sel) sel.innerHTML = studioScenes.map(s => `<option value="${esc(s.scene)}">Scene ${esc(s.scene)} of ${studioScenes.length}</option>`).join("") || '<option value="">No scenes</option>';
+    const tick = v => v ? "Yes" : "Not yet";
+    const gripText = g => !g ? "—" : g === "weak" ? "Weak — add a question or surprise" : g === "loop" ? "Open loop (unfinished thread)" : `Hook word: ${g}`;
+    if (body) body.innerHTML = studioScenes.map(s => `<tr><td>${esc(s.scene)}</td><td>${esc(gripText(s.grip))}</td><td>${esc(s.shot || "")}</td><td>${tick(s.has_still)}</td><td>${tick(s.has_clip)}</td><td>${tick(s.has_voice)}</td><td>${esc((s.line || "").slice(0, 80))}${(s.line || "").length > 80 ? "…" : ""}</td></tr>`).join("");
+    if (empty) empty.classList.toggle("hidden", studioScenes.length > 0);
+    syncStudioSceneStyle();
+  } catch (e) {
+    if (body) body.innerHTML = "";
+    if (empty) { empty.textContent = "No script yet — render once from Create. (" + e.message + ")"; empty.classList.remove("hidden"); }
+  }
+}
+if ($("studio-scene-select")) $("studio-scene-select").onchange = syncStudioSceneStyle;
+if ($("studio-scenes-reload")) $("studio-scenes-reload").onclick = () => loadStudioScenes(true);
+if ($("studio-scene-style-btn")) $("studio-scene-style-btn").onclick = async () => {
+  const novel = $("novel").value, ch = parseInt($("chapter").value || "1", 10), sc = parseInt($("studio-scene-select").value || "0", 10);
+  const style = $("studio-scene-style").value;
+  if (!sc) { toast("Pick a scene first.", "err"); return; }
+  try {
+    await pipeJson("/api/pipeline/scene/update", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chapter: ch, scene: sc, novel, fields: { animation_style: style } }) });
+    toast(`Scene ${sc} style saved${style ? ": " + style : " (novel look)"}.`, "ok");
+    loadStudioScenes(true);
+  } catch (e) { toast("Scene style not saved: " + e.message + pipelineDown(e), "err"); }
+};
+if ($("studio-scene-redo")) $("studio-scene-redo").onclick = async () => {
+  const novel = $("novel").value, ch = parseInt($("chapter").value || "1", 10), sc = parseInt($("studio-scene-select").value || "0", 10);
+  if (!sc) { toast("Pick a scene first.", "err"); return; }
+  const btn = $("studio-scene-redo");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/scenes/redo", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ novel, chapter: ch, scene: sc }) });
+    const d = await r.json().catch(() => ({}));
+    const why = typeof d.reason === "string" ? d.reason : typeof d.detail === "string" ? d.detail : "no reason given";
+    toast(d.started === true ? `Redoing scene ${sc}…` : `Redo not started: ${why}`, d.started === true ? "ok" : "err");
+    if (d.started === true) setTimeout(() => loadStudioScenes(true), 8000);
+  } catch (e) { toast("Redo failed: " + e.message, "err"); }
+  finally { btn.disabled = false; }
+};
+renderStudioSteps(-1, false);
 $("preview-btn").onclick = async () => {
   $("preview-error").textContent = "";
   $("preview-btn").disabled = true;
@@ -1696,26 +1891,44 @@ $("preset").onchange = e => {
 };
 
 // Chapter import (native), rights approval, publishing, voice change, update check.
-$("import-file").addEventListener("change", async e => {
-  const f = e.target.files[0]; if (!f) return;
-  $("import-text").value = await f.text();
-  $("import-msg").textContent = "Loaded " + f.name + " — press Import chapter.";
+$("import-file").addEventListener("change", e => {
+  const files = [...(e.target.files || [])];
+  if (!files.length) return;
+  $("import-msg").textContent = files.length === 1
+    ? "Loaded " + files[0].name + " — press Import chapter(s)."
+    : `${files.length} files selected — press Import chapter(s) to add them in order.`;
 });
 $("import-btn").onclick = async () => {
   const msg = $("import-msg");
+  const novelId = $("novel").value;
+  if (!novelId) { msg.textContent = "Pick a novel first."; return; }
+  const files = [...($("import-file").files || [])];
+  const payloads = [];
   try {
-    const r = await api(`/api/novels/${encodeURIComponent($("novel").value)}/chapters/import`,
-      { method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: $("import-text").value,
-          filename: $("import-file").files[0]?.name || null }) });
-    const d = await r.json();
-    msg.textContent = `Imported as chapter ${d.chapter} (${d.filename}).`;
-    toast(`Imported as chapter ${d.chapter}.`, "ok");
+    if (files.length) {
+      for (const f of files) payloads.push({ text: await f.text(), filename: f.name });
+    } else if ($("import-text").value.trim()) {
+      payloads.push({ text: $("import-text").value, filename: null });
+    } else {
+      msg.textContent = "Paste chapter text or choose .txt/.md file(s) first.";
+      return;
+    }
+    $("import-btn").disabled = true;
+    const done = [];
+    for (const p of payloads) {
+      const r = await api(`/api/novels/${encodeURIComponent(novelId)}/chapters/import`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(p) });
+      done.push((await r.json()).chapter);
+    }
+    msg.textContent = `Imported chapter${done.length > 1 ? "s" : ""} ${done.join(", ")}.`;
+    toast(`Imported chapter${done.length > 1 ? "s" : ""} ${done.join(", ")}.`, "ok");
+    $("import-text").value = ""; $("import-file").value = "";
     novels = await (await fetch("/api/novels")).json();
-    fillChapters($("novel").value);
-    $("chapter").value = String(d.chapter);
+    fillChapters(novelId);
+    $("chapter").value = String(done[done.length - 1]);
     refreshStoryboard();
   } catch (e) { msg.textContent = e.message; toast("Import failed: " + e.message, "err"); }
+  finally { $("import-btn").disabled = false; }
 };
 $("approve-rights-btn").onclick = async () => {
   const msg = $("novel-msg"); msg.textContent = "";
