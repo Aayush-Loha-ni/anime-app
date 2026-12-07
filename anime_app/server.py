@@ -519,6 +519,19 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     def index():
         return FileResponse(STATIC_INDEX, media_type="text/html")
 
+    # Self-hosted fonts (Phase 2 item 18): explicit route with font/woff2 --
+    # StaticFiles guesses octet-stream for .woff2 here, which some browsers
+    # reject for @font-face.
+    _FONTS = {"inter-var.woff2", "jetbrains-mono-400.woff2",
+              "jetbrains-mono-600.woff2"}
+
+    @app.get("/static/fonts/{name}")
+    def font_file(name: str):
+        if name not in _FONTS:
+            raise HTTPException(404, "unknown font")
+        return FileResponse(HERE / "static" / "fonts" / name,
+                            media_type="font/woff2", filename=name)
+
     @app.get("/api/health")
     def health():
         return clients.health()

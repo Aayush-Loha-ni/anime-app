@@ -6,10 +6,13 @@
 <title>Anime Creator — Novel to YouTube Episode</title>
 <script>try{var t=localStorage.getItem("anime-app-theme");if(t!=="light"&&t!=="dark")t=matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";document.documentElement.dataset.theme=t;}catch(e){document.documentElement.dataset.theme="dark";}</script>
 <link rel="icon" href="data:,">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,100..900&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
+  @font-face { font-family:"Inter"; font-style:normal; font-weight:100 900; font-display:swap;
+    src:url("/static/fonts/inter-var.woff2") format("woff2"); }
+  @font-face { font-family:"JetBrains Mono"; font-style:normal; font-weight:400; font-display:swap;
+    src:url("/static/fonts/jetbrains-mono-400.woff2") format("woff2"); }
+  @font-face { font-family:"JetBrains Mono"; font-style:normal; font-weight:600; font-display:swap;
+    src:url("/static/fonts/jetbrains-mono-600.woff2") format("woff2"); }
   :root { color-scheme: dark;
     --bg:#0C0913; --sidebar:#120E1E; --panel:#171224; --panel2:#221A36; --inset:#0A0714;
     --line:#262038; --line2:#3B2F57; --line-soft:rgba(255,255,255,.06);
@@ -138,8 +141,8 @@
   button.small, a.dlbtn.small { min-height:30px; padding:5px 10px; font-size:12.5px; border-radius:7px; }
   button.ghost, a.dlbtn.ghost { background:transparent; border-color:transparent; color:var(--dim); }
   button.ghost:hover, a.dlbtn.ghost:hover { background:var(--panel2); color:var(--txt); }
-  #cancel, #cancel-all { border-color:rgba(230,106,92,.45); color:var(--err); }
-  #cancel:hover, #cancel-all:hover { background:rgba(230,106,92,.10); }
+  #cancel, #cancel-all, #cancel-current { border-color:rgba(230,106,92,.45); color:var(--err); }
+  #cancel:hover, #cancel-all:hover, #cancel-current:hover { background:rgba(230,106,92,.10); }
   a.dlbtn { display:block; text-align:center; text-decoration:none; }
   .row { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
   .barrow { display:flex; gap:var(--sp-2); align-items:center; margin:var(--sp-2) 0; }
@@ -157,7 +160,8 @@
   .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:var(--ok); }
   tbody td.dim { text-align:center; color:var(--muted); padding:28px 16px; }
   .hidden { display:none !important; }
-  .sbrow { display:flex; gap:10px; padding:var(--sp-3) var(--sp-1); border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px; }
+  .sbrow { display:flex; gap:10px; padding:var(--sp-3) var(--sp-1); border-bottom:1px solid var(--line); align-items:flex-start; max-width:1100px;
+    content-visibility:auto; contain-intrinsic-size:auto 113px; }
   .sbrow img { width:144px; height:81px; object-fit:cover; border-radius:8px; background:var(--inset); flex:none; }
   .sbrow .nophoto { width:144px; height:81px; border-radius:8px; background:var(--inset); flex:none; }
   .sbrow .num { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:12px; width:36px; flex:none; padding-top:2px; }
@@ -174,6 +178,24 @@
   .set-group h3 { font-size:15px; font-weight:600; }
   .set-tools { position:sticky; top:56px; z-index:4; background:var(--panel); padding:var(--sp-2) 0 6px; }
   .set-nav { display:flex; gap:6px; flex-wrap:wrap; margin-top:var(--sp-2); }
+  @media (min-width: 1100px) {
+    .settings-layout { display:flex; gap:16px; }
+    .settings-layout .set-tools { width:220px; flex:none; position:sticky; top:76px; align-self:flex-start;
+      display:flex; flex-direction:column; }
+    .settings-layout .set-nav { flex-direction:column; flex-wrap:nowrap; }
+    .settings-layout .set-chip { width:100%; text-align:left; }
+    .settings-layout .set-fields { flex:1; min-width:0; }
+  }
+  /* Job history filters + finished-episode thumbnail cards */
+  .job-tools { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; margin-bottom:10px; }
+  .job-tools .seg { flex:none; }
+  .job-tools input[type=text] { width:220px; flex:none; margin-left:auto; }
+  .out-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:var(--sp-3); }
+  .out-card { border:1px solid var(--line); border-radius:10px; padding:10px; background:var(--inset); min-width:0; }
+  .out-card video { aspect-ratio:16/9; object-fit:cover; border:none; border-radius:8px; }
+  .out-title { font-size:13.5px; font-weight:600; margin-top:8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .out-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  .out-card a.dlbtn { display:inline-block; }
   .render-card { display:flex; flex-direction:column; }
   .render-card pre.log { flex:1; min-height:150px; }
   .btn-solid { background:var(--acc); color:#fff; border-color:transparent; }
@@ -267,6 +289,12 @@
   <div>
     <section class="panel" id="panel-create">
       <h2>Episode</h2>
+      <div class="row" style="align-items:center;margin-bottom:2px">
+        <span class="dim" style="flex:none">Episode preset:</span>
+        <button type="button" class="small" data-ep-preset="fast">Fast draft</button>
+        <button type="button" class="small" data-ep-preset="balanced">Balanced</button>
+        <button type="button" class="small" data-ep-preset="best">Best quality</button>
+      </div>
       <label for="novel">Novel</label><select id="novel"></select>
       <p id="novel-style" class="dim"></p>
       <button id="approve-rights-btn" class="small">Approve rights</button>
@@ -352,15 +380,24 @@
   </section>
   <section class="view" data-view="history" tabindex="-1"><div class="view-narrow">
     <section class="panel" id="panel-history">
-      <h2>Job history<span class="sp"></span><button id="cancel-all" class="small">Cancel all</button></h2>
+      <h2>Job history<span class="sp"></span><button id="cancel-current" class="small hidden">Cancel current</button><button id="cancel-all" class="small">Cancel all</button></h2>
+      <div class="job-tools">
+        <div class="seg" role="group" aria-label="Filter jobs">
+          <button type="button" class="seg-btn on" data-job-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="seg-btn" data-job-filter="running" aria-pressed="false">Running</button>
+          <button type="button" class="seg-btn" data-job-filter="completed" aria-pressed="false">Completed</button>
+          <button type="button" class="seg-btn hidden" id="jobs-tab-failed" data-job-filter="failed" aria-pressed="false">Failed</button>
+        </div>
+        <span id="jobs-summary" class="dim" aria-live="polite"></span>
+        <input type="text" id="jobs-search" placeholder="Search jobs…" aria-label="Search jobs">
+      </div>
       <div class="tablewrap"><table><thead><tr><th>Job</th><th>Novel</th><th>Ch</th><th>Status</th><th>Stage</th><th>Time</th><th></th></tr></thead>
       <tbody id="jobs"></tbody></table></div>
     </section>
     <section class="panel">
       <h2>Finished episodes</h2>
       <video id="watch-player" class="hidden" controls style="width:100%;max-height:420px;border-radius:10px;background:#000;margin-bottom:12px"></video>
-      <div class="tablewrap"><table><thead><tr><th>Episode</th><th>Chapter</th><th>Date</th><th>Size</th><th></th></tr></thead>
-      <tbody id="outputs"></tbody></table></div>
+      <div id="outputs" class="out-grid"></div>
     </section>
   </div>
   </section>
@@ -474,6 +511,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let currentJob = null, pollTimer = null, novels = [], watchId = null,
     qualityTouched = false, previewUrl = null, batchNote = "", jobsById = {}, jobsSig = null,
+    jobFilter = "all", jobSearch = "", outputsSig = null,
     sbGen = 0;  // storyboard fetch generation: stale responses must not paint
 
 async function api(path, opts) {
@@ -782,7 +820,21 @@ async function refreshStoryboard() {
 async function refreshJobs() {
   try {
     const jobs = await (await fetch("/api/jobs")).json();
+    jobs.sort((a, b) => (b.started_at || 0) - (a.started_at || 0));  // newest first
     jobsById = Object.fromEntries(jobs.map(j => [j.id, j]));
+    const hasFailed = jobs.some(j => j.status === "failed");
+    if (!hasFailed && jobFilter === "failed") jobFilter = "all";
+    const jobSummary = $("jobs-summary");
+    if (jobSummary) jobSummary.textContent =
+      `${jobs.filter(j => j.status === "running").length} running · ${jobs.filter(j => j.status === "queued").length} queued`;
+    const failedTab = $("jobs-tab-failed");
+    if (failedTab) failedTab.classList.toggle("hidden", !hasFailed);
+    document.querySelectorAll("[data-job-filter]").forEach(b => {
+      const on = b.dataset.jobFilter === jobFilter;
+      b.classList.toggle("on", on); b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    const cancelCurrent = $("cancel-current");
+    if (cancelCurrent) cancelCurrent.classList.toggle("hidden", !jobs.some(j => j.status === "running"));
     const qs = $("queue-summary");
     if (qs) {
       const doneN = jobs.filter(j => j.status === "completed").length;
@@ -791,15 +843,25 @@ async function refreshJobs() {
         ? `<b>${doneN} done</b> · ${runN} running<br>last: ch${esc(jobs[0].chapter)} · ${esc(jobs[0].status)} · ${fmtDur(jobs[0])}`
         : "No renders yet";
     }
-    const sig = JSON.stringify(jobs.map(j => [j.id, j.novel, j.chapter, j.kind || "", j.platform || "",
-      j.status, j.stage || "", j.output || "", j.started_at || 0, j.finished_at || 0, j.id === watchId ? 1 : 0]));
+    const sig = JSON.stringify([jobs.map(j => [j.id, j.novel, j.chapter, j.kind || "", j.platform || "",
+      j.status, j.stage || "", j.output || "", j.started_at || 0, j.finished_at || 0, j.id === watchId ? 1 : 0]),
+      jobFilter, jobSearch]);
     if (sig === jobsSig) return jobs;  // unchanged since last paint: skip the rebuild (keeps focus/buttons alive)
     jobsSig = sig;
-    $("jobs").innerHTML = jobs.map(j =>
+    const q = jobSearch.trim().toLowerCase();
+    const visible = jobs.filter(j => {
+      if (jobFilter === "running" && !["queued", "running"].includes(j.status)) return false;
+      if (jobFilter === "completed" && j.status !== "completed") return false;
+      if (jobFilter === "failed" && j.status !== "failed") return false;
+      return !q || `${j.novel} ${j.chapter} ${j.status} ${j.stage || ""}`.toLowerCase().includes(q);
+    });
+    $("jobs").innerHTML = visible.map(j =>
       `<tr${j.id === watchId ? ' class="watched"' : ""}><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}${j.kind === "continue" ? " (resume)" : ""}${j.platform && j.platform !== "youtube" ? " · " + esc(j.platform) : ""}</td>` +
       `<td>${esc(j.status)}</td><td>${esc(j.stage || "")}</td><td>${fmtDur(j)}</td>` +
       `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
-      || '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs yet. <button type="button" class="small" onclick="showView(\'create\',true)">Generate your first episode</button></td></tr>';
+      || (jobs.length
+        ? '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs match this filter.</td></tr>'
+        : '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs yet. <button type="button" class="small" onclick="showView(\'create\',true)">Generate your first episode</button></td></tr>');
     document.querySelectorAll("[data-job]").forEach(el => el.onclick = () => watchJob(el.dataset.job));
     document.querySelectorAll("[data-play]").forEach(el => el.onclick = () => watchJob(el.dataset.play));
     document.querySelectorAll("[data-use]").forEach(el => el.onclick = () => {
@@ -824,24 +886,49 @@ async function refreshJobs() {
 async function refreshOutputs() {
   try {
     const outs = await (await fetch("/api/outputs")).json();
-    $("outputs").innerHTML = outs.map(o => {
+    const sig = JSON.stringify(outs.map(o => [o.novel, o.file, o.platform, o.size, o.mtime]));
+    if (sig === outputsSig) return;  // unchanged: don't rebuild cards (keeps video posters/focus alive)
+    outputsSig = sig;
+    const tallPs = ["tiktok", "vertical", "reels", "shorts"];
+    const fillCreate = (o, plat) => {
+      $("novel").value = o.novel; fillChapters(o.novel);
+      $("chapter").value = String(o.chapter);
+      $("platform").value = tallPs.includes(plat) ? "tiktok" : plat;
+      showView("create", true);
+      toast("Settings loaded — press Generate");
+    };
+    $("outputs").innerHTML = outs.map((o, i) => {
       const url = `/api/outputs/${encodeURIComponent(o.novel)}/${encodeURIComponent(o.file)}`;
       const date = o.mtime ? new Date(o.mtime * 1000).toISOString().slice(0, 10) : "—";
-      return `<tr><td>${esc(o.title)}${o.platform && o.platform !== "youtube" ? " · " + esc(o.platform) : ""}</td><td>${o.chapter}</td><td>${date}</td><td>${(o.size / 1048576).toFixed(1)} MB</td>` +
-        `<td><button class="small btn-solid" data-watch="${esc(url)}">Watch</button> <a class="dlbtn small btn-ghost" style="display:inline-block" href="${url}" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab">↗</a> ` +
-        `<a class="dlbtn small" style="display:inline-block" href="${url}">Download</a></td></tr>`;
+      const tall = tallPs.includes(o.platform);
+      return `<div class="out-card"><video preload="metadata" muted playsinline src="${esc(url)}"></video>` +
+        `<div class="out-title">${esc(o.title)}${o.platform && o.platform !== "youtube" ? " · " + esc(o.platform) : ""}</div>` +
+        `<div class="dim">Chapter ${o.chapter} · ${date} · ${(o.size / 1048576).toFixed(1)} MB</div>` +
+        `<div class="out-actions"><button class="small btn-solid" data-watch="${esc(url)}">Watch</button> ` +
+        `<a class="dlbtn small" href="${esc(url)}">Download</a> ` +
+        `<a class="dlbtn small btn-ghost" href="${esc(url)}" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab">↗</a> ` +
+        `<button class="small" data-rerun="${i}">Re-run</button> ` +
+        `<button class="small btn-ghost" data-variant="${i}">Variant ${tall ? "16:9" : "9:16"}</button></div></div>`;
     }).join("")
-      || '<tr><td colspan="5" class="dim">No finished episodes on disk yet.</td></tr>';
+      || '<p class="dim">No finished episodes on disk yet.</p>';
     document.querySelectorAll("[data-watch]").forEach(b => b.onclick = () => {
       const p = $("watch-player");
       p.src = b.dataset.watch; p.classList.remove("hidden");
       p.scrollIntoView({ behavior: "smooth", block: "nearest" });
       p.play().catch(() => {});
     });
+    document.querySelectorAll("[data-rerun]").forEach(b => b.onclick = () => {
+      const o = outs[+b.dataset.rerun]; if (o) fillCreate(o, o.platform);
+    });
+    document.querySelectorAll("[data-variant]").forEach(b => b.onclick = () => {
+      const o = outs[+b.dataset.variant];
+      if (o) fillCreate(o, tallPs.includes(o.platform) ? "youtube" : "tiktok");
+    });
   } catch (e) {
     const tb = $("outputs");
     if (tb && (!tb.children.length || tb.textContent.includes("No finished episodes"))) {
-      tb.innerHTML = '<tr><td colspan="5" class="dim">Could not load — app server unreachable. Retrying…</td></tr>';
+      tb.innerHTML = '<p class="dim">Could not load — app server unreachable. Retrying…</p>';
+      outputsSig = null;  // next successful fetch must repaint over this note
     }
   }
 }
@@ -998,6 +1085,25 @@ $("cancel-all").onclick = async () => {
     if (currentJob) watchJob(currentJob.id, batchNote);
   } catch (e) { $("job-error").textContent = e.message; toast("Cancel all failed: " + e.message, "err"); }
 };
+$("cancel-current").onclick = async () => {
+  const j = Object.values(jobsById).find(x => x.status === "running");
+  if (!j) return;
+  try {
+    await api(`/api/jobs/${j.id}/cancel`, { method: "POST" });
+    refreshJobs(); toast("Current render cancelled.");
+    if (currentJob && currentJob.id === j.id) watchJob(currentJob.id, batchNote);
+  } catch (e) { toast("Cancel current failed: " + e.message, "err"); }
+};
+document.querySelectorAll("[data-job-filter]").forEach(b => b.onclick = () => {
+  jobFilter = b.dataset.jobFilter;
+  jobsSig = null;  // repaint with the new filter even if jobs are unchanged
+  refreshJobs();
+});
+$("jobs-search").addEventListener("input", e => {
+  jobSearch = e.target.value;
+  jobsSig = null;
+  refreshJobs();
+});
 $("new-novel-btn").onclick = async () => {
   const title = $("new-novel-title").value.trim();
   if (!title) { $("novel-msg").textContent = "Type a novel title first."; return; }
@@ -1149,10 +1255,10 @@ function renderSettings(schema, values) {
   const opts = (pairs, cur) => pairs.map(([v, l]) => `<option value="${esc(v)}"${String(cur) === String(v) ? " selected" : ""}>${esc(l)}</option>`).join("");
   let html = "";
   if (groups.size) {
-    html += `<div class="set-tools"><input type="text" id="settings-search" placeholder="Search settings…" aria-label="Search settings">` +
+    html += `<div class="settings-layout"><div class="set-tools"><input type="text" id="settings-search" placeholder="Search settings…" aria-label="Search settings">` +
       `<nav class="set-nav" aria-label="Settings sections">` +
       [...groups.keys()].map(g => `<button type="button" class="small set-chip" data-set-group="${esc(g)}">${esc(g === "Expert" ? "Expert settings" : g)}</button>`).join("") +
-      `</nav></div>`;
+      `</nav></div><div class="set-fields">`;
   }
   for (const [group, specs] of groups) {
     html += `<div class="set-group" data-group="${esc(group)}"><h3 style="margin:0 0 6px">${esc(group)}${group === "Expert" ? " settings" : ""}</h3>`;
@@ -1189,7 +1295,7 @@ function renderSettings(schema, values) {
     }
     html += `</div>`;
   }
-  if (groups.size) html += '<p id="settings-nomatch" class="dim hidden">No matching settings</p>';
+  if (groups.size) html += '<p id="settings-nomatch" class="dim hidden">No matching settings</p></div></div>';
   form.innerHTML = html || '<p class="dim">No settings returned by the pipeline server.</p>';
   form.querySelectorAll("[data-set]").forEach(el => {
     el.addEventListener("change", async () => {
@@ -1543,6 +1649,17 @@ $("su-start").onclick = async () => {
   finally { btn.disabled = false; }
 };
 $("quality").onchange = () => qualityTouched = true;
+
+// Episode preset strip (Create): quality + voice-speed override in one tap.
+// Quality mapping mirrors the Settings presets (SETTING_PRESETS).
+document.querySelectorAll("[data-ep-preset]").forEach(btn => btn.onclick = () => {
+  const cfg = { fast: ["fast", "1.1", "Fast draft"], balanced: ["fast", "1", "Balanced"],
+    best: ["final", "1", "Best quality"] }[btn.dataset.epPreset];
+  if (!cfg) return;
+  $("quality").value = cfg[0]; qualityTouched = true; syncSegs();
+  $("ov-voice-speed").value = cfg[1];
+  toast(`Episode preset: ${cfg[2]} — press Generate when ready.`, "ok");
+});
 
 // Presets (MoneyPrinterTurbo-style settings reuse, lite): novel + quality in
 // localStorage; the chapter is picked per run.
