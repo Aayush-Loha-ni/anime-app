@@ -177,7 +177,7 @@ def copy_sources(app_src, app_dst):
             elif n.endswith(".pyc"):
                 out.append(n)
             elif n.endswith(".bak-animeapp") or n in (
-                    ".env", "local.config", "dev.config",
+                    ".env", "app.config", "local.config", "dev.config",
                     "local.yaml", "dev.yaml"):
                 out.append(n)  # per-machine config/secrets class; never ship
             elif str(p).replace("\\", "/") == "hermes-skill/scripts/config.json":

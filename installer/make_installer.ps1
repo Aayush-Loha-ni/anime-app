@@ -80,7 +80,7 @@ if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
-    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json', '*.bak-animeapp', '.env', 'local.config', 'dev.config', 'local.yaml', 'dev.yaml')
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json', '*.bak-animeapp', '.env', 'local.config', 'dev.config', 'local.yaml', 'dev.yaml', 'app.config')
 # A husk anime_app/hermes-skill/ copied in from a dirty dev tree (leftover
 # staged copy or wizard output) must not survive into the shipment:
 # stage_pipeline.py writes fresh files but never deletes extras.

@@ -92,6 +92,10 @@ dist/
 # In-place staged/dogfood pipeline trees + their wizard-written config:
 # a leftover husk here must never become addable (holds API keys).
 anime_app/hermes-skill/
+# Wizard temp files next to the tracked root config (setup.apply writes
+# atomically via config.json.tmp-*); the tracked config.json itself is
+# assume-unchanged territory -- never commit dev-entered keys into it.
+hermes-skill/scripts/config.json.tmp-*
 # Config backups + per-machine overrides hold the same secrets class as
 # config.json (setup.py writes config.json.bak-animeapp with full keys;
 # app.config's cascade reads local.config/dev.config; config_loader

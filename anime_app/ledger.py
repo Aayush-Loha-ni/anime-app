@@ -46,8 +46,12 @@ def _load_json_util(scripts):
     if key in _JU_CACHE:
         return _JU_CACHE[key]
     if "json_util" in sys.modules:
-        _JU_CACHE[key] = sys.modules["json_util"]
-        return sys.modules["json_util"]
+        have = getattr(sys.modules["json_util"], "__file__", None)
+        if have and Path(have).resolve() == path.resolve():
+            _JU_CACHE[key] = sys.modules["json_util"]
+            return sys.modules["json_util"]
+        # Cached from the other layout: load fresh from `path` below
+        # (mirrors jobs._load_json_util path-verified reuse).
     try:
         spec = importlib.util.spec_from_file_location("json_util", path)
         mod = importlib.util.module_from_spec(spec)

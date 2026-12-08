@@ -70,16 +70,7 @@ jobs:
       # stage the pipeline from the root tree, compile every staged file,
       # and smoke-import one stdlib-only module.
       - name: Stage pipeline smoke test
-        shell: powershell
-        run: |
-          $dest = Join-Path $env:RUNNER_TEMP 'staged-pipeline'
-          $scripts = Join-Path $dest 'anime_app\hermes-skill\scripts'
-          python hermes-skill/stage_pipeline.py $scripts
-          if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py failed (rc=$LASTEXITCODE)" }
-          python hermes-skill/stage_pipeline.py --template hermes-skill/scripts/config.json (Join-Path $scripts 'config.template.json')
-          if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py --template failed (rc=$LASTEXITCODE)" }
-          python -c "import py_compile,sys,pathlib,json; dest=pathlib.Path(sys.argv[1]); scripts=dest/'anime_app'/'hermes-skill'/'scripts'; [py_compile.compile(str(p),doraise=True) for p in scripts.rglob('*.py')]; sys.path.insert(0,str(scripts)); from pipeline.novels import project_root; assert str(project_root()).lower()==str(dest).lower(), project_root(); t=json.load(open(scripts/'config.template.json')); assert 'llm_api_key' not in t and not t.get('publish',{}).get('enabled'), 'template leak'; print('staged pipeline smoke ok')" $dest
-          if ($LASTEXITCODE -ne 0) { throw "staged pipeline smoke failed (rc=$LASTEXITCODE)" }
+        uses: ./.github/actions/staging-smoke
 
       - name: Run app tests
         shell: powershell

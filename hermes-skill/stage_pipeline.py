@@ -31,8 +31,9 @@ SRC = HERE / "scripts"
 EXCLUDE_NAMES = {"config.json", "config.template.json",
                  # per-machine cascade overrides (pipeline/config.py reads
                  # these from the scripts dir) -- staging one would ship
-                 # the build machine's local config/secrets.
-                 "local.config", "dev.config", ".env",
+                 # the build machine's local config/secrets. app.config
+                 # included: the cascade's first scripts-dir name.
+                 "app.config", "local.config", "dev.config", ".env",
                  "local.yaml", "dev.yaml"}
 EXCLUDE_SUFFIXES = (".bak-animeapp", ".pyc", ".pyo")
 
@@ -125,8 +126,14 @@ def main(dest: Path):
     # in-place would corrupt the canonical root forms (and re-running
     # staging over its own output ratchets .parent anchors).
     dest_r, src_r = Path(dest).resolve(), SRC.resolve()
-    if dest_r == src_r or dest_r.is_relative_to(src_r):
+    if dest_r == src_r or dest_r == src_r.parent \
+            or dest_r.is_relative_to(src_r):
         raise SystemExit(f"refusing to stage into the source tree: {dest}")
+    if dest_r.is_dir() and any(dest_r.iterdir()):
+        # Stale files from a previous staging would ship silently; both
+        # real builders wipe first -- refuse dirty dests instead.
+        raise SystemExit(f"refusing to stage into non-empty dest: {dest} "
+                         "(wipe it first)")
     files = wanted()
     for rel in files:
         out = dest / rel
@@ -199,23 +206,31 @@ def generate_template(config_path: Path, dest_path: Path):
     # Tokenize EVERY string value so a path added to config.json later
     # cannot leak the build machine's username into the template.
     cfg = walk(cfg)
-    for key in [k for k in cfg if k.endswith("_api_key") or k.startswith("publish_")]:
+    for key in [k for k in cfg
+                if k.lower().endswith("_api_key") or k.lower().startswith("publish_")]:
         del cfg[key]
 
     def strip_secrets(o, in_publish=False):
-        # Recursive backstop: *_api_key at any depth, and token/secret/
-        # password keys inside the publish subtree, never ship.
+        # Recursive backstop (dicts AND lists, case-insensitive): *_api_key
+        # and exact api_key/token/password/secret keys at any depth, plus
+        # token/secret/password keys inside the publish subtree, never ship.
         if isinstance(o, dict):
             for k in [k for k in o
                       if k.lower().endswith("_api_key")
+                      or k.lower() in ("api_key", "token", "password", "secret")
                       or (in_publish and any(w in k.lower()
                                              for w in ("token", "secret", "password")))]:
                 del o[k]
             for k, v in o.items():
-                strip_secrets(v, in_publish or k == "publish")
+                strip_secrets(v, in_publish or k.lower() == "publish")
+        elif isinstance(o, list):
+            for v in o:
+                strip_secrets(v, in_publish)
 
     strip_secrets(cfg)
     pub = cfg.get("publish")
+    if pub is None:  # case-variant subtree key
+        pub = next((v for k, v in cfg.items() if k.lower() == "publish"), None)
     if isinstance(pub, dict):
         pub["enabled"] = False
         ig = pub.get("instagram")

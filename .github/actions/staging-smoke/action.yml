@@ -1,0 +1,21 @@
+name: Staging pipeline smoke test
+description: >-
+  Stage the pipeline from the root tree into a mirrored shipped layout,
+  compile it, verify depth transforms (project_root), generate the wizard
+  template from a dummy secret-bearing config, and assert no secrets or
+  dev-machine paths ship. Stdlib-only; runs before dependencies install.
+
+runs:
+  using: composite
+  steps:
+    - name: Stage pipeline smoke test
+      shell: powershell
+      run: |
+        $dest = Join-Path $env:RUNNER_TEMP 'staged-pipeline'
+        $scripts = Join-Path $dest 'anime_app\hermes-skill\scripts'
+        python hermes-skill/stage_pipeline.py $scripts
+        if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py failed (rc=$LASTEXITCODE)" }
+        python hermes-skill/stage_pipeline.py --template hermes-skill/scripts/config.json (Join-Path $scripts 'config.template.json')
+        if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py --template failed (rc=$LASTEXITCODE)" }
+        python -c "import py_compile,sys,pathlib,json,importlib.util; dest=pathlib.Path(sys.argv[1]); scripts=dest/'anime_app'/'hermes-skill'/'scripts'; [py_compile.compile(str(p),doraise=True) for p in scripts.rglob('*.py')]; assert not (scripts/'config.json').exists(), 'config.json staged'; assert not list(scripts.rglob('test_*.py')), 'tests staged'; sys.path.insert(0,str(scripts)); from pipeline.novels import project_root; assert str(project_root()).lower()==str(dest).lower(), project_root(); t=json.load(open(scripts/'config.template.json')); assert 'llm_api_key' not in t and not t.get('publish',{}).get('enabled'), 'template leak'; assert 'aayus' not in (scripts/'config.template.json').read_text(), 'dev username in template'; spec=importlib.util.spec_from_file_location('stage_pipeline', 'hermes-skill/stage_pipeline.py'); sp=importlib.util.module_from_spec(spec); spec.loader.exec_module(sp); dummy=dest/'dummy-config.json'; dummy.write_text(json.dumps({'llm_api_key':'SECRET','Publish_Token':'x','publish':{'enabled':True,'platforms':[{'access_token':'SECRET2'}],'instagram':{'video_url':'http://x/v.mp4'}},'nested':{'LLM_API_KEY':'SECRET3'}})); sp.generate_template(dummy, dest/'dummy-template.json'); dt=json.load(open(dest/'dummy-template.json')); blob=json.dumps(dt); assert 'SECRET' not in blob, 'nested/list secret shipped'; print('staged pipeline smoke ok')" $dest
+        if ($LASTEXITCODE -ne 0) { throw "staged pipeline smoke failed (rc=$LASTEXITCODE)" }
