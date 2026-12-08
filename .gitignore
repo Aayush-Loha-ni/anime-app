@@ -9,13 +9,14 @@ videos/
 images/
 voice/
 music/
-# voice_user/ is deliberately TRACKED: it holds the source .m4a recordings.
-# They are the user's own voice and cannot be regenerated.
+# voice_user/ source recordings are personal voice data: kept local, not committed
+# (see the personal-voice section at the bottom). They cannot be regenerated.
+# A new install supplies its own reference clip or uses the narrator preset voice.
 #
 # The LIVE reference is cosy-server/ref35.wav, NOT qwen_ref_24k.wav (which was a
 # cut of the pop song "Little Things", kept only as history). ref35.wav is
-# tracked: it is what cosy-server/ref.json points at and what every episode is
-# voiced with, and it cannot be regenerated from the repo. It is a sentence-
+# kept local only (not committed): the local cosy-server/ref.json points at it
+# for every episode's voicing, and it cannot be regenerated from the repo. It is a sentence-
 # bounded cut from OneDrive\Documents\Sound recordings\Recording (33).m4a.
 # Recording (35) is cleaner but measurably WORSE as a reference - see the
 # TTS bullets in memory.md.
@@ -96,3 +97,7 @@ anime_app/hermes-skill/scripts/config.json
 # Dashboard token files (runtime state, never source)
 tokens.json
 tokens.json.lock
+
+# Personal voice data (the author's clone reference; kept local, never committed)
+cosy-server/ref.json
+voice_user/
