@@ -20,7 +20,7 @@ import sys
 import numpy as np
 import soundfile as sf
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 import score_voice as SV  # noqa: E402
 

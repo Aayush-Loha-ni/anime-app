@@ -32,7 +32,7 @@ import sys
 
 import torch
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = pathlib.Path(__file__).resolve().parent.parent
 REF = HERE / "ref.json"
 
 

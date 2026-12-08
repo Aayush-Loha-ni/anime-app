@@ -128,12 +128,7 @@ cosy-server/train_voice.bat
 !cosy-server/install_ref.py
 !cosy-server/score_voice.py
 !cosy-server/verify_voice.py
-!cosy-server/build_hybrid.py
-!cosy-server/compare_refs.py
-!cosy-server/pick_ref.py
-!cosy-server/rerank.py
-!cosy-server/render_hybrid.py
-!cosy-server/voice_diag.py
+# (voice experiment scripts live in cosy-server/experiments/, tracked normally)
 
 # _jobs is a dev scratch folder (frame dumps, one-off probes): ignore
 # everything except the tracked staging/training scripts that ship.

@@ -37,7 +37,7 @@
   bandwidth +1.42 pp, but UTMOS **-0.255** and similarity to the ORIGINAL
   **-0.053**. It is a generative vocoder — it invents plausible high frequencies
   rather than recovering yours, so the spectrum widens while the voice drifts.
-  `compare_refs.py` is the gate that caught it.
+  `experiments/compare_refs.py` is the gate that caught it.
 - **Recording quality, not volume, is the ceiling.** Recording (33) is 34 min /
   26.7 min voiced at 16 kHz 37 kbps AAC with Whisper small.en transcripts.
   Training on 178 s and on 1188 s both failed to beat zero-shot ICL
@@ -108,7 +108,7 @@
 - Scope: this changes timbre/delivery, not emotion. Base still has no instruct
   channel (only CustomVoice does), so story-matched emotion needs the
   fine-tune + instruct path, not a hybrid of two Base refs.
-- This is distinct from the old `build_hybrid.py` blends: those mixed the user
+- This is distinct from the old `experiments/build_hybrid.py` blends: those mixed the user
   with a DIFFERENT narrator and did not pay (SIM -0.008, UTMOS +0.08). Averaging
   two refs of the SAME person is identity-safe, but still needs the A/B above
   before it ships.

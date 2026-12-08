@@ -23,7 +23,7 @@ import sys
 
 import torch
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 import score_voice as SV  # noqa: E402
 import rerank as RR  # noqa: E402

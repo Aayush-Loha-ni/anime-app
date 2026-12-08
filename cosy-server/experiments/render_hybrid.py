@@ -16,7 +16,7 @@ import sys
 
 import torch
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main():
