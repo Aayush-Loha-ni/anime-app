@@ -17,7 +17,10 @@ Grab the latest from [Releases](https://github.com/Aayush-Loha-ni/anime-creator/
 - [ffmpeg](https://ffmpeg.org/download.html) on PATH (`winget install Gyan.FFmpeg.Shared`)
 - llama.cpp (`llama-server.exe`) with a script-model GGUF in `~/llama-server/models/`
 - ComfyUI (Desktop recommended) with a Qwen-Image stills model + MiniMax H3 video model
-- Optional voice stack: run `install.bat --tts` once (several GB), add your reference clip + transcript
+- …or skip local models entirely with **hosted APIs** (Settings → APIs; one-click
+  preset in Connect models — an OpenAI-compatible LLM plus fal-hosted stills/clips)
+- Optional voice stack: run `install.bat --tts` once (several GB), then set your
+  reference clip in **Connect models → Voice**
 
 **First run:** launch Anime Creator from its shortcut (or `AnimeCreator.exe` in the
 folder) — a native desktop window opens on the local app at <http://127.0.0.1:8010/>.
@@ -47,7 +50,8 @@ chapters, and press **Generate**.
 - **Connect models** — first-run detection wizard for llama.cpp/ComfyUI/TTS, model
   downloads, voice preview and narrator-voice change, cost tracking, update checks.
 - **Desktop app** — native window (Tauri) with an embedded Python runtime; attaches to a
-  running instance or starts its own, and stops it when the window closes.
+  running instance or starts its own, and stops it when the window closes. Renders keep
+  the machine awake (top-bar toggle) so overnight jobs aren't slept through.
 - **Hosted APIs (optional)** — Settings → APIs swaps any service to a hosted provider:
   OpenAI-compatible LLM, fal/OpenAI-compatible stills + clips, hosted TTS. One-click
   presets in Connect models; keys stay in your local config and render as password fields.
@@ -61,11 +65,13 @@ chapters, and press **Generate**.
 ## How it works
 
 ```
-Browser UI (:8010) ── anime_app server (jobs, queue, supervisor, SQLite)
-                          │
-                          ├─ vendored pipeline (anime_app/hermes-skill/)
-                          │    producer + pipeline API (:8000, internal, auto-started)
-                          └─ llama.cpp :8080 · ComfyUI :8188 · Qwen3-TTS :5003
+Desktop window / browser (:8010) ── anime_app server (jobs, queue, supervisor, SQLite)
+                                        │        the whole UI is native — Studio and
+                                        │        Settings are built into the app
+                                        ├─ vendored pipeline (anime_app/hermes-skill/)
+                                        │    producer + pipeline API (:8000, internal, auto-started)
+                                        └─ llama.cpp :8080 · ComfyUI :8188 · Qwen3-TTS :5003
+                                           (or the hosted APIs from Settings → APIs)
 ```
 
 The pipeline (producer, style registry, ComfyUI workflows, pipeline API) is
@@ -86,6 +92,7 @@ anime_app/hermes-skill/scripts/config.json      pipeline config (written by the 
 cd anime_app
 python -m uvicorn server:app --host 127.0.0.1 --port 8010
 python -m unittest discover -s . -p "test_*.py"     # app tests
+# from repo root: python -m unittest discover -s hermes-skill/scripts -t hermes-skill/scripts   # pipeline tests
 ```
 
 - A fresh clone has no novel data: `chapters/` and `novels/` are gitignored
@@ -96,9 +103,12 @@ python -m unittest discover -s . -p "test_*.py"     # app tests
   root, then run `python hermes-skill/sync_vendored.py` (depth lines for the
   vendored location are applied by the script; `--check` verifies sync).
 - Pipeline internals: `hermes-skill/SKILL.md`.
-- Releases: tag `vX.Y.Z` → GitHub Actions builds `AnimeApp-Setup.exe` +
-  `AnimeApp-Portable.zip` + checksums (bump `APP_VERSION` in `anime_app/server.py`
-  and the sidebar footer in `anime_app/static/index.html` to match).
+- Releases: tag `vX.Y.Z` → GitHub Actions runs the test suites, builds
+  `AnimeApp-Setup.exe` + `AnimeApp-Portable.zip` + checksums, and publishes them.
+  Bump all four version stamps to match: `APP_VERSION` in `anime_app/server.py`,
+  `desktop-tauri/src-tauri/tauri.conf.json`, `desktop-tauri/src-tauri/Cargo.toml`,
+  and the sidebar footer in `anime_app/static/index.html` (CI verifies the first,
+  second, and fourth).
 
 ## License
 
