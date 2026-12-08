@@ -8,3 +8,6 @@
 *.ico binary
 *.wav binary
 *.m4a binary
+# Generated copy of hermes-skill/scripts (sync_vendored.py) -- collapse in
+# PR diffs/reviews; never hand-edit (see AGENTS.md).
+anime_app/hermes-skill/scripts/** linguist-generated=true
