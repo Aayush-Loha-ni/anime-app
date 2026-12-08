@@ -7,15 +7,9 @@ watch/download the result, or grab a publish kit ZIP. Local only, no auth.
 Design reference: **MoneyPrinterTurbo** (147,831★, MIT — the most-starred
 similar app on GitHub): params left, staged progress + preview + history
 right. Job model (immediate `job_id`, `poll_after_sec`, stage/progress,
-publish kits) follows AutoClip. See `PLAN.md` for the full rationale.
+publish kits) follows AutoClip.
 
 ## Run
-
-```bat
-run.bat
-```
-
-or manually:
 
 ```bash
 python -m uvicorn server:app --host 127.0.0.1 --port 8010

@@ -6,7 +6,7 @@ right) over a small job API. Rendering itself stays in episode_producer.py
 reports health of llama/ComfyUI/TTS, serves results, and packs publish kits.
 
 Run:  python -m uvicorn server:app --host 127.0.0.1 --port 8010
-      (from this folder, or double-click run.bat)
+      (from this folder)
 """
 import fnmatch
 import json

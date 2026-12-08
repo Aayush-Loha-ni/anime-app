@@ -92,8 +92,7 @@ python -m unittest discover -s . -p "test_*.py"     # app tests
   carries the test suites); `anime_app/hermes-skill/` is a generated copy — edit
   root, then run `python hermes-skill/sync_vendored.py` (depth lines for the
   vendored location are applied by the script; `--check` verifies sync).
-- Pipeline internals: `hermes-skill/SKILL.md`. Design audits: `anime_app/DESIGN_AUDIT.md`,
-  `anime_app/STANDALONE_AUDIT.md`.
+- Pipeline internals: `hermes-skill/SKILL.md`.
 - Releases: tag `vX.Y.Z` → GitHub Actions builds `AnimeApp-Setup.exe` +
   `AnimeApp-Portable.zip` + checksums (bump `APP_VERSION` in `anime_app/server.py`
   and the sidebar footer in `anime_app/static/index.html` to match).
