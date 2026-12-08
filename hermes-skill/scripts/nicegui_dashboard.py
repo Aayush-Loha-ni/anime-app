@@ -503,6 +503,143 @@ body.body--light .dash-side .q-tabs .q-tab--active{color:#17181C;background:rgba
 """
 
 
+"""Settings tab loader/renderer, extracted verbatim from mount_v3's
+index(): explicit els/state/base/save_setting params replace the
+closure captures; ui resolves lazily here exactly as in mount_v3."""
+async def _load_settings_ui(els, state, base, save_setting, announce=True):
+    from nicegui import ui  # lazy: importable without nicegui
+    async with httpx.AsyncClient() as client:
+        res = await _load_settings(client, base)
+        if "_error" not in res:
+            # Best effort: failure falls back to today's text input.
+            mres = await _load_music_tracks(client, base)
+    if "_error" in res:
+        els["settings_status"].set_text(f"Settings failed to load: {res['_error']}")
+        return
+    tracks = None
+    if "_error" not in (mres or {}):
+        got = (mres or {}).get("tracks")
+        if isinstance(got, list):
+            tracks = [t for t in got if isinstance(t, str) and t]
+    values = res.get("values") or {}
+    vs = values.get("voice_speeds") or {}
+    speeds = [f"{k} {v}×" for k, v in vs.items()] if isinstance(vs, dict) else []
+    els["vs_current"].set_text("Character speeds: " + ", ".join(speeds) if speeds else "Character speeds: none set")
+    els["tts_current"].set_text(_pronunciation_text(values.get("tts_replacements")))
+    for box in ("settings_nav", "settings_sections"):
+        try:
+            els[box].clear()
+        except Exception:
+            pass
+    groups, expert_specs = {}, []
+    for spec in res.get("schema") or []:
+        if not (isinstance(spec, dict) and spec.get("key")):
+            continue
+        if spec["key"] in EXPERT_KEYS:
+            expert_specs.append(spec)
+        else:
+            groups.setdefault(spec.get("group") or "Other", []).append(spec)
+
+    def _render_spec(spec):
+        key, typ = spec["key"], spec.get("type")
+        val = values.get(key)
+        with ui.row().classes("items-center gap-2"):
+            if key == "voice_speed":
+                opts = dict(_VOICE_SPEED_OPTIONS)
+                cur = None
+                try:
+                    cur = float(val)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+                if cur is not None and cur not in opts:
+                    shown = val if isinstance(val, (int, float)) else cur
+                    opts[cur] = f"Custom ({shown}×)"
+                ui.select(opts, value=cur if cur in opts else 1.0,
+                          label=spec.get("label") or key,
+                          on_change=lambda e, k=key: save_setting(k, float(e.value))).props("outlined").classes("w-80")
+            elif key == "platform":
+                ui.select(_PLATFORM_SHAPE_OPTIONS, value=_platform_shape(val),
+                          label=spec.get("label") or key,
+                          on_change=lambda e, k=key: save_setting(k, e.value)).props("outlined").classes("w-80")
+            elif key == "music_track" and tracks is not None:
+                opts = {"": "Automatic — choose a suitable track for me"}
+                for fn in tracks:
+                    opts[fn] = fn
+                cur = str(val or "")
+                if cur and cur not in opts:
+                    opts[cur] = f"{cur} (not found)"
+                ui.select(opts, value=cur if cur in opts else "",
+                          label=spec.get("label") or key,
+                          on_change=lambda e, k=key: save_setting(k, e.value or "")).props("outlined").classes("w-80")
+            elif typ == "bool":
+                ui.switch(spec.get("label") or key, value=bool(val),
+                          on_change=lambda e, k=key: save_setting(k, bool(e.value)))
+            elif typ == "select":
+                opts = list(spec.get("options") or [])
+                labels = _SETTING_SELECT_LABELS.get(key)
+                shown = {o: labels.get(o, o) for o in opts} if labels else opts
+                ui.select(shown, value=val if val in opts else (opts[0] if opts else None),
+                          label=spec.get("label") or key,
+                          on_change=lambda e, k=key: save_setting(k, e.value)).props("outlined").classes("w-80")
+            elif typ in ("int", "float"):
+                ui.number(label=spec.get("label") or key,
+                          value=(val if isinstance(val, (int, float)) else 0),
+                          min=spec.get("min"), max=spec.get("max"),
+                          step=1 if typ == "int" else 0.05,
+                          on_change=lambda e, k=key, t=typ: save_setting(
+                              k, int(e.value) if t == "int" and e.value is not None else e.value)).props("outlined").classes("w-80")
+            elif typ == "string":
+                _inp = ui.input(spec.get("label") or key, value=str(val or "")).props("outlined").classes("w-80")
+                ui.button("Save", on_click=lambda k=key, el=_inp: save_setting(k, el.value or "")).props("flat").classes("btn-ghost rounded-lg")
+            else:
+                ui.label(f"{key}: {val}").classes("text-sm tx2")
+            if spec.get("hint"):
+                ui.label(spec["hint"]).classes("hint")
+
+    section_cols, nav_btns = {}, {}
+
+    def _show_section(name):
+        state["settings_section"] = name
+        for sec_name, col in section_cols.items():
+            try:
+                col.set_visibility(sec_name == name)
+            except Exception:
+                pass
+        for sec_name, btn in nav_btns.items():
+            try:
+                if sec_name == name:
+                    btn.classes(add="bg-white/10 font-medium")
+                else:
+                    btn.classes(remove="bg-white/10 font-medium")
+            except Exception:
+                pass
+
+    with els["settings_sections"]:
+        for group, specs in groups.items():
+            with ui.column().classes("w-full gap-2") as col:
+                section_cols[group] = col
+                ui.label(group).classes("text-sm font-semibold tx1")
+                for spec in specs:
+                    _render_spec(spec)
+        with ui.column().classes("w-full gap-2") as col:
+            section_cols["Expert"] = col
+            ui.label("Expert settings").classes("text-sm font-semibold tx1")
+            for spec in expert_specs:
+                _render_spec(spec)
+    with els["settings_nav"]:
+        for sec_name in list(section_cols):
+            nav_btns[sec_name] = ui.button(
+                sec_name, on_click=lambda n=sec_name: _show_section(n)
+            ).props("flat align=left").classes("w-full")
+    selected = state.get("settings_section")
+    if selected not in section_cols:
+        selected = next(iter(section_cols), None)
+    if selected is not None:
+        _show_section(selected)
+    if announce:
+        els["settings_status"].set_text("Settings loaded.")
+
+
 def mount_v3(app, base=BASE, mount_path="/v3"):
     """Tabbed dashboard: Episode / Progress / Readiness / Scenes / Watch / Problems / Settings."""
     from nicegui import ui  # lazy: server stays importable without nicegui
@@ -597,7 +734,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                 _v = getattr(e, "value", "")
                 _name = str(getattr(_v, "name", _v) or "")
                 if _name.endswith("Settings") or _name == "Settings":
-                    await _load_settings_ui()
+                    await _load_settings_ui(els, state, base, _save_setting_ui)
             except Exception:
                 pass
 
@@ -747,7 +884,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
             with ui.tab_panel(tab_settings):
                 with ui.card().classes("w-full p-5"):
                     ui.label("Settings").classes("text-base font-semibold tx1")
-                    ui.button("Reload settings", on_click=lambda: _load_settings_ui()).props("flat").classes("btn-ghost rounded-lg")
+                    ui.button("Reload settings", on_click=lambda: _load_settings_ui(els, state, base, _save_setting_ui)).props("flat").classes("btn-ghost rounded-lg")
                     with ui.row().classes("items-center gap-2 flex-wrap"):
                         ui.button("Fast draft",
                                   on_click=lambda: _apply_preset("Fast draft")).props("flat").classes("btn-ghost rounded-lg")
@@ -799,7 +936,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                 els["settings_status"].set_text("voice_speeds: speed must be a number.")
                 return
             await _save_setting_ui("voice_speeds", {name: speed})
-            await _load_settings_ui(announce=False)
+            await _load_settings_ui(els, state, base, _save_setting_ui, announce=False)
 
         async def _save_tts_replacement():
             written = (els["tts_written"].value or "").strip()
@@ -811,7 +948,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                 els["settings_status"].set_text("tts_replacements: give how it should be spoken first.")
                 return
             await _save_setting_ui("tts_replacements", {written: spoken})
-            await _load_settings_ui(announce=False)
+            await _load_settings_ui(els, state, base, _save_setting_ui, announce=False)
 
         async def _apply_preset(name):
             async with httpx.AsyncClient() as client:
@@ -820,139 +957,8 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
             els["settings_status"].set_text(text)
             ui.notify(text)
             if "_error" not in res:
-                await _load_settings_ui(announce=False)
+                await _load_settings_ui(els, state, base, _save_setting_ui, announce=False)
 
-        async def _load_settings_ui(announce=True):
-            async with httpx.AsyncClient() as client:
-                res = await _load_settings(client, base)
-                if "_error" not in res:
-                    # Best effort: failure falls back to today's text input.
-                    mres = await _load_music_tracks(client, base)
-            if "_error" in res:
-                els["settings_status"].set_text(f"Settings failed to load: {res['_error']}")
-                return
-            tracks = None
-            if "_error" not in (mres or {}):
-                got = (mres or {}).get("tracks")
-                if isinstance(got, list):
-                    tracks = [t for t in got if isinstance(t, str) and t]
-            values = res.get("values") or {}
-            vs = values.get("voice_speeds") or {}
-            speeds = [f"{k} {v}×" for k, v in vs.items()] if isinstance(vs, dict) else []
-            els["vs_current"].set_text("Character speeds: " + ", ".join(speeds) if speeds else "Character speeds: none set")
-            els["tts_current"].set_text(_pronunciation_text(values.get("tts_replacements")))
-            for box in ("settings_nav", "settings_sections"):
-                try:
-                    els[box].clear()
-                except Exception:
-                    pass
-            groups, expert_specs = {}, []
-            for spec in res.get("schema") or []:
-                if not (isinstance(spec, dict) and spec.get("key")):
-                    continue
-                if spec["key"] in EXPERT_KEYS:
-                    expert_specs.append(spec)
-                else:
-                    groups.setdefault(spec.get("group") or "Other", []).append(spec)
-
-            def _render_spec(spec):
-                key, typ = spec["key"], spec.get("type")
-                val = values.get(key)
-                with ui.row().classes("items-center gap-2"):
-                    if key == "voice_speed":
-                        opts = dict(_VOICE_SPEED_OPTIONS)
-                        cur = None
-                        try:
-                            cur = float(val)
-                        except (TypeError, ValueError, OverflowError):
-                            pass
-                        if cur is not None and cur not in opts:
-                            shown = val if isinstance(val, (int, float)) else cur
-                            opts[cur] = f"Custom ({shown}×)"
-                        ui.select(opts, value=cur if cur in opts else 1.0,
-                                  label=spec.get("label") or key,
-                                  on_change=lambda e, k=key: _save_setting_ui(k, float(e.value))).props("outlined").classes("w-80")
-                    elif key == "platform":
-                        ui.select(_PLATFORM_SHAPE_OPTIONS, value=_platform_shape(val),
-                                  label=spec.get("label") or key,
-                                  on_change=lambda e, k=key: _save_setting_ui(k, e.value)).props("outlined").classes("w-80")
-                    elif key == "music_track" and tracks is not None:
-                        opts = {"": "Automatic — choose a suitable track for me"}
-                        for fn in tracks:
-                            opts[fn] = fn
-                        cur = str(val or "")
-                        if cur and cur not in opts:
-                            opts[cur] = f"{cur} (not found)"
-                        ui.select(opts, value=cur if cur in opts else "",
-                                  label=spec.get("label") or key,
-                                  on_change=lambda e, k=key: _save_setting_ui(k, e.value or "")).props("outlined").classes("w-80")
-                    elif typ == "bool":
-                        ui.switch(spec.get("label") or key, value=bool(val),
-                                  on_change=lambda e, k=key: _save_setting_ui(k, bool(e.value)))
-                    elif typ == "select":
-                        opts = list(spec.get("options") or [])
-                        labels = _SETTING_SELECT_LABELS.get(key)
-                        shown = {o: labels.get(o, o) for o in opts} if labels else opts
-                        ui.select(shown, value=val if val in opts else (opts[0] if opts else None),
-                                  label=spec.get("label") or key,
-                                  on_change=lambda e, k=key: _save_setting_ui(k, e.value)).props("outlined").classes("w-80")
-                    elif typ in ("int", "float"):
-                        ui.number(label=spec.get("label") or key,
-                                  value=(val if isinstance(val, (int, float)) else 0),
-                                  min=spec.get("min"), max=spec.get("max"),
-                                  step=1 if typ == "int" else 0.05,
-                                  on_change=lambda e, k=key, t=typ: _save_setting_ui(
-                                      k, int(e.value) if t == "int" and e.value is not None else e.value)).props("outlined").classes("w-80")
-                    elif typ == "string":
-                        _inp = ui.input(spec.get("label") or key, value=str(val or "")).props("outlined").classes("w-80")
-                        ui.button("Save", on_click=lambda k=key, el=_inp: _save_setting_ui(k, el.value or "")).props("flat").classes("btn-ghost rounded-lg")
-                    else:
-                        ui.label(f"{key}: {val}").classes("text-sm tx2")
-                    if spec.get("hint"):
-                        ui.label(spec["hint"]).classes("hint")
-
-            section_cols, nav_btns = {}, {}
-
-            def _show_section(name):
-                state["settings_section"] = name
-                for sec_name, col in section_cols.items():
-                    try:
-                        col.set_visibility(sec_name == name)
-                    except Exception:
-                        pass
-                for sec_name, btn in nav_btns.items():
-                    try:
-                        if sec_name == name:
-                            btn.classes(add="bg-white/10 font-medium")
-                        else:
-                            btn.classes(remove="bg-white/10 font-medium")
-                    except Exception:
-                        pass
-
-            with els["settings_sections"]:
-                for group, specs in groups.items():
-                    with ui.column().classes("w-full gap-2") as col:
-                        section_cols[group] = col
-                        ui.label(group).classes("text-sm font-semibold tx1")
-                        for spec in specs:
-                            _render_spec(spec)
-                with ui.column().classes("w-full gap-2") as col:
-                    section_cols["Expert"] = col
-                    ui.label("Expert settings").classes("text-sm font-semibold tx1")
-                    for spec in expert_specs:
-                        _render_spec(spec)
-            with els["settings_nav"]:
-                for sec_name in list(section_cols):
-                    nav_btns[sec_name] = ui.button(
-                        sec_name, on_click=lambda n=sec_name: _show_section(n)
-                    ).props("flat align=left").classes("w-full")
-            selected = state.get("settings_section")
-            if selected not in section_cols:
-                selected = next(iter(section_cols), None)
-            if selected is not None:
-                _show_section(selected)
-            if announce:
-                els["settings_status"].set_text("Settings loaded.")
 
         async def _set_scene_style():
             style = els["scene_style"].value
@@ -1672,7 +1678,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
         ui.timer(5.0, refresh)
         ui.timer(0.5, refresh, once=True)
         ui.timer(1.0, _reload, once=True)
-        ui.timer(1.5, _load_settings_ui, once=True)
+        ui.timer(1.5, lambda: _load_settings_ui(els, state, base, _save_setting_ui), once=True)
         ui.timer(2.5, _load_problems_ui, once=True)
 
     ui.run_with(app, mount_path=mount_path, title="Studio", dark=True)
