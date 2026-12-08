@@ -3,8 +3,8 @@
   Builds the Anime Creator portable package (and Setup.exe if Inno Setup exists).
 
 .DESCRIPTION
-  Stages code only -- anime_app (with the pipeline vendored inside it at
-  anime_app/hermes-skill/scripts) + rules +
+  Stages code only -- anime_app (with the pipeline staged inside it at
+  anime_app/hermes-skill/scripts by hermes-skill/stage_pipeline.py) + rules +
   cosy-server/server.py + the curated voice-tooling scripts (prep/install/
   hybrid/score family, scripts only) + launchers -- into
   build\staging\AnimeApp, generates
@@ -42,10 +42,6 @@ function Copy-Tree($src, $dst, $xd = @(), $xf = @()) {
     & robocopy @args | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy failed ($src -> $dst, rc=$LASTEXITCODE)" }
 }
-function Set-Prop($obj, $name, $val) {
-    if ($obj.PSObject.Properties.Name -contains $name) { $obj.$name = $val }
-    else { $obj | Add-Member -NotePropertyName $name -NotePropertyValue $val }
-}
 function Write-Utf8NoBom($path, $text) {
     # PS 5.1 Set-Content -Encoding UTF8 writes a BOM, which breaks Python's
     # json.loads on the file. Write BOM-free explicitly.
@@ -76,9 +72,16 @@ New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
     @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json')
-# The pipeline (hermes-skill/scripts + pipeline_server + modules) is VENDORED
-# inside anime_app/hermes-skill/scripts since the standalone reorganization --
-# it ships with the anime_app copy above; no separate staging step anymore.
+# The pipeline (hermes-skill/scripts + pipeline_server + modules) is STAGED
+# into anime_app/hermes-skill/scripts from the root tree at build time by
+# hermes-skill/stage_pipeline.py (depth transforms applied; no test_*.py,
+# no config.json) -- fail loudly if python is missing/fails rather than
+# shipping an app with no pipeline.
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    throw "python not found on PATH -- required to stage hermes-skill/scripts (hermes-skill/stage_pipeline.py)"
+}
+& python (Join-Path $Root 'hermes-skill\stage_pipeline.py') (Join-Path $Staging 'anime_app\hermes-skill\scripts')
+if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py failed (rc=$LASTEXITCODE)" }
 # pipeline/config.yaml ships verbatim and carries the dev machine's
 # absolute ComfyUI paths (gap-filler defaults; config.json wins on any
 # disagreement, and the wizard rewrites config.json from the tokenized
@@ -162,61 +165,14 @@ foreach ($f in 'install.bat', 'run_app.bat', 'run_app_desktop.bat', 'requirement
 }
 
 # --- config.template.json from the live config, machine paths tokenized ---
-$cfg = Get-Content (Join-Path $Root 'hermes-skill\scripts\config.json') -Raw | ConvertFrom-Json
-Set-Prop $cfg 'comfyui_output_fallback' '__HOME__\AppData\Local\Comfy-Desktop\ComfyUI-Shared\output'
-Set-Prop $cfg 'comfy_exe' '__HOME__\AppData\Local\Programs\Comfy Desktop\Comfy Desktop.exe'
-Set-Prop $cfg 'output_dir' '__ROOT__\videos'
-Set-Prop $cfg 'chapters_dir' '__ROOT__\chapters'
-Set-Prop $cfg 'images_dir' '__ROOT__\images'
-Set-Prop $cfg 'scenes_dir' '__ROOT__\scenes'
-Set-Prop $cfg 'characters_file' '__ROOT__\characters\characters.json'
-Set-Prop $cfg 'music_dir' '__ROOT__\music'
-Set-Prop $cfg 'sfx_dir' '__ROOT__\sfx'
-$lt = $cfg.lora_training
-if ($lt) {
-    $lt.enabled = $false
-    $lt.python = '__ROOT__\.venv\Scripts\python.exe'
-    $lt.aitk_dir = '__ROOT__\_training\ai-toolkit'
-    $lt.config_dir = '__ROOT__\_training\aitk_configs'
-    $lt.output_dir = '__ROOT__\_training\output'
-    $lt.model = HomeToken $lt.model
-    $lt.extras = HomeToken $lt.extras
-}
-Set-Prop $cfg 'auto_tune' ([PSCustomObject]@{ image_steps = 25 })
-# Tokenize EVERY string value (not a fixed key list) so a path added to
-# config.json later cannot leak the build machine's username into the
-# template. Arrays/objects are mutated in place: returning an array
-# through the pipeline would unroll it ($null for [], scalar for length 1).
-function Tokenize-Deep($o) {
-    if ($o -is [string]) { return (HomeToken $o) }
-    if ($o -is [array]) {
-        for ($i = 0; $i -lt $o.Count; $i++) {
-            if ($o[$i] -is [string]) { $o[$i] = HomeToken $o[$i] }
-            else { $null = Tokenize-Deep $o[$i] }
-        }
-    } elseif ($o -is [PSCustomObject]) {
-        foreach ($p in $o.PSObject.Properties) {
-            if ($p.Value -is [string]) { $p.Value = HomeToken $p.Value }
-            else { $null = Tokenize-Deep $p.Value }
-        }
-    }
-}
-$null = Tokenize-Deep $cfg
-# Never ship the build machine's secrets: drop every *_api_key / publish_*
-# flat key from the template, and force nested publish off.
-foreach ($p in @($cfg.PSObject.Properties)) {
-    if ($p.Name -like '*_api_key' -or $p.Name -like 'publish_*') {
-        $cfg.PSObject.Properties.Remove($p.Name)
-    }
-}
-if ($cfg.publish) {
-    $cfg.publish.enabled = $false
-    # enabled=false alone still ships a live nested URL (instagram.video_url
-    # points at the build machine's last render) -- blank it too.
-    if ($cfg.publish.instagram) { $cfg.publish.instagram.video_url = "" }
-}
-Write-Utf8NoBom (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json') `
-    ($cfg | ConvertTo-Json -Depth 12)
+# Generated by the shared python implementation (stage_pipeline.py
+# --template; tokenization/secret-stripping verified dict-equal to the
+# old PowerShell block). Python presence is already enforced by the
+# staging step above.
+& python (Join-Path $Root 'hermes-skill\stage_pipeline.py') --template `
+    (Join-Path $Root 'hermes-skill\scripts\config.json') `
+    (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json')
+if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py --template failed (rc=$LASTEXITCODE)" }
 
 # --- empty working layout (legacy novel at root + novels registry) ---
 foreach ($d in 'chapters', 'videos', 'scenes', 'images', 'voice',

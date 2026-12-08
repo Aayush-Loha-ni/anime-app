@@ -81,14 +81,15 @@ chapters, and press **Generate**.
 Desktop window / browser (:8010) ── anime_app server (jobs, queue, supervisor, SQLite)
                                         │        the whole UI is native — Studio and
                                         │        Settings are built into the app
-                                        ├─ vendored pipeline (anime_app/hermes-skill/)
+                                        ├─ pipeline (anime_app/hermes-skill/, staged at build)
                                         │    producer + pipeline API (:8000, internal, auto-started)
                                         └─ llama.cpp :8080 · ComfyUI :8188 · Qwen3-TTS :5003
                                            (or the hosted APIs from Settings → APIs)
 ```
 
 The pipeline (producer, style registry, ComfyUI workflows, pipeline API) is
-**vendored inside the app**, so an install is fully self-contained — no separate
+**staged inside the app at build time** from the repo-root `hermes-skill/` tree,
+so an install is fully self-contained — no separate
 pipeline folder to set up. One episode renders at a time (single GPU); batch jobs queue.
 
 Data lives next to the install:
@@ -111,10 +112,12 @@ python -m unittest discover -s . -p "test_*.py"     # app tests
 - A fresh clone has no novel data: `chapters/` and `novels/` are gitignored
   local state (the app tolerates their absence — create a novel in the UI, or
   drop chapter `.txt` files into `chapters/`).
-- The repo-root `hermes-skill/` tree is the source of truth for the pipeline (it
-  carries the test suites); `anime_app/hermes-skill/` is a generated copy — edit
-  root, then run `python hermes-skill/sync_vendored.py` (depth lines for the
-  vendored location are applied by the script; `--check` verifies sync).
+- The repo-root `hermes-skill/` tree is the single source of truth for the pipeline
+  (it carries the test suites and the live `config.json`); there is no checked-in
+  copy inside `anime_app/` — builds stage one into their staging tree with
+  `python hermes-skill/stage_pipeline.py <dest>` (the installer and sidecar
+  builds do this automatically; depth lines for the staged location are applied
+  by the script).
 - Pipeline internals: `hermes-skill/SKILL.md`.
 - Releases: tag `vX.Y.Z` → GitHub Actions runs the test suites, builds
   `AnimeApp-Setup.exe` + `AnimeApp-Portable.zip` + checksums, and publishes them.

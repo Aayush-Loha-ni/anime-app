@@ -89,7 +89,6 @@ cosy-server/variants33/direct/
 # Installer build staging + output (regenerable via installer\make_installer.ps1)
 installer/build/
 dist/
-anime_app/hermes-skill/scripts/config.json
 # Config backups + per-machine overrides hold the same secrets class as
 # config.json (setup.py writes config.json.bak-animeapp with full keys;
 # app.config's cascade reads local.config/dev.config; config_loader

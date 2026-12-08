@@ -8,11 +8,9 @@ source =
     anime_app
     hermes-skill/scripts
 omit =
-    */anime_app/hermes-skill/*
     */test_*.py
 
 [report]
 fail_under = 54
 omit =
-    */anime_app/hermes-skill/*
     */test_*.py

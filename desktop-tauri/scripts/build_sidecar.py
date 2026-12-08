@@ -311,6 +311,22 @@ def main():
             if launcher.is_file():
                 launcher.unlink()
     copy_sources(repo / "anime_app", app_dst)
+    # anime_app/ carries no checked-in pipeline copy; stage it from the
+    # root hermes-skill/scripts tree (same transforms as the installer).
+    run([sys.executable, str(repo / "hermes-skill" / "stage_pipeline.py"),
+         str(app_dst / "hermes-skill" / "scripts")])
+    # The wizard template is generated (never copied): same shared
+    # generator the installer uses, so sidecar-only builds keep a
+    # working Connect-models wizard instead of the {} fallback.
+    root_cfg = repo / "hermes-skill" / "scripts" / "config.json"
+    if root_cfg.is_file():
+        run([sys.executable, str(repo / "hermes-skill" / "stage_pipeline.py"),
+             "--template", str(root_cfg),
+             str(app_dst / "hermes-skill" / "scripts" / "config.template.json")])
+    else:
+        print("warning: root config.json missing -- sidecar ships without "
+              "config.template.json (setup wizard falls back to defaults)",
+              file=sys.stderr)
 
     binaries.mkdir(parents=True, exist_ok=True)
     for name in ("anime-server-x86_64-pc-windows-msvc.exe", "anime-server.exe"):

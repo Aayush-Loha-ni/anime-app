@@ -20,10 +20,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      # Fail fast and cheap (stdlib only) before installing anything.
-      - name: Check vendored pipeline is in sync
+      # Fail fast and cheap (stdlib only) before installing anything:
+      # stage the pipeline from the root tree, compile every staged file,
+      # and smoke-import one stdlib-only module.
+      - name: Stage pipeline smoke test
         shell: powershell
-        run: python hermes-skill/sync_vendored.py --check
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'staged-pipeline'
+          python hermes-skill/stage_pipeline.py $dest
+          if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py failed (rc=$LASTEXITCODE)" }
+          python -c "import py_compile,sys,pathlib; dest=pathlib.Path(sys.argv[1]); [py_compile.compile(str(p),doraise=True) for p in dest.rglob('*.py')]; sys.path.insert(0,str(dest)); import pipeline.novels; print('staged pipeline smoke ok')" $dest
+          if ($LASTEXITCODE -ne 0) { throw "staged pipeline smoke failed (rc=$LASTEXITCODE)" }
 
       - name: Install app dependencies
         shell: powershell
@@ -37,7 +44,7 @@ jobs:
         shell: powershell
         run: python -m coverage run --append -m unittest discover -s hermes-skill/scripts -t hermes-skill/scripts
 
-      # .coveragerc: branch coverage, vendored tree + tests omitted,
+      # .coveragerc: branch coverage, tests omitted,
       # fail_under = measured floor minus runner-variance margin.
       - name: Coverage report (floor enforced)
         shell: powershell

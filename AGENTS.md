@@ -1,17 +1,21 @@
 # AGENTS.md — working rules for this repo (humans + AI agents)
 
 Anime Creator: Tauri desktop shell + embedded Python (`anime_app/`, FastAPI
-:8010) driving a vendored pipeline (`anime_app/hermes-skill/scripts/`) whose
-source of truth is `hermes-skill/scripts/`. Producer orchestrates
+:8010) driving a pipeline staged at build time into
+`anime_app/hermes-skill/scripts/` from its source of truth
+`hermes-skill/scripts/`. Producer orchestrates
 llama.cpp → ComfyUI → Qwen3-TTS → ffmpeg as subprocesses.
 
-## Trees and sync (non-negotiable)
+## Trees and staging (non-negotiable)
 
-- Edit **root** `hermes-skill/scripts/` only. Never hand-edit
-  `anime_app/hermes-skill/scripts/` — regenerate with
-  `python hermes-skill/sync_vendored.py` and verify `… --check`.
-- Vendored-only by design: `config.template.json` (generated into staging
-  by `installer/make_installer.ps1`), tokenized `config.yaml`.
+- Edit **root** `hermes-skill/scripts/` only. There is no checked-in copy
+  under `anime_app/`; builds stage one with
+  `python hermes-skill/stage_pipeline.py <dest>` (depth transforms applied
+  by the script) — the installer and sidecar builds run it automatically.
+- Staging-only by design: `config.template.json` (generated into the
+  installer staging tree by `installer/make_installer.ps1` from the root
+  `config.json`); tokenized `config.yaml` (staged from root, then
+  tokenized in the installer staging tree).
 - Root-only: all `test_*.py`, live `config.json`.
 
 ## Refactor discipline (pure moves)
@@ -42,7 +46,7 @@ llama.cpp → ComfyUI → Qwen3-TTS → ffmpeg as subprocesses.
 
 - `python -m unittest discover -s anime_app -t anime_app -p "test_*.py"` — 218 tests.
 - `python -m unittest discover -s hermes-skill/scripts -t hermes-skill/scripts` — 849 tests.
-- `python hermes-skill/sync_vendored.py --check` — vendored drift gate (CI + release).
+- `python hermes-skill/stage_pipeline.py <tempdir>` + import smoke of the staged copy — staging gate (CI + release, fail-fast first step).
 - Coverage floor in `pyproject.toml` [tool.coverage] — measured, then ratcheted only upward with the commit that raises it.
 - Version stamps must agree at release: `APP_VERSION` in `anime_app/server.py`,
   `desktop-tauri/src-tauri/tauri.conf.json`, `desktop-tauri/src-tauri/Cargo.toml`,
