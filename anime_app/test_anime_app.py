@@ -1387,7 +1387,7 @@ class HardeningTests(AnimeAppCase):
 
 
 class ComparisonTests(AnimeAppCase):
-    """Features borrowed from the comparison (COMPARISON.md): batch range,
+    """Features borrowed from the comparison audit: batch range,
     storyboard status + still serving, dashboard scene redo, kit refresh,
     novel style reporting."""
 

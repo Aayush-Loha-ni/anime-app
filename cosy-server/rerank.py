@@ -19,8 +19,8 @@ Reference choice is the one worth shipping: it changes the conditioning, which i
 what is actually marginal here. Seed variation only changes the draw.
 
 Run:
-    python rerank.py --n-refs 8 --sentences heldout33.json
-    python rerank.py --n-refs 8 --baseline          # is there spread to exploit?
+    python rerank.py --src <recording.m4a> --n-refs 8 --sentences heldout33.json
+    python rerank.py --src <recording.m4a> --n-refs 8 --baseline   # is there spread?
 """
 
 import argparse

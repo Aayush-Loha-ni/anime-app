@@ -114,10 +114,12 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Staging 'cosy-server') | O
 Copy-Item (Join-Path $Root 'cosy-server\server.py') (Join-Path $Staging 'cosy-server\server.py')
 # Curated voice tooling (B1, anime_app/voice.py runs these as subprocesses):
 # scripts only -- still NO ref.json, ref wavs, or other cosy-server state.
-# rescore_wer.py deliberately NOT staged: it imports the dev-only ab_refs.py.
-foreach ($f in 'prep_ref.py', 'install_ref.py', 'build_hybrid.py', 'render_hybrid.py',
-               'score_voice.py', 'compare_refs.py', 'pick_ref.py', 'rerank.py',
-               'voice_diag.py', 'verify_voice.py') {
+# Only prep/install are executed by shipped code; score_voice/verify_voice are
+# manual QA tools with correct-by-default flags. The experiment scripts
+# (rerank/pick_ref/hybrid builders/compare/voice_diag) stay repo-tracked for
+# dev use but are NOT staged: their defaults point at dev-only artifacts.
+# rescore_wer.py likewise not staged: it imports the dev-only ab_refs.py.
+foreach ($f in 'prep_ref.py', 'install_ref.py', 'score_voice.py', 'verify_voice.py') {
     $src = Join-Path $Root "cosy-server\$f"
     if (Test-Path $src) {
         Copy-Item $src (Join-Path $Staging "cosy-server\$f")

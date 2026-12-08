@@ -129,7 +129,7 @@ class PrepTests(VoiceCase):
         staged.write_bytes(b"x")
         self.assertEqual(voice.validate_wav_path(self.root, str(staged)),
                          staged.resolve())
-        # voice_user/ (the tracked source-recordings folder) is allowed
+        # voice_user/ (the local, untracked source-recordings folder) is allowed
         vu = self.root / "voice_user" / "clip.wav"
         vu.parent.mkdir(parents=True)
         vu.write_bytes(b"x")

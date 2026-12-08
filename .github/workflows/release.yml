@@ -58,7 +58,13 @@ jobs:
           $want = "${{ steps.ver.outputs.version }}"
           $code = (Select-String -Path anime_app/server.py -Pattern 'APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
           $tauri = (Get-Content desktop-tauri/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ($code -ne $want -or $tauri -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri" }
+          $foot = (Select-String -Path anime_app/static/index.html -Pattern 'Local pipeline . v([0-9.]+)').Matches[0].Groups[1].Value
+          if ($code -ne $want -or $tauri -ne $want -or $foot -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri footer=$foot" }
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Run app tests
         shell: powershell

@@ -76,6 +76,8 @@ TTS narrator uses `cosy-server/ref_mic.wav` built by `prep_ref.py` from
 `voice_user/mic_voice_10s.wav` (9.4s clip, verified Whisper transcript in
 `cosy-server/ref.json`, ICL mode `x_vector_only=false`). The mic reference is
 regenerated per request; keep its transcript in sync with its audio.
+(Dev-machine setup only — none of these files ship; fresh installs use the
+narrator preset or a self-installed reference.)
 
 ## Why this exists
 Before this rule the still prompt carried shot size + mood but no lens or light,

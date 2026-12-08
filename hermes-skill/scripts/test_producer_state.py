@@ -514,7 +514,7 @@ class ProducerStateTests(unittest.TestCase):
     def test_pick_cached_still_requires_a_valid_sidecar(self):
         """The rule the beat-2 and companion paths both use.
 
-        ponytail: this rule lived inline inside the 1200-line _produce_inner,
+        ponytail: this rule lived inline inside the 1489-line _produce_inner,
         as a bare `if existing:` on a glob, which meant ANY file on disk counted
         as a usable cached still. Mutation testing proved no test could reach
         it from there — so the selection was extracted to _pick_cached_still and

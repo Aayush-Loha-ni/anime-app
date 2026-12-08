@@ -157,7 +157,7 @@ def main():
                     help="max reference length; Qwen3-TTS docs say 3s+ helps, "
                          "longer usually better. 25-30s of clean speech is the "
                          "sweet spot for ICL mode.")
-    ap.add_argument("--out", default=str(HERE.parent / "voice_user" / "ref_24k.wav"))
+    ap.add_argument("--out", default=str(HERE / "ref_24k.wav"))
     ap.add_argument("--dry-run", action="store_true",
                     help="analyse, write the candidate wav so you can listen "
                          "to it, and report — but do not touch ref.json")

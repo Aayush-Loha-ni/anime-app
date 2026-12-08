@@ -655,7 +655,7 @@ def _pick_cached_still(images_dir, pattern, scene):
     its own. Both the beat-2 (`_sNNb_`) and companion (`_sNNc_`) paths used a
     bare `if existing:` on a glob, which meant any file on disk counted — a
     still from a different prompt, or against an older character bible, was
-    replayed forever. And because this lived inside a 1200-line function,
+    replayed forever. And because this lived inside a 1489-line function,
     mutation testing showed NO test could reach it.
     """
     candidates = [p for p in sorted(Path(images_dir).glob(pattern))

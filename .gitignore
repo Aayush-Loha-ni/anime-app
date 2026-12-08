@@ -47,13 +47,7 @@ characters/pages/
 characters/sheets/
 characters/references/
 characters/voices/
-# Per-novel folders (novels/<slug>/...). The generated media is already
-# ignored by the videos/ images/ voice/ music/ sfx/ dataset/ _temp/ rules
-# above (they match at any depth); these are the ones with a path in them.
-novels/*/characters/pages/
-novels/*/characters/sheets/
-novels/*/characters/references/
-novels/*/characters/voices/
+# Per-novel folders are covered by the novels/ rule at the bottom.
 sfx/
 
 # Python cache

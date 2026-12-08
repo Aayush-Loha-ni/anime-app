@@ -39,7 +39,7 @@ Layout after install (same relative structure the pipeline expects):
 ```
 AnimeApp/
   anime_app/            creator app (:8010)     <- run_app.bat runs this
-  hermes-skill/scripts/ pipeline engine + dashboard (:8000)
+  anime_app/hermes-skill/scripts/ pipeline engine + dashboard (:8000)
   cosy-server/          Qwen3-TTS voice server (:5003)
   rules/                studio rules the script prompts follow
   chapters/ videos/ …   your novels' working folders (start empty)
@@ -49,7 +49,7 @@ AnimeApp/
 
 ## Releases (GitHub)
 
-Maintainer repo: `Aayush-Loha-ni/anime-app`. Each release attaches
+Maintainer repo: `Aayush-Loha-ni/anime-creator`. Each release attaches
 `AnimeApp-Setup.exe` (Inno Setup), `AnimeApp-Portable.zip`, and
 `SHA256SUMS.txt`. Verify any download against the sums file — e.g. in
 PowerShell, `(Get-FileHash .\AnimeApp-Setup.exe).Hash.ToLower()` should
@@ -65,7 +65,7 @@ and `.venv`; your novels, chapters and rendered videos are **not** deleted.
 
 ## Notes:
 
-- Settings live in `hermes-skill/scripts/config.json`, generated from
+- Settings live in `anime_app/hermes-skill/scripts/config.json`, generated from
   `config.template.json` by the wizard (previous file kept as
   `config.json.bak-animeapp`). Paths use `__HOME__`/`__ROOT__` tokens in
   the template — never edit the template, use the wizard or the dashboard.

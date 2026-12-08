@@ -88,6 +88,9 @@ python -m uvicorn server:app --host 127.0.0.1 --port 8010
 python -m unittest discover -s . -p "test_*.py"     # app tests
 ```
 
+- A fresh clone has no novel data: `chapters/` and `novels/` are gitignored
+  local state (the app tolerates their absence — create a novel in the UI, or
+  drop chapter `.txt` files into `chapters/`).
 - The repo-root `hermes-skill/` tree is the source of truth for the pipeline (it
   carries the test suites); `anime_app/hermes-skill/` is a generated copy — edit
   root, then run `python hermes-skill/sync_vendored.py` (depth lines for the

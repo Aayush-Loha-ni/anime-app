@@ -2,6 +2,12 @@
 
 Written from the two completed audits (no re-audit):
 
+> **Note (2026-12-08 repo cleanup):** `PLAN.md` and `COMPARISON.md`, cited
+> throughout below, were removed from the repo as stale planning docs.
+> Citations into them are historical pointers for context, not live files.
+> (`run.bat` mentions likewise predate its removal; the app runs via
+> `python -m uvicorn server:app` or the desktop shortcut.)
+
 - **Audit 1 — replacement audit:** verdict **CONDITIONAL NO** — not a full
   pipeline replacement today. The core loop (launch → supervised services →
   render/resume/batch/cancel → storyboard/redo → kits) works on a provisioned

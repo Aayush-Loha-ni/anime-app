@@ -24,6 +24,10 @@
   the owner. `two_ref_ab.py` builds/scores variants, `server.py` serves the
   saved prompt; its bytes are in the cache fingerprint so swaps retire cached
   wavs. Historical refs and prompts stay on disk for A/B.
+  (Dev-machine state only: none of these files ship in the app — a fresh
+  install uses the narrator preset or a ref you install yourself via the
+  Voice panel / `ref.json.example` flow. Rebuild hybrid prompts with the
+  repo-tracked dev scripts under `cosy-server/`.)
 - **Why reranking beats training here, measured.** Per-candidate speaker
   similarity spread across reference clips is **0.049** — about **28x** the 0.0017
   spread between trained and untrained model configurations. Reference choice
@@ -41,7 +45,8 @@
   will not. NOTE the previous reference below, kept for history.
   `OneDrive\Documents\Sound recordings\Recording (32).m4a` — 4:17 of the user
   READING THE SERIES SCRIPT), with a machine transcript in `cosy-server/ref.json`.
-  Rebuild it with `python cosy-server/build_sft.py "<recording>"`, which rewrites
+  Rebuild it with `python cosy-server/build_sft.py "<recording>"` (dev-machine
+  script, not shipped), which rewrites
   the wav, `ref.json`, and every training row's `ref_audio` in one pass so they
   cannot drift.
 - **The reference must be SPEECH, not singing** (2026-10-03). The previous ref
