@@ -55,7 +55,7 @@ class ReviewGateTests(unittest.TestCase):
     def test_note_visual_review(self):
         with patch.object(ep, "vlm_available", return_value=True):
             self.assertFalse(ep.note_visual_review())
-        import supervisor
+        import render_supervisor as supervisor
         with patch.object(ep, "vlm_available", return_value=False), \
                 patch.object(supervisor, "record") as rec:
             self.assertTrue(ep.note_visual_review())

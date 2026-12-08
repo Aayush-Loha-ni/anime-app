@@ -144,7 +144,8 @@ class JobLifecycleTests(AnimeAppCase):
         with mock.patch.object(clients, "llm_publish_copy", return_value=None), \
              self.make_client() as client:
             r = client.get("/api/novels")
-            self.assertEqual([n["id"] for n in r.json()], ["sinners_world", "testnovel"])
+            # No phantom legacy novel: the tmp root holds no legacy material.
+            self.assertEqual([n["id"] for n in r.json()], ["testnovel"])
             self.assertEqual(client.get("/api/novels/testnovel/chapters").json(), [1])
 
             r = client.post("/api/jobs", json={"novel": "testnovel", "chapter": 1})
@@ -875,6 +876,38 @@ class SettingsBoundsInvariantTests(AnimeAppCase):
         self.assertGreaterEqual(shared, 10)  # extraction really compared pairs
         self.assertEqual(violations, [])
 
+    def test_app_override_schema_matches_pipeline_settings_schema(self):
+        # server.OVERRIDE_SCHEMA mirrors pipeline_server SETTINGS_SCHEMA
+        # by hand. Drift = the Studio UI offers a per-render setting the
+        # app server then 422s (or accepts one the pipeline ignores).
+        import ast
+
+        def assign(tree, name):
+            return next(node.value for node in tree.body
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == name
+                                for t in node.targets))
+
+        ps_src = (jobs_mod.SCRIPTS / "pipeline_server.py").read_text(encoding="utf-8")
+        settings = ast.literal_eval(assign(ast.parse(ps_src), "SETTINGS_SCHEMA"))
+        smap = {s["key"]: s for s in settings}
+        drift = []
+        for key, (typ, lo, hi, options) in server_mod.OVERRIDE_SCHEMA.items():
+            spec = smap.get(key)
+            if spec is None:
+                drift.append(f"{key}: not in SETTINGS_SCHEMA")
+                continue
+            got = (spec.get("type"), spec.get("min"), spec.get("max"),
+                   spec.get("options"))
+            if got != (typ, lo, hi, options):
+                drift.append(f"{key}: app={(typ, lo, hi, options)} pipeline={got}")
+        self.assertEqual(drift, [])
+        # Deliberately excluded keys (API keys / publish) must stay out:
+        # an *_api_key override would ride along in job rows + commands.
+        leaked = [k for k in server_mod.OVERRIDE_SCHEMA
+                  if k.endswith("_api_key") or k.startswith("publish")]
+        self.assertEqual(leaked, [])
+
 
 class SettingsRedactionTests(AnimeAppCase):
     """Executable coverage for pipeline_server's *_api_key redaction: keys
@@ -884,17 +917,12 @@ class SettingsRedactionTests(AnimeAppCase):
     def test_settings_responses_never_contain_api_keys(self):
         import importlib
         from fastapi.testclient import TestClient
-        # pipeline_server binds its own `supervisor` (scripts/) and sets
-        # ANIME_NO_PROGRESS at import; keep both out of the module graph the
-        # rest of the suite sees (anime_app/supervisor.py is a different
-        # module with the same top-level name).
-        _saved_sup = sys.modules.pop("supervisor", None)
+        # pipeline_server sets ANIME_NO_PROGRESS at import; keep it out of
+        # the module graph the rest of the suite sees.
         _saved_env = os.environ.pop("ANIME_NO_PROGRESS", None)
         try:
             ps = importlib.import_module("pipeline_server")
         finally:
-            if _saved_sup is not None:
-                sys.modules["supervisor"] = _saved_sup
             if _saved_env is not None:
                 os.environ["ANIME_NO_PROGRESS"] = _saved_env
         self.assertIn("hermes-skill", Path(ps.sup.__file__).as_posix())
@@ -1180,8 +1208,9 @@ class HardeningTests(AnimeAppCase):
 
     def test_sinners_world_apostrophe_path(self):
         # The real folder name: space + apostrophe ("Sinner's World").
-        # novels.py registers that relocated folder as sinners_world_2;
-        # sinners_world is the legacy novel rooted at the project root.
+        # novels.py treats that folder as the relocated legacy novel
+        # (id sinners_world) as soon as it holds chapters -- no
+        # characters.json needed, and no sinners_world_2 duplicate.
         folder = self.root / "novels" / "Sinner's World"
         (folder / "chapters").mkdir(parents=True)
         (folder / "videos").mkdir(parents=True)
@@ -1204,9 +1233,13 @@ class HardeningTests(AnimeAppCase):
                                     kit_dir=self.tmp / "kits")
         with TestClient(app) as client:
             novels = client.get("/api/novels").json()
-            self.assertIn("sinners_world_2", [n["id"] for n in novels], novels)
+            ids = [n["id"] for n in novels]
+            self.assertIn("sinners_world", ids, novels)
+            self.assertNotIn("sinners_world_2", ids, novels)
+            self.assertEqual(
+                client.get("/api/novels/sinners_world/chapters").json(), [1])
             r = client.post("/api/jobs",
-                            json={"novel": "sinners_world_2", "chapter": 1})
+                            json={"novel": "sinners_world", "chapter": 1})
             self.assertEqual(r.status_code, 202, r.text)
             job = self.poll_job(self.store, r.json()["job_id"])
             self.assertEqual(job["status"], "completed", job)
@@ -3364,7 +3397,7 @@ class SupervisorTests(AnimeAppCase):
         def boom():
             raise RuntimeError("probe exploded")
 
-        sup = Supervisor(store=None, health_fn=boom,
+        sup = Supervisor(store=None, root=self.root, health_fn=boom,
                          starter_fn=lambda w: starts.append(w),
                          now_fn=lambda: 1000.0)
         self.assertEqual(sup.tick(), {})
@@ -3378,7 +3411,7 @@ class SupervisorTests(AnimeAppCase):
         from supervisor import Supervisor
         starts = []
         sup = Supervisor(
-            store=BadStore(),
+            store=BadStore(), root=self.root,
             health_fn=lambda: {k: {"ok": False} for k in
                                ("llm", "tts", "comfyui", "dashboard")},
             starter_fn=lambda w: starts.append(dict(w)),

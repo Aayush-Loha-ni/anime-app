@@ -2,13 +2,13 @@
 
 resolve_native(root, symptom=None) marks unresolved CRITICAL ledger
 entries resolved, exactly like the dashboard's POST /api/issues/resolve
--> hermes-skill/scripts/supervisor.resolve_critical():
+-> hermes-skill/scripts/render_supervisor.resolve_critical():
   * severity == "critical" and not resolved only;
   * optional case-insensitive symptom substring filter (None = all);
   * action gains " | resolved by owner"; the saved ledger keeps the
     last 200 entries; returns how many were cleared.
 
-Why not load hermes-skill/scripts/supervisor.py by path? That module
+Why not load hermes-skill/scripts/render_supervisor.py by path? That module
 imports episode_producer at top level (reference selectors, pipeline
 upgrades -- a heavy chain this server must not pull in to clear a
 flag), and its LEDGER/ROOT are bound to its own __file__, so it cannot

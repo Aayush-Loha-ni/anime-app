@@ -7,8 +7,11 @@ tens of GB: script LLM GGUF, Qwen-Image stills, MiniMax H3 clips, TTS.)
 
 You need on the machine:
 
-- Windows 10/11, Python 3.11+ (https://www.python.org/downloads/ — tick
-  "Add python.exe to PATH")
+- Windows 10/11
+- Python 3.11+ **only for the .bat launchers** (https://www.python.org/downloads/
+  — tick "Add python.exe to PATH"): the Tauri desktop build
+  (`AnimeCreator.exe`, the Setup.exe shortcut when present) bundles its own
+  embedded Python runtime and needs no system Python
 - ffmpeg on PATH (`winget install Gyan.FFmpeg.Shared`)
 - llama.cpp (the `llama-server.exe` build) with a script-model GGUF in
   `~/llama-server/models/`
@@ -23,9 +26,14 @@ You need on the machine:
 
 1. Extract the ZIP anywhere (short path, no special chars — e.g.
    `C:\AnimeApp`), or run Setup.exe.
-2. Run `install.bat` (add `--tts` for the voice stack). It creates `.venv`,
-   installs dependencies, and puts an "Anime Creator" shortcut on the Desktop.
-3. Run `run_app.bat` → browser opens at http://127.0.0.1:8010/
+2. If `AnimeCreator.exe` is present (Setup.exe / Tauri portable builds),
+   just launch it — the embedded Python runtime needs no `install.bat`
+   and no system Python. Run `install.bat` only if you want the `.bat`
+   launchers or the `--tts` voice stack (it creates `.venv`, installs
+   dependencies, and puts an "Anime Creator" shortcut on the Desktop);
+   `run_app.bat` then prefers `.venv` and falls back to the bundled
+   `python\python.exe`.
+3. Browser path: run `run_app.bat` → http://127.0.0.1:8010/
 4. In the page's **Connect models** panel: **Detect** (fills in your
    llama/ComfyUI paths), **Apply settings**, then **Start services**.
    The status pills at the top turn green as each model comes up

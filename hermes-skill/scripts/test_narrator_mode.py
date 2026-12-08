@@ -1,11 +1,17 @@
-﻿"""Pin the narrator trade-off so it cannot be flipped on by accident."""
+"""Pin the narrator trade-off so it cannot be flipped on by accident."""
 import sys, json, pathlib
 sys.path.insert(0, ".")
-COSY = pathlib.Path(r"C:\Users\aayus\Videos\Anime Series\cosy-server")
+COSY = pathlib.Path(__file__).resolve().parents[2] / "cosy-server"
 import unittest
 sys.path.insert(0, str(COSY))
-import server as S
+try:
+    import server as S
+except ImportError:
+    S = None  # cosy deps (torch/soundfile) absent: fresh clone / CI
+if S is not None and not (COSY / "ref.json").is_file():
+    S = None  # ref.json is personal, gitignored local state
 
+@unittest.skipIf(S is None, "needs cosy-server deps + local ref.json (dev machine only)")
 class NarratorModeTests(unittest.TestCase):
     """A preset narrator voice, opt-in.
 

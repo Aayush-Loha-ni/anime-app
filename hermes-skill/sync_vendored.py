@@ -38,7 +38,7 @@ TRANSFORMS = {
         (b"ROOT = Path(__file__).parent.parent.parent",
          b"ROOT = Path(__file__).parent.parent.parent.parent"),
     ],
-    "supervisor.py": [
+    "render_supervisor.py": [
         (b"ROOT = Path(__file__).parent.parent.parent",
          b"ROOT = Path(__file__).parent.parent.parent.parent"),
     ],

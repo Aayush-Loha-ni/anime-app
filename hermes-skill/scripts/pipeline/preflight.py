@@ -263,7 +263,7 @@ def check_issues(root):
     # Guarded like ep.preflight: an unimportable supervisor must degrade to
     # "no timestamp known", never kill the whole report.
     try:
-        from supervisor import parse_ts
+        from render_supervisor import parse_ts
     except Exception:
         parse_ts = None
     stale_threshold = time.time() - 7 * 86400

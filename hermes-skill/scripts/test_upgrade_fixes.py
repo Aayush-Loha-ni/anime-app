@@ -52,7 +52,7 @@ sys.path.insert(0, str(HERE))
 os.environ["ANIME_NO_PROGRESS"] = "1"
 
 import episode_producer as ep  # noqa: E402
-import supervisor as sup  # noqa: E402
+import render_supervisor as sup  # noqa: E402
 from json_util import loads_json, strip_trailing_commas  # noqa: E402
 from pipeline import preflight as pf  # noqa: E402
 

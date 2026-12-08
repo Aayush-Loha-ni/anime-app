@@ -5,6 +5,7 @@ blur/soft focus, blue colour cast, banding, or a tiny un-sized full-body face.
 """
 import inspect
 import unittest
+from pathlib import Path
 
 import episode_producer as ep
 
@@ -86,7 +87,7 @@ class MotionPromptTests(unittest.TestCase):
         # The old default made every un-hinted scene push in, and H3 read it
         # literally (rain-dance test ended on a face close-up).
         offenders = [ln.strip() for ln in
-                     open(ep.__file__, encoding="utf-8").read().splitlines()
+                     Path(ep.__file__).read_text(encoding="utf-8").splitlines()
                      if "animation_hint" in ln and "slow cinematic push in" in ln]
         self.assertEqual(offenders, [],
                          f"default camera push-in still present: {offenders}")

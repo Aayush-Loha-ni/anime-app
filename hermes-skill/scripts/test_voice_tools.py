@@ -24,9 +24,17 @@ HERE = pathlib.Path(__file__).resolve().parent
 COSY = HERE.parent.parent / "cosy-server"
 sys.path.insert(0, str(COSY))
 
-import score_voice  # noqa: E402
+try:
+    import score_voice  # noqa: E402
+except ImportError:  # soundfile/librosa/transformers absent: base installs / CI
+    score_voice = None
+
+_NO_VOICE_DEPS = "score_voice deps not installed (TTS stack: install.bat --tts)"
+_HAS_REF = (COSY / "ref.json").is_file()
 
 
+@unittest.skipIf(score_voice is None or not (COSY / "ref.json").is_file(),
+               _NO_VOICE_DEPS + " / local cosy-server/ref.json missing")
 class RefJsonShapeTests(unittest.TestCase):
     """ref.json is the single source of truth for BOTH server and pipeline."""
 
@@ -79,6 +87,8 @@ class RefJsonShapeTests(unittest.TestCase):
             ref_path.write_text(original, encoding="utf-8", newline="")
 
 
+@unittest.skipIf(score_voice is None or not _HAS_REF,
+               _NO_VOICE_DEPS + " / local cosy-server/ref.json missing")
 class DatasetReferenceTests(unittest.TestCase):
     """Every training row must point at the reference that is actually in use.
 
@@ -150,6 +160,7 @@ class DatasetReferenceTests(unittest.TestCase):
                              .format(raw.parent.name))
 
 
+@unittest.skipIf(score_voice is None, _NO_VOICE_DEPS)
 class WerTests(unittest.TestCase):
     """WER is reported to the user, so it has to be right."""
 
@@ -172,6 +183,7 @@ class WerTests(unittest.TestCase):
         self.assertIsNone(score_voice.wer("anything at all", ""))
 
 
+@unittest.skipIf(score_voice is None, _NO_VOICE_DEPS)
 class UtmosContractTests(unittest.TestCase):
     """UTMOS is the number a variant gets ranked on, so its contract matters."""
 
@@ -202,6 +214,7 @@ class UtmosContractTests(unittest.TestCase):
                       "min-dur guard must default to rejecting short clips")
 
 
+@unittest.skipIf(score_voice is None, _NO_VOICE_DEPS)
 class LeakProbeTests(unittest.TestCase):
     """A guard that cannot fail is not a guard.
 
@@ -252,6 +265,7 @@ class LeakProbeTests(unittest.TestCase):
                              "the old song's lyrics are back in the probe")
 
 
+@unittest.skipIf(score_voice is None, _NO_VOICE_DEPS)
 class StaleReferenceTests(unittest.TestCase):
     """The server builds its prompt once; ref.json can change underneath it.
 
@@ -301,6 +315,9 @@ class StaleReferenceTests(unittest.TestCase):
             f(dict(self.ref, x_vector_only=not self.ref["x_vector_only"])), base)
 
 
+@unittest.skipIf(score_voice is None or not _HAS_REF
+               or not (COSY / "train_voice.bat").is_file(),
+               _NO_VOICE_DEPS + " / local ref.json or train_voice.bat missing")
 class DatasetIntegrityTests(unittest.TestCase):
     """The two artefacts that decide the voice must never disagree."""
 

@@ -45,6 +45,7 @@ unless pip bootstrap fails (optional fallback). Run order:
   python desktop-tauri/scripts/build_sidecar.py
   cargo build --manifest-path desktop-tauri/src-tauri/Cargo.toml   (or tauri build)
 """
+import hashlib
 import os
 import platform
 import shutil
@@ -59,6 +60,9 @@ PBS_TAG = "20261201"
 PBS_ASSET = "cpython-3.12.16+20261201-x86_64-pc-windows-msvc-install_only.tar.gz"
 PBS_URL = ("https://github.com/astral-sh/python-build-standalone/releases/download/"
            f"{PBS_TAG}/cpython-3.12.16%2B{PBS_TAG}-x86_64-pc-windows-msvc-install_only.tar.gz")
+# Official release digest (GitHub API asset digest for PBS_ASSET, tag
+# 20261201): the cached/downloaded tarball must match before extraction.
+PBS_SHA256 = "67d952ecde2c1e0b8d1ccc2912944e44399a7b6d67e5d23184d63c8ae6e8f4fa"
 GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 
 # Extras on top of installer/requirements.txt (that file is NOT edited here):
@@ -90,7 +94,13 @@ def download(url, dest):
 
 
 def extract_python(archive, py_dir, dist):
-    if (py_dir / "python.exe").is_file():
+    # Marker records WHICH tarball the extracted tree came from: without
+    # it, bumping PBS_TAG re-downloads + hash-verifies the new archive
+    # but this early return keeps shipping the previous interpreter.
+    marker = py_dir / ".pbs_sha256"
+    if (py_dir / "python.exe").is_file() \
+            and marker.is_file() \
+            and marker.read_text(encoding="utf-8").strip() == PBS_SHA256:
         print(f"interpreter already extracted: {py_dir}")
         return
     staging = dist / "_extract"
@@ -114,6 +124,7 @@ def extract_python(archive, py_dir, dist):
         shutil.rmtree(staging, ignore_errors=True)
     if not (py_dir / "python.exe").is_file() or not (py_dir / "Lib").is_dir():
         raise SystemExit(f"extracted layout wrong: {py_dir} lacks python.exe/Lib")
+    marker.write_text(PBS_SHA256 + "\n", encoding="utf-8")
 
 
 def install_deps(python_exe, py_dir, requirements):
@@ -280,10 +291,25 @@ def main():
     dist.mkdir(parents=True, exist_ok=True)
     archive = dist / "cache" / PBS_ASSET
     download(PBS_URL, archive)
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if digest != PBS_SHA256:
+        raise SystemExit(f"python-build-standalone tarball sha256 mismatch:\n"
+                         f"  got  {digest}\n  want {PBS_SHA256}\n"
+                         f"  file: {archive} (delete it to re-download)")
     extract_python(archive, py_dir, dist)
     python_exe = py_dir / "python.exe"
 
     install_deps(python_exe, py_dir, requirements)
+    # pip's console-script launchers under Scripts/ embed THIS build
+    # machine's interpreter path (shebangs and exe stubs): dead on the
+    # target machine and a build-path leak in every shipped install.
+    # Nothing in the app runs them (spawns are sys.executable + script
+    # path or -m), so drop the launchers; site-packages stays intact.
+    scripts_dir = py_dir / "Scripts"
+    if scripts_dir.is_dir():
+        for launcher in scripts_dir.iterdir():
+            if launcher.is_file():
+                launcher.unlink()
     copy_sources(repo / "anime_app", app_dst)
 
     binaries.mkdir(parents=True, exist_ok=True)

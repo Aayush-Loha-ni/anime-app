@@ -3,17 +3,21 @@
 # `pip install -r requirements-tts.txt` may resolve the CPU wheel from
 # PyPI instead, which makes voice generation extremely slow.
 -r requirements.txt
-torch>=2.0
-qwen-tts
-soundfile>=0.12
+# Caps tested through torch 2.x / qwen-tts 0.1.1 resolutions (next major, or
+# next minor for 0.x qwen-tts); raise after re-running suites.
+torch>=2.0,<3
+qwen-tts<0.2
+soundfile>=0.12,<1
 # Voice tooling staged by make_installer.ps1 (prep/install are run by
 # anime_app/voice.py; score_voice/verify_voice are manual QA tools):
 # whisper transcription
 # (prep_ref/install_ref/score_voice/pick_ref/rerank), librosa resampling +
 # onnxruntime UTMOS + transformers WavLM SIM + huggingface_hub download
 # (score_voice family). scipy arrives as a librosa dependency.
-openai-whisper
-librosa
-onnxruntime
-transformers
-huggingface_hub
+# Caps tested through librosa 1.0 / transformers 5.x / huggingface_hub 2.x
+# resolutions (next major; whisper versions are dates); raise after re-running suites.
+openai-whisper<20270000
+librosa<2
+onnxruntime<2
+transformers<6
+huggingface_hub<3

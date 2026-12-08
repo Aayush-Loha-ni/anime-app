@@ -73,6 +73,8 @@ watchdog.lock/
 # Manual shell-redirect logs
 *.log
 *.err
+_jobs/*.out
+issues.lock
 
 # OS
 Thumbs.db
@@ -88,13 +90,59 @@ cosy-server/variants33/direct/
 installer/build/
 dist/
 anime_app/hermes-skill/scripts/config.json
+# Config backups + per-machine overrides hold the same secrets class as
+# config.json (setup.py writes config.json.bak-animeapp with full keys;
+# app.config's cascade reads local.config/dev.config; config_loader
+# reads .env / local.yaml / dev.yaml). Never source.
+*.bak-animeapp
+local.config
+dev.config
+.env
+local.yaml
+dev.yaml
 # Dashboard token files (runtime state, never source)
 tokens.json
 tokens.json.lock
 
 # Personal voice data (the author's clone reference; kept local, never committed)
 cosy-server/ref.json
+cosy-server/ref.json.*
+# Voice experiments/outputs: every wav/wavprompt under cosy-server is
+# derived from the personal reference recordings above. None is tracked
+# (git ls-files "*.wav" is empty); without these a blanket `git add`
+# commits the clone source by accident.
+cosy-server/*.wav
+cosy-server/*.wavprompt
+cosy-server/**/*.wav
+cosy-server/**/*.wavprompt
+cosy-server/two_ref_ab/
+cosy-server/mic_sent/
 voice_user/
+# cosy-server root scripts are dev scratch (voice experiments run by
+# hand, several with hard-coded personal recording paths): ignore by
+# default, negate the tracked/shipped ones. Same pattern as _jobs/.
+cosy-server/*.py
+cosy-server/train_voice.bat
+!cosy-server/server.py
+!cosy-server/prep_ref.py
+!cosy-server/install_ref.py
+!cosy-server/score_voice.py
+!cosy-server/verify_voice.py
+!cosy-server/build_hybrid.py
+!cosy-server/compare_refs.py
+!cosy-server/pick_ref.py
+!cosy-server/rerank.py
+!cosy-server/render_hybrid.py
+!cosy-server/voice_diag.py
+
+# _jobs is a dev scratch folder (frame dumps, one-off probes): ignore
+# everything except the tracked staging/training scripts that ship.
+_jobs/*
+!_jobs/stage_character_dataset.py
+!_jobs/stage_dataset_from_stills.py
+!_jobs/stage_style_dataset.py
+!_jobs/train_lora.py
+!_jobs/train_style_lora.py
 
 # Authored novel + dev runtime state (kept local; shipped installs start empty —
 # archived outside the repo, see anime-creator-archive on the dev machine)

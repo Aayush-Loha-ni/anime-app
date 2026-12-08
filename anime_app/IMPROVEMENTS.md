@@ -160,11 +160,11 @@ marked ⚡ and can land on any day, in any order relative to the phases below.**
   when :8000 down); meanwhile an unresolved CRITICAL blocks renders
   (`episode_producer.py:2007-2008`, `pipeline/preflight.py:229-251`) with no
   native clear, and the ledger itself lives in `supervisor.py:37`
-  (`hermes-skill/scripts/supervisor.py`).
+  (`hermes-skill/scripts/render_supervisor.py`).
 - **Fix sketch:** native fallback in anime_app: when the dashboard is down,
   allow resolve/clear against `issues.json` directly using the same
   cross-process lock the ledger already defines
-  (`hermes-skill/scripts/supervisor.py:44-48`), or queue the resolve and
+  (`hermes-skill/scripts/render_supervisor.py:44-48`), or queue the resolve and
   apply it on dashboard recovery. Minimum viable: read-only native view +
   "start dashboard / queue resolve" affordance, so a stale CRITICAL never
   hard-blocks with no in-app recourse.

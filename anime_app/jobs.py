@@ -812,10 +812,24 @@ class JobStore:
         # A worker mid-render is not waited out (that takes hours) -- the
         # join is bounded and the lock releases regardless.
         self._stop.set()
+        # Signal, then kill synchronously: a daemon grace-thread (the
+        # cancel path) would die with this process on shutdown and
+        # orphan the producer, still holding render.lock against the
+        # next launch. _kill_tree is bounded (taskkill /T on Windows).
+        try:
+            self.stop_file.write_text("anime_app shutdown\n", encoding="utf-8")
+        except Exception:
+            pass
         t = getattr(self, "_thread", None)
         if t is not None and t.is_alive() \
                 and t is not threading.current_thread():
             t.join(timeout=5)
+        for proc in list(self._procs.values()):
+            try:
+                if proc.poll() is None:
+                    self._kill_tree(proc)
+            except Exception:
+                pass
         self._release_singleton()
 
     def close(self):

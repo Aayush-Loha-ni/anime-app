@@ -1,8 +1,24 @@
 @echo off
 setlocal DisableDelayedExpansion
-set "PY=C:\Users\aayus\AppData\Local\Programs\Python\Python312\python.exe"
-set "PROJ=C:\Users\aayus\Videos\Anime Series"
-set "LOGDIR=C:\Users\aayus\AppData\Local\Temp\opencode"
+REM ponytail: every path derives from this file's own folder / standard
+REM locations. The old literal C:\Users\<name>\ pins made a fresh clone
+REM unusable (and leaked the dev machine's layout into the repo).
+set "PROJ=%~dp0"
+set "PROJ=%PROJ:~0,-1%"
+if exist "%PROJ%\.venv\Scripts\python.exe" set "PY=%PROJ%\.venv\Scripts\python.exe"
+REM Probe each candidate (install.bat's pattern): `where` alone happily
+REM returns a Microsoft Store stub or a bare py launcher with no Python
+REM behind it, which would fail every launch into the log.
+if defined PY "%PY%" -c "import sys;exit(0 if sys.version_info[0:2]>=(3,11) else 1)" >nul 2>&1 || set "PY="
+if not defined PY for /f "delims=" %%i in ('where py 2^>nul') do if not defined PY set "PY=%%i"
+if defined PY "%PY%" -c "import sys;exit(0 if sys.version_info[0:2]>=(3,11) else 1)" >nul 2>&1 || set "PY="
+if not defined PY for /f "delims=" %%i in ('where python 2^>nul') do if not defined PY set "PY=%%i"
+if defined PY "%PY%" -c "import sys;exit(0 if sys.version_info[0:2]>=(3,11) else 1)" >nul 2>&1 || set "PY="
+if not defined PY (
+  echo [error] no Python found - install 3.11+ or run installer\install.bat first.
+  exit /b 1
+)
+set "LOGDIR=%TEMP%\anime-watchdog"
 REM ponytail: the four ensures used to run ONCE and exit, so a service that
 REM died two minutes later stayed dead until someone re-ran this by hand
 REM (53 "services down" rows in issues.json). Now a hidden --loop keeps
@@ -126,7 +142,7 @@ REM A live render owns the VRAM. Booting Comfy Desktop underneath one is
 REM the exact OOM the rest of this file guards against, so skip here too.
 call :render_live
 if errorlevel 1 exit /b 0
-start "" "C:\Users\aayus\AppData\Local\Programs\Comfy Desktop\Comfy Desktop.exe"
+if exist "%LOCALAPPDATA%\Programs\Comfy Desktop\Comfy Desktop.exe" start "" "%LOCALAPPDATA%\Programs\Comfy Desktop\Comfy Desktop.exe"
 echo [%date% %time%] %TAG%: launch requested >> "%LOGF%"
 exit /b 0
 

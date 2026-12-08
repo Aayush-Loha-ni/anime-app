@@ -9,8 +9,8 @@ Ledger: issues.json at repo root — the dashboard (/api/issues) and any
 future agent read the same file.
 
 Usage:
-  python supervisor.py --once          single check (also callable via check())
-  python supervisor.py --loop [secs]   background monitor, default 120s
+  python render_supervisor.py --once          single check (also callable via check())
+  python render_supervisor.py --loop [secs]   background monitor, default 120s
 """
 import json
 import logging
@@ -31,9 +31,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 import episode_producer as ep
 from json_util import FileLock
 
-logger = logging.getLogger(__name__)
+# Pinned name (not __name__): the module was renamed supervisor ->
+# render_supervisor, but "supervisor" is the established log channel
+# tests and log filters key on.
+logger = logging.getLogger("supervisor")
 
-ROOT = Path(__file__).parent.parent.parent.parent
+ROOT = Path(__file__).parent.parent.parent
 LEDGER = ROOT / "issues.json"
 STALL_S = 20 * 60  # progress older than this + alive render = stalled
 _LEDGER_LOCK = threading.Lock()

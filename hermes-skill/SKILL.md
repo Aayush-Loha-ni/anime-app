@@ -20,11 +20,11 @@ Use for chapter-to-video production, episode rebuilds and scene redo requests.
 
 ## Stack
 
-- llama-server :8080: script/scene generation via OpenAI-compatible `/v1/chat/completions`; GGUF + flags in `scripts/config.json` (`llm_*`) and `~/llama-server/models\` (currently gemma-4-26B-A4B uncensored/heretic IQ4_XS, 8k ctx, q8 KV). `scripts/launch_llm.py` starts it from that same config — use it rather than hand-writing a llama-server command, which is how the watchdog drifted onto a stale model path before.
+- llama-server :8080: script/scene generation via OpenAI-compatible `/v1/chat/completions`; GGUF + flags in `scripts/config.json` (`llm_*`) and `~/llama-server/models\` (currently gemma-4-26B-A4B uncensored/heretic IQ4_XS, q8 KV; llm_ctx in config (32768)). `scripts/launch_llm.py` starts it from that same config — use it rather than hand-writing a llama-server command, which is how the watchdog drifted onto a stale model path before.
 - ComfyUI :8188: Qwen-Image-2.1 stills and character sheets; MiniMax H3 Ref2VA int8 motion, EchoMimic lip-sync.
 - Qwen3-TTS :5003 (`cosy-server/server.py`): the single TTS engine, user-voice zero-shot clone configured by `cosy-server/ref.json`. Needs a reference TRANSCRIPT in that file — an empty `text` aborts startup by design.
 - FFmpeg assembly v2: audio-master-first assembly, stereo audio, music ducking and loudness normalization; QA gates media promotion.
-- Dashboard: `scripts/pipeline_server.py` on :8000. Root `watchdog.bat` checks services; hidden launches append stdout/stderr and watchdog actions to `%TEMP%\opencode\*_watchdog.log`.
+- Dashboard: `scripts/pipeline_server.py` on :8000. Root `watchdog.bat` checks services; hidden launches append stdout/stderr and watchdog actions to `%TEMP%\anime-watchdog\*_watchdog.log`.
 
 ## Commands
 
@@ -36,7 +36,7 @@ python scripts/episode_producer.py 63 70
 python scripts/episode_producer.py 63 --platform youtube
 ```
 
-From the project root, run `watchdog.bat` for service recovery or `Open Dashboard.bat` to open the dashboard. Recovery retries health checks, skips live renders and never kills unverified listeners. `watchdog.bat` cycles every `WD_INTERVAL` seconds (default 60, minimum 5): a bare run starts a minimised `--loop` copy and returns immediately, so the dashboard can be opened straight after. Only one loop ever runs — it takes a lock directory (`watchdog.lock/`) that a second invocation declines, because competing loops would fight over the `:8080` relaunch. Stop it with `taskkill /FI "WINDOWTITLE eq anime-watchdog" /F`; a lock left behind by a killed loop is reclaimed automatically, since liveness is judged by the window itself.
+From the project root, run `watchdog.bat` for service recovery or `Open Dashboard.bat` to open the dashboard. Recovery retries health checks, skips live renders and never kills unverified listeners. `watchdog.bat` cycles every `WD_INTERVAL` seconds (default 60, minimum 5): a bare run starts a minimised `--loop` copy and returns immediately, so the dashboard can be opened straight after. Only one loop ever runs — it takes a lock directory (`watchdog.lock/`) that a second invocation declines, because competing loops would fight over the `:8080` relaunch. Stop it with `taskkill /FI "WINDOWTITLE eq anime-watchdog" /F`; a lock left behind by a killed loop is reclaimed automatically, since liveness is judged by the lock heartbeat age (WD_STALE_S).
 
 ## Configuration and ownership
 

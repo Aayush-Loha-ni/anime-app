@@ -21,6 +21,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pipeline import passage as P  # noqa: E402
 
+import importlib.util
+_HAS_WHISPER = importlib.util.find_spec("whisper") is not None
+needs_whisper = unittest.skipUnless(
+    _HAS_WHISPER, "whisper not installed (TTS stack: install.bat --tts)")
+
 SR = 24000
 
 
@@ -77,6 +82,7 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(ok, "a cut on 0.4 amplitude audio must be rejected")
         self.assertEqual(bad, 0)
 
+    @needs_whisper
     def test_split_refuses_rather_than_clipping_a_word(self):
         a = phrase(0.8)
         b = phrase(0.8, 200)
@@ -137,6 +143,7 @@ class SplitPassageTests(unittest.TestCase):
             sizes = [len(P.read_wav(p)[0]) / SR for p in outs]
         return cuts, sizes
 
+    @needs_whisper
     def test_it_produces_one_file_per_part_with_the_right_durations(self):
         for n in (3, 5, 8):
             cuts, sizes = self._roundtrip(n)
@@ -145,10 +152,12 @@ class SplitPassageTests(unittest.TestCase):
             for s in sizes:
                 self.assertGreater(s, 0.3, "a piece came out as a stub")
 
+    @needs_whisper
     def test_no_piece_is_silence(self):
         _, sizes = self._roundtrip(5)
         self.assertTrue(all(s > 0.5 for s in sizes))
 
+    @needs_whisper
     def test_files_are_valid_16bit_mono(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

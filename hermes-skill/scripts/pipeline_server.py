@@ -41,10 +41,9 @@ except Exception:
     pass
 sys.path.insert(0, str(Path(__file__).parent))
 import episode_producer as ep
-import supervisor as sup
+import render_supervisor as sup
 
-# Pipeline imports
-sys.path.insert(0, str(Path(__file__).parent))
+# Pipeline imports (scripts dir already on sys.path above)
 from pipeline.asset_library import AssetLibrary
 from pipeline.task_manager import TaskManager
 from pipeline.script_reviewer import review_script
@@ -67,7 +66,7 @@ from pipeline.preflight import check_rights, check_director_package
 from pipeline.viral_narration import scene_grip
 from pipeline.novels import get_novel, list_novels, create_novel, DEFAULT_NOVEL_ID
 
-app = FastAPI(title="Sinners World Studio")
+app = FastAPI(title="Anime Creator Studio")
 limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -89,7 +88,21 @@ def _auto_start_services():
     """Start LLM, ComfyUI, TTS in background on dashboard boot."""
     def _bg():
         try:
-            ep.ensure_services(auto_start=True, wait_s=120)
+            # ponytail: the app supervisor respawns a dead dashboard
+            # mid-render; booting services here would relaunch the
+            # llama/TTS the producer evicted for VRAM. Same fence as
+            # _supervisor_loop below (fix=False) -- and re-checked
+            # between wait chunks, since a render can start while the
+            # first ensure_services call is still waiting (120s total).
+            deadline = time.time() + 120
+            while time.time() < deadline:
+                if ep.render_alive():
+                    return
+                remaining = max(1, int(deadline - time.time()))
+                ok, _ = ep.ensure_services(auto_start=True,
+                                           wait_s=min(20, remaining))
+                if ok:
+                    return
         except Exception:
             pass
     threading.Thread(target=_bg, daemon=True).start()
@@ -103,7 +116,7 @@ def _supervisor_loop():
     while True:
         try:
             time.sleep(120)
-            # fix=False here: the watchdog / `supervisor.py --loop` owns
+            # fix=False here: the watchdog / `render_supervisor.py --loop` owns
             # recovery. This loop only keeps the ledger honest, and a stray
             # `import pipeline_server` (uvicorn, IDE indexer, a test) must
             # never be able to launch Comfy Desktop into a live render.

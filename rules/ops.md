@@ -29,7 +29,7 @@ of refusing with "press Start first".
 
 ## Services & power (learned the hard way)
 
-  Watchdog guards ONE TTS (:5003 CosyVoice), dashboard :8000,
+  Watchdog guards ONE TTS (:5003 Qwen3-TTS), dashboard :8000,
   Comfy :8188, LLM :8080. All four UP before any render.
   `watchdog.bat` now CYCLES every `WD_INTERVAL` s (default 60, min 5)
   instead of running once and exiting (2026-09-29) — a bare run spawns a

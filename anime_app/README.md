@@ -56,7 +56,7 @@ python hermes-skill/scripts/episode_producer.py <chapter> --novel <id> --platfor
 | `GET /api/novels/{id}/chapters/{ch}/scenes` | Storyboard: per-scene line/shot/mood + still/clip/voice status |
 | `GET /api/novels/{id}/media/images/{file}` | A scene still (path-safe, images only) |
 | `POST /api/scenes/redo` `{novel, chapter, scene}` | Redo one scene via the dashboard (:8000) |
-| `POST /api/jobs` `{novel, chapter, end_chapter?, quality?}` | 202 → `{job_id, job_ids, poll_after_sec}`; `end_chapter` queues a batch (max 25) |
+| `POST /api/jobs` `{novel, chapter, end_chapter?, quality?}` | 202 → `{job_id, job_ids, poll_after_sec}`; `end_chapter` queues a batch (max 200) |
 | `GET /api/jobs`, `GET /api/jobs/{id}` | Job list / status, stage, progress, log tail |
 | `POST /api/jobs/{id}/cancel` | Graceful stop via `stop.requested` |
 | `GET /api/jobs/{id}/video` | Stream the rendered episode |

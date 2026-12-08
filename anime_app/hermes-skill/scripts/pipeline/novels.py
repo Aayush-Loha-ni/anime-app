@@ -147,10 +147,15 @@ def _legacy_novel(root: Path | None = None) -> Novel:
     title = DEFAULT_NOVEL_TITLE
     art: dict = {}
     # The legacy novel now lives at novels/Sinner's World/ when that folder
-    # exists: same id and art direction as ever, resolved against its own
-    # folder instead of the project root.
+    # holds any novel material: same id and art direction as ever, resolved
+    # against its own folder instead of the project root. Any marker (not
+    # just characters.json) keeps the id stable from the first chapter drop
+    # onward, instead of flipping sinners_world_2 -> sinners_world later.
     loc = base / "novels" / "Sinner's World"
-    relocated = (loc / "characters" / "characters.json").exists()
+    chapters = loc / "chapters"
+    relocated = ((loc / "characters" / "characters.json").exists()
+                 or (loc / "novel.json").exists()
+                 or any(chapters.glob("*.txt")) or any(chapters.glob("*.md")))
     root = loc if relocated else base
     for bible in (root / "series_bible.json", base / "series_bible.json"):
         try:
@@ -210,17 +215,40 @@ def _load_novel_json(path: Path) -> tuple[str, dict, dict]:
     return title, art, cfg
 
 
+def _legacy_has_content(legacy: Novel, base: Path) -> bool:
+    """True when the project root actually holds legacy-novel material.
+
+    A shipped install starts with empty chapters/characters folders and
+    no bible: without this check every new user gets a phantom
+    "Sinner's World" novel (the dev machine's book) in their library.
+    get_novel(None) still resolves to the legacy object for renders that
+    pass no novel id -- only the listing is gated."""
+    if legacy.relocated:
+        return True
+    if (base / "series_bible.json").is_file():
+        return True
+    if (legacy.root / "characters" / "characters.json").is_file():
+        return True
+    return bool(legacy.chapter_files())
+
+
 def list_novels(root: Path | str | None = None) -> list[Novel]:
-    """Every novel whose folder exists on disk: legacy first, then indexed
-    novels/<slug> folders, then any other real novel folders under novels/
-    (renamed/manual folders the index doesn't know about yet). Index entries
-    whose folder is gone are ghosts and are skipped — the folder on disk is
-    the source of truth, the index is not rewritten by listing."""
+    """Every novel whose folder exists on disk: legacy first (only when
+    the root holds legacy material -- see _legacy_has_content), then
+    indexed novels/<slug> folders, then any other real novel folders
+    under novels/ (renamed/manual folders the index doesn't know about
+    yet). Index entries whose folder is gone are ghosts and are
+    skipped — the folder on disk is the source of truth, the index is
+    not rewritten by listing."""
     base = Path(root) if root is not None else project_root()
     legacy = _legacy_novel(base)
-    out = [legacy]
+    out = [legacy] if _legacy_has_content(legacy, base) else []
     seen_ids = {legacy.id}
-    seen_roots = {legacy.root.resolve()}
+    # The relocated folder is legacy's own ground even before it holds a
+    # marker file (empty chapters/ only): without this, folder discovery
+    # registers it as sinners_world_2 until the first chapter lands.
+    seen_roots = {legacy.root.resolve(),
+                  (base / "novels" / "Sinner's World").resolve()}
     for entry in load_index(base):
         nid = str(entry.get("id") or "").strip()
         if not nid or nid in seen_ids:
@@ -263,8 +291,12 @@ def list_novels(root: Path | str | None = None) -> list[Novel]:
 
 def get_novel(novel_id: str | None = None,
               root: Path | str | None = None) -> Novel | None:
-    """Resolve a novel id. None/"" -> the legacy novel. Unknown -> None."""
-    if novel_id in (None, ""):
+    """Resolve a novel id. None/"" -> the legacy novel. Unknown -> None.
+
+    The legacy id resolves even when list_novels hides it (empty root):
+    listing is display, resolution is identity -- a caller naming
+    sinners_world gets the root-layout novel, not a 404."""
+    if novel_id in (None, "", DEFAULT_NOVEL_ID):
         return _legacy_novel(root)
     for novel in list_novels(root):
         if novel.id == novel_id:

@@ -12,7 +12,10 @@ import unittest.mock
 from pathlib import Path
 
 import numpy as np
-import soundfile as sf
+try:
+    import soundfile as sf
+except ImportError:  # TTS-stack dep: fresh clones / CI install only base reqs
+    sf = None
 
 import episode_producer as ep
 
@@ -120,6 +123,10 @@ class AtempoBehaviourTests(unittest.TestCase):
 class VariableGapTests(unittest.TestCase):
     """_concat_wavs is shared with the lip-sync and assembly paths, so the
     variable-gap behaviour needs pinning rather than just a signature check."""
+
+    def setUp(self):
+        if sf is None:
+            self.skipTest("soundfile not installed (TTS stack: install.bat --tts)")
 
     def _seg(self, tmp, name, seconds):
         p = Path(tmp) / name

@@ -2,15 +2,17 @@
 # The producer runs under the same venv python (jobs spawn sys.executable),
 # so its imports live here too: requests/numpy/Pillow/PyYAML, plus slowapi
 # for the bundled :8000 dashboard.
-fastapi>=0.110
-uvicorn>=0.29
-httpx>=0.27
-pydantic>=2
-requests>=2.31
-numpy>=1.26
-Pillow>=10
-PyYAML>=6
-slowapi>=0.1.9
+# Caps tested through fastapi 0.165 / httpx 0.28 / pydantic 2.13 / numpy 2.5
+# resolutions; raise after re-running suites in a fresh venv.
+fastapi>=0.110,<0.200
+uvicorn>=0.29,<1
+httpx>=0.27,<1
+pydantic>=2,<3
+requests>=2.31,<3
+numpy>=1.26,<3
+Pillow>=10,<14
+PyYAML>=6,<7
+slowapi>=0.1.9,<0.2
 # The bundled :8000 dashboard (pipeline_server.py) mounts its NiceGUI studio
 # UI at /v3 in __main__; without this the dashboard API serves but the
 # studio UI does not. The app iframes it, so it is part of the product.
@@ -18,14 +20,16 @@ slowapi>=0.1.9
 # could break the mount silently (the dashboard only prints a warning).
 nicegui>=3,<4
 # MCP server (anime_app/mcp_server.py, stdio transport for agents).
-mcp>=1.0
+# Caps tested through mcp 2.3 resolution; raise after re-running suites.
+mcp>=1.0,<3
 # Desktop window (anime_app/desktop.py; system WebView2/WKWebView/WebKitGTK).
 pywebview>=4,<7
 # Producer runtime imports that used to leak in from the dev machine / TTS
 # stack only (fresh installs silently lost clip grading, Qwen LoRAs, and the
 # preflight RAM check): cv2 grading + face detect, safetensors LoRA headers,
 # psutil RAM probe, python-dotenv .env loading (config_loader).
-opencv-python-headless>=4.8
-safetensors>=0.4
-psutil>=5.9
-python-dotenv>=1.0
+# Caps tested through opencv 5.1 resolution; raise after re-running suites.
+opencv-python-headless>=4.8,<6
+safetensors>=0.4,<1
+psutil>=5.9,<8
+python-dotenv>=1.0,<2

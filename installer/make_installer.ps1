@@ -209,7 +209,12 @@ foreach ($p in @($cfg.PSObject.Properties)) {
         $cfg.PSObject.Properties.Remove($p.Name)
     }
 }
-if ($cfg.publish) { $cfg.publish.enabled = $false }
+if ($cfg.publish) {
+    $cfg.publish.enabled = $false
+    # enabled=false alone still ships a live nested URL (instagram.video_url
+    # points at the build machine's last render) -- blank it too.
+    if ($cfg.publish.instagram) { $cfg.publish.instagram.video_url = "" }
+}
 Write-Utf8NoBom (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json') `
     ($cfg | ConvertTo-Json -Depth 12)
 

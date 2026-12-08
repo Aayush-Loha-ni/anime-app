@@ -9,6 +9,32 @@ Usage:
   python episode_producer.py 63 70
   python episode_producer.py --chapter 63 --platform youtube
   python episode_producer.py --check
+
+Module map (section headers in file order; search the symbol, not lines):
+  Configuration      load_config() defaults + config.json merge
+  Novels             _novel_context swap, per-novel path binding
+  Studio Rules       rules/*.md loading + adherence (RULES)
+  HTTP Helpers       http_post_json (http_get/ComfyUIError: pipeline/httpio.py)
+  Logging + Progress log()/set_progress(), progress_live.json ownership
+  Service Checks     ensure_services/ensure_llm/ensure_comfyui, FAILURE_MODES
+  Character Bible    load_character_bible(), character/props prompts
+  Platform Presets   youtube/tiktok/reels sizing + suffixes
+  Script Writer      LLM scene breakdown (director prompt, schemas)
+  Image Generator    ComfyUI stills + character sheets
+  Character card     training-image maker (not a render input)
+  ComfyUI Paths      recorded-launch recall for the H3 backend
+  Video Generator    MiniMax H3 clips (workflows, continuity relay)
+  Clip Grader        face/sharpness/drift QA per clip
+  TTS Engine         Qwen3-TTS clone calls (:5003)
+  Passage synthesis  multi-sentence single-call voicing
+  Hook Generator     opening-hook scoring
+  Subtitles          ASS captions (kinetic captions stay off by default)
+  Video Assembler    ffmpeg assembly v2 (audio-master, ducking, loudnorm)
+  Assembler w/Hooks  legacy v1 header (removed; kept as a marker)
+  Main Pipeline      produce_episode()/_produce_inner phase gates 0..N
+  VLM Judge          vision-profile clip judging
+  Quality Rater      evolve_quality() rating + auto-tune ledger
+  CLI                main(): --check, chapter ranges, redo modes
 """
 
 import argparse
@@ -37,6 +63,10 @@ from pathlib import Path
 from json_util import loads_json, dump_json_atomic, load_json_file
 from reference_selector import ReferenceImageSelector
 from best_image_selector import BestImageSelector
+# HTTP seam (pipeline/httpio.py): imported into this namespace on purpose --
+# ep.http_get / ep.ComfyUIError stay the patch + call surface for the whole
+# producer and its tests. New code imports pipeline.httpio directly.
+from pipeline.httpio import http_get, ComfyUIError  # noqa: F401
 
 # Pipeline upgrade modules
 # ponytail: only what is actually called. comfy_patch (426 lines) and
@@ -96,13 +126,16 @@ def load_config():
         "llm_vision_enabled": True,
         "comfyui_url": "http://localhost:8188",
         "tts_url": "http://localhost:5003",
-        "output_dir": str(ROOT / "novels" / "Sinner's World" / "videos"),
-        "chapters_dir": str(ROOT / "novels" / "Sinner's World" / "chapters"),
-        "images_dir": str(ROOT / "novels" / "Sinner's World" / "images"),
-        "scenes_dir": str(ROOT / "novels" / "Sinner's World" / "scenes"),
-        "characters_file": str(ROOT / "novels" / "Sinner's World" / "characters" / "characters.json"),
-        "music_dir": str(ROOT / "novels" / "Sinner's World" / "music"),
-        "sfx_dir": str(ROOT / "novels" / "Sinner's World" / "sfx"),
+        # Root-layout defaults (the shipped template's layout). config.json
+        # overrides every one of these on any real install; the dev tree's
+        # tracked config points them at novels/Sinner's World/ instead.
+        "output_dir": str(ROOT / "videos"),
+        "chapters_dir": str(ROOT / "chapters"),
+        "images_dir": str(ROOT / "images"),
+        "scenes_dir": str(ROOT / "scenes"),
+        "characters_file": str(ROOT / "characters" / "characters.json"),
+        "music_dir": str(ROOT / "music"),
+        "sfx_dir": str(ROOT / "sfx"),
         "hook_enabled": False,
         "ffmpeg": "ffmpeg",
         "width": 1920,
@@ -1358,31 +1391,9 @@ def _comfy_output_filename(entry):
 
 
 # --- HTTP Helpers --------------------------------------------------
-def http_get(url, timeout=30, headers=None):
-    last = None
-    for attempt in range(3):
-        try:
-            req = urllib.request.Request(url, headers=headers or {})
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            return loads_json(resp.read().decode("utf-8"))
-        # http.client.IncompleteRead is NOT an OSError, so a body truncated in
-        # transit used to escape all three attempts -- most likely on the
-        # multi-MB /object_info GET. CPython closes resp at return, so only
-        # the retry tuple was worth changing here.
-        except (ConnectionResetError, urllib.error.URLError, TimeoutError,
-                OSError, http.client.HTTPException) as e:
-            last = e
-            if attempt < 2:
-                time.sleep(5)
-    raise last
-
-
-class ComfyUIError(Exception):
-    """ComfyUI /prompt rejection with server-side validation details."""
-    def __init__(self, code, body):
-        self.code = code
-        self.body = body
-        super().__init__(f"ComfyUI HTTP {code}: {body[:800]}")
+# http_get + ComfyUIError moved verbatim to pipeline/httpio.py (imported
+# at the top of this module). http_post_json stays here: it logs via
+# log() and raises ComfyUIError.
 
 
 def http_post_json(url, payload, timeout=60, headers=None):
@@ -1638,7 +1649,10 @@ def _read_progress():
 
 
 def log(msg, indent=0):
-    print("  " * indent + msg)
+    # flush: under jobs.py the producer's stdout is a pipe, so without
+    # this the live log stays empty for minutes (block-buffered until
+    # ~8KB or exit) while ensure_services waits out its deadlines.
+    print("  " * indent + msg, flush=True)
     if not _owns_progress():
         return
     try:
@@ -1796,6 +1810,11 @@ def _llm_server_pids():
 
 def ensure_services(auto_start=True, wait_s=180):
     """Check services, auto-start missing ones, re-check. Returns (ok, status)."""
+    if auto_start:
+        # Entry line for the long paths (CLI main, dashboard boot): the
+        # probe + deadline loop below can take minutes with services
+        # down; without this the first visible log is the launch FAILs.
+        log("Checking services (llm / comfyui / tts)...")
     # ponytail: 2s cache avoids hammering 3x 5s-blocking HTTP calls on
     # repeated dashboard polls / supervisor checks. Cache is module-level
     # so pipeline_server.py async checks and supervisor sync checks share it.
@@ -1876,9 +1895,17 @@ def ensure_services(auto_start=True, wait_s=180):
     deadline = time.time() + wait_s
     while time.time() < deadline:
         time.sleep(10)
+        # ponytail: this loop used to wait out the full deadline deaf --
+        # no log line (looked hung on a fresh install with services
+        # down) and no should_stop() poll (cancel did nothing visible).
+        if should_stop():
+            log("Stop requested while waiting for services -- giving up.")
+            break
         status = _check()
         if all(status.values()):
             break
+        log(f"Waiting for services... {max(0, int(deadline - time.time()))}s left "
+            f"(llm={status['llm']} comfyui={status['comfyui']} tts={status['tts']})")
     for k, v in status.items():
         log(f"[{'OK' if v else 'FAIL'}] {k}")
     missing = [k for k, v in status.items() if not v]
@@ -2034,7 +2061,7 @@ def _preflight_inner(chapter_num):
         _led = []
     if _led:
         try:
-            from supervisor import parse_ts
+            from render_supervisor import parse_ts
         except Exception:
             parse_ts = None
         now = time.time()
@@ -9332,6 +9359,10 @@ def _produce_episode_body(chapter_num, preserve=False, redo_scene_num=None, *,
             _keep_awake_on()
             (ROOT / "render_chapter").write_text(json.dumps(
                 {"novel": current_novel_id(), "chapter": chapter_num}))
+            # Before the probe: the ops gate can sit on dead-service
+            # probes + the auto-start deadline loop for minutes on a
+            # machine whose services are down (fresh install).
+            log("Checking services (llm / comfyui / tts)...")
             require_phase("ops", [("services up", ensure_services(auto_start=prepare_services)[0])])
             if should_stop():
                 return None
@@ -10886,7 +10917,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             import traceback
             log("  " + traceback.format_exc().replace("\n", "\n  ")[:600], 2)
             try:
-                from supervisor import record as _rec
+                from render_supervisor import record as _rec
                 _rec("warn", "rating failed (quality_log stale)",
                      f"{type(e).__name__}: {str(e)[:120]}", resolved=False)
             except Exception:
@@ -11067,7 +11098,7 @@ def note_visual_review():
         return False
     log("  [WARN] VLM down — stills ship on prompt head-lock only, no visual review", 1)
     try:
-        from supervisor import record as _rec
+        from render_supervisor import record as _rec
         _rec("warn", "visual review skipped (VLM down)",
              "prompt head-lock only; re-render stills when VLM is up", resolved=False)
     except Exception:

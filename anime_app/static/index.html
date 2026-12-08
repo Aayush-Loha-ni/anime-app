@@ -395,6 +395,7 @@
     <section class="panel render-card">
       <h2>Render</h2>
       <button id="generate" class="primary">Generate episode</button>
+      <button id="next-render" class="hidden" style="width:100%;margin-top:8px">Render next chapter</button>
       <button id="resume" class="hidden" style="width:100%;margin-top:8px">Resume interrupted render</button>
       <button id="cancel" class="hidden" style="width:100%;margin-top:8px">Stop rendering</button>
       <div id="job-line" class="dim" aria-live="polite">No job yet — pick a novel and chapter, then Generate.</div>
@@ -907,12 +908,42 @@ async function refreshHealth() {
     if (h.quality && !qualityTouched) { $("quality").value = h.quality; syncSegs(); }
   } catch (e) { document.querySelectorAll(".svc").forEach(el => { el.title = "status unknown — app server unreachable"; }); }
 }
+// Render-progress ordering (UI only): novels sorted by their latest
+// finished episode (newest first, unrendered novels last in API order),
+// chapter selects preselect the next unrendered chapter. Data comes
+// from /api/outputs (mtime + chapter per finished episode).
+// shortcut: /api/outputs is capped at 100 rows server-side, so in a
+// library with >100 episodes the oldest chapters can read as
+// unrendered; upgrade = per-novel outputs query.
+let lastOutputs = [];
+function sortedNovels() {
+  const last = new Map();
+  for (const o of lastOutputs) if (o.mtime > (last.get(o.novel) || 0)) last.set(o.novel, o.mtime);
+  return [...novels].sort((a, b) => (last.get(b.id) || 0) - (last.get(a.id) || 0));
+}
+function renderNovelOptions(preferId) {
+  const list = sortedNovels();
+  $("novel").innerHTML = list.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
+  const chosen = preferId && list.some(n => n.id === preferId) ? preferId : (list[0]?.id || "");
+  if (chosen) $("novel").value = chosen;
+  return chosen;
+}
+function nextUnrenderedChapter(novelId) {
+  const n = novels.find(x => x.id === novelId);
+  if (!n || !n.chapters.length) return null;
+  const done = new Set(lastOutputs.filter(o => o.novel === novelId).map(o => o.chapter));
+  const rest = n.chapters.filter(c => !done.has(c));
+  return rest.length ? Math.min(...rest) : null;
+}
 function fillChapters(novelId) {
   const n = novels.find(x => x.id === novelId); const sel = $("chapter");
   sel.innerHTML = "";
   (n ? n.chapters : []).forEach(c => {
     const o = document.createElement("option"); o.value = c; o.textContent = "Chapter " + c; sel.appendChild(o);
   });
+  const nx = nextUnrenderedChapter(novelId);
+  if (nx !== null) sel.value = String(nx);
+  $("next-render")?.classList.add("hidden");  // any repopulate stales the offer; completion re-shows it
   if (!n || !n.chapters.length) sel.innerHTML = '<option value="">(no chapters found)</option>';
   $("novel-style").textContent = n && n.style ? ("look: " + n.style) : "";
   $("generate").disabled = !sel.value ||
@@ -1098,9 +1129,11 @@ async function refreshJobs() {
 async function refreshOutputs() {
   try {
     const outs = await (await fetch("/api/outputs")).json();
+    lastOutputs = outs;
     const sig = JSON.stringify(outs.map(o => [o.novel, o.file, o.platform, o.size, o.mtime]));
     if (sig === outputsSig) return;  // unchanged: don't rebuild cards (keeps video posters/focus alive)
     outputsSig = sig;
+    renderNovelOptions($("novel").value || undefined);  // a new render re-sorts the picker
     const tallPs = ["tiktok", "vertical", "reels", "shorts"];
     const fillCreate = (o, plat) => {
       $("novel").value = o.novel; fillChapters(o.novel);
@@ -1188,6 +1221,26 @@ function showJob(j) {
   updateStudioProgress(j);
   return busy;
 }
+// After a render completes: preselect that novel's next unrendered
+// chapter and offer one-click Render Next. fillChapters hides the
+// button; this shows it again with the fresh offer.
+function offerNextChapter(j) {
+  const nx = nextUnrenderedChapter(j.novel);
+  if (nx === null) return;
+  $("novel").value = j.novel; fillChapters(j.novel);
+  $("chapter").value = String(nx);
+  const btn = $("next-render");
+  btn.textContent = `Render next: chapter ${nx}`;
+  btn.dataset.novel = j.novel; btn.dataset.chapter = String(nx);
+  btn.classList.remove("hidden");
+}
+$("next-render").onclick = () => {
+  const btn = $("next-render");
+  $("novel").value = btn.dataset.novel; fillChapters(btn.dataset.novel);
+  $("chapter").value = btn.dataset.chapter;
+  btn.classList.add("hidden");
+  $("generate").click();
+};
 function watchJob(id, note) {
   watchId = id; batchNote = note || "";
   document.querySelectorAll("#jobs tr").forEach(tr => {
@@ -1207,7 +1260,8 @@ function watchJob(id, note) {
         clearInterval(pollTimer);
         if (j.status === "completed") toast("Episode ready — chapter " + j.chapter + " rendered.", "ok");
         else if (j.status === "failed") toast("Render failed: " + (j.error || "see log"), "err");
-        refreshJobs(); refreshOutputs(); refreshStoryboard();
+        refreshJobs(); refreshStoryboard();
+        refreshOutputs().then(() => { if (j.status === "completed" && !batchNote) offerNextChapter(j); });
       }
     } catch (e) {}
   };
@@ -1242,6 +1296,7 @@ async function refreshCosts(j) {
   } catch (e) {}
 }
 $("generate").onclick = async () => {
+  $("next-render")?.classList.add("hidden");
   $("job-error").textContent = "";
   if (!$("novel").value || !$("chapter").value) {
     $("job-error").textContent = "Pick a novel with chapters first.";
@@ -1328,8 +1383,7 @@ $("new-novel-btn").onclick = async () => {
     $("novel-msg").textContent = `Created "${data.title}" — approve its rights in the Studio tab (Readiness) before rendering.`;
     $("new-novel-title").value = "";
     novels = await (await fetch("/api/novels")).json();
-    $("novel").innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
-    $("novel").value = data.id; fillChapters(data.id);
+    renderNovelOptions(data.id); fillChapters(data.id);
   } catch (e) { $("novel-msg").textContent = e.message; }
   finally { $("new-novel-btn").disabled = false; }
 };
@@ -1387,8 +1441,8 @@ $("delete-novel-btn").onclick = async () => {
     msg.textContent = `Deleted “${title}”.`;
     toast(`Deleted “${title}”.`, "ok");
     novels = await (await fetch("/api/novels")).json();
-    sel.innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
-    if (novels.length) { sel.value = novels[0].id; fillChapters(novels[0].id); }
+    const chosen = renderNovelOptions();
+    if (chosen) fillChapters(chosen);
     else { fillChapters(""); msg.textContent = "No novels left — create one above."; }
   } catch (e) { msg.textContent = e.message; toast("Delete failed: " + e.message, "err"); }
   finally { btn.disabled = false; }
@@ -2065,7 +2119,7 @@ $("preview-btn").onclick = async () => {
   finally { $("preview-btn").disabled = false; }
 };
 $("novel").onchange = e => fillChapters(e.target.value);
-$("chapter").onchange = () => { resetReadiness(); refreshStoryboard(); };
+$("chapter").onchange = () => { $("next-render")?.classList.add("hidden"); resetReadiness(); refreshStoryboard(); };
 $("sb-refresh").onclick = () => refreshStoryboard();
 
 // Connect-models wizard (installed copies): detect -> apply -> start.
@@ -2406,8 +2460,8 @@ async function pollDownloads() {
   refreshHealth(); setInterval(() => { if (document.hidden) return; refreshHealth(); }, 30000);
   try {
     novels = await (await fetch("/api/novels")).json();
-    $("novel").innerHTML = novels.map(n => `<option value="${esc(n.id)}">${esc(n.title)}</option>`).join("");
-    if (novels.length) fillChapters(novels[0].id);
+    await refreshOutputs();  // loads lastOutputs first, then sorts + preselects last-rendered novel
+    if (novels.length) fillChapters($("novel").value || novels[0].id);
   } catch (e) {}
   fillPresets();
   setupDetect();
@@ -2415,7 +2469,7 @@ async function pollDownloads() {
   loadDownloads();
   checkForUpdate();
   const jobs = await refreshJobs();
-  refreshOutputs(); setInterval(() => { if (document.hidden) return; refreshJobs(); }, 15000);
+  setInterval(() => { if (document.hidden) return; refreshJobs(); }, 15000);
   const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
   if (active) watchJob(active.id);  // resume showing a render already in progress
 })();

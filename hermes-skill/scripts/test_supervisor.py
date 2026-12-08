@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for supervisor.py — the ledger that BLOCKS renders.
+"""Tests for render_supervisor.py — the ledger that BLOCKS renders.
 
 The ledger is the highest-leverage piece of state in the project: ep.preflight
 refuses to render while any unresolved critical is newer than its 7-day triage
@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import supervisor as sup
+import render_supervisor as sup
 
 
 class SupervisorLedgerTests(unittest.TestCase):

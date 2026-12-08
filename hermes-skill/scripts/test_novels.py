@@ -23,11 +23,47 @@ class NovelRegistryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_legacy_novel_is_always_listed_first(self):
+    def test_legacy_novel_is_listed_first_when_root_has_content(self):
+        (self.root / "chapters").mkdir(parents=True)
+        (self.root / "chapters" / "Chapter_1.txt").write_text("x", encoding="utf-8")
         novels = list_novels(self.root)
         self.assertEqual(novels[0].id, DEFAULT_NOVEL_ID)
         self.assertTrue(novels[0].legacy)
         self.assertEqual(novels[0].root, self.root)
+
+    def test_empty_root_lists_no_phantom_legacy_novel(self):
+        # A shipped install starts empty: no dev book may appear.
+        self.assertEqual(list_novels(self.root), [])
+
+    def test_empty_relocated_chapters_dir_is_not_a_phantom_novel(self):
+        # Even an EMPTY chapters/ under the legacy folder must not be
+        # discovered as sinners_world_2 (it becomes sinners_world at the
+        # first chapter drop -- the folder is legacy ground, seen_roots).
+        folder = self.root / "novels" / "Sinner's World" / "chapters"
+        folder.mkdir(parents=True)
+        self.assertEqual(list_novels(self.root), [])
+        (folder / "Chapter_1.txt").write_text("x", encoding="utf-8")
+        novels = list_novels(self.root)
+        self.assertEqual([n.id for n in novels], [DEFAULT_NOVEL_ID])
+        self.assertEqual(novels[0].root, folder.parent)
+
+    def test_relocated_legacy_folder_is_stable_before_characters_exist(self):
+        # A chapters-only novels/Sinner's World/ is the relocated legacy
+        # novel (id sinners_world), not a discovered sinners_world_2 --
+        # otherwise its id flips the moment characters.json appears.
+        folder = self.root / "novels" / "Sinner's World"
+        (folder / "chapters").mkdir(parents=True)
+        (folder / "chapters" / "Chapter_1.txt").write_text("x", encoding="utf-8")
+        novels = list_novels(self.root)
+        self.assertEqual([n.id for n in novels], [DEFAULT_NOVEL_ID])
+        self.assertEqual(novels[0].root, folder)
+        self.assertTrue(novels[0].legacy)
+        (folder / "characters").mkdir(parents=True)
+        (folder / "characters" / "characters.json").write_text("{}", encoding="utf-8")
+        novels = list_novels(self.root)
+        self.assertEqual([n.id for n in novels], [DEFAULT_NOVEL_ID])
+        self.assertEqual(novels[0].root, folder)
+        self.assertTrue(novels[0].legacy)
 
     def test_create_novel_makes_the_folder_tree_and_registers_it(self):
         novel = create_novel("My Novel", root=self.root)
@@ -37,8 +73,7 @@ class NovelRegistryTests(unittest.TestCase):
         self.assertTrue((novel.root / "novel.json").is_file())
         self.assertTrue((novel.root / "characters" / "characters.json").is_file())
         self.assertTrue((novel.root / "rights_manifest.json").is_file())
-        self.assertEqual([n.id for n in list_novels(self.root)],
-                         [DEFAULT_NOVEL_ID, novel.id])
+        self.assertEqual([n.id for n in list_novels(self.root)], [novel.id])
         self.assertEqual(get_novel(novel.id, root=self.root).title, "My Novel")
 
     def test_two_novels_may_both_ship_chapter_one(self):
@@ -68,12 +103,12 @@ class NovelRegistryTests(unittest.TestCase):
         (self.root / "novels").mkdir()
         (self.root / "novels" / "index.json").write_text("{ not json",
                                                           encoding="utf-8")
-        self.assertEqual([n.id for n in list_novels(self.root)], [DEFAULT_NOVEL_ID])
+        self.assertEqual([n.id for n in list_novels(self.root)], [])
 
 
     def test_index_entry_whose_folder_is_gone_is_skipped(self):
         save_index([{"id": "ghost", "title": "Ghost", "path": "novels/ghost"}], root=self.root)
-        self.assertEqual([n.id for n in list_novels(self.root)], [DEFAULT_NOVEL_ID])
+        self.assertEqual([n.id for n in list_novels(self.root)], [])
         self.assertIsNone(get_novel("ghost", root=self.root))
 
     def test_folder_missing_from_index_is_discovered(self):
@@ -86,8 +121,8 @@ class NovelRegistryTests(unittest.TestCase):
             '{"id": "whatever", "title": "LOTM", "art_direction": {}, "config": {}}',
             encoding="utf-8")
         novels = list_novels(self.root)
-        self.assertEqual([n.id for n in novels], [DEFAULT_NOVEL_ID, "lord_of_mysteries"])
-        self.assertEqual(novels[1].title, "LOTM")
+        self.assertEqual([n.id for n in novels], ["lord_of_mysteries"])
+        self.assertEqual(novels[0].title, "LOTM")
         self.assertEqual(get_novel("lord_of_mysteries", root=self.root).root, folder)
 
     def test_discovered_folder_without_novel_json_uses_folder_name(self):
@@ -102,7 +137,7 @@ class NovelRegistryTests(unittest.TestCase):
         (self.root / "novels" / "afile").write_text("x", encoding="utf-8")
         save_index([{"id": "afile", "title": "A File", "path": "novels/afile"}],
                    root=self.root)
-        self.assertEqual([n.id for n in list_novels(self.root)], [DEFAULT_NOVEL_ID])
+        self.assertEqual([n.id for n in list_novels(self.root)], [])
         self.assertIsNone(get_novel("afile", root=self.root))
 
     def test_discovery_skips_folders_that_are_not_novels(self):
@@ -113,12 +148,11 @@ class NovelRegistryTests(unittest.TestCase):
         (self.root / "novels" / "filechapters").mkdir(parents=True, exist_ok=True)
         (self.root / "novels" / "filechapters" / "chapters").write_text(
             "x", encoding="utf-8")
-        self.assertEqual([n.id for n in list_novels(self.root)], [DEFAULT_NOVEL_ID])
+        self.assertEqual([n.id for n in list_novels(self.root)], [])
 
     def test_indexed_folder_is_not_discovered_twice(self):
         novel = create_novel("Alpha", root=self.root)
-        self.assertEqual([n.id for n in list_novels(self.root)],
-                         [DEFAULT_NOVEL_ID, novel.id])
+        self.assertEqual([n.id for n in list_novels(self.root)], [novel.id])
 
 
 class ProducerNovelContextTests(unittest.TestCase):

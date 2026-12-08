@@ -26,6 +26,10 @@ same contract, sized for the app:
         comfy cooldown instead of a second spawn.
   * healthy ticks clear the unhealthy clock.
 
+On dev machines also running watchdog.bat, a fresh watchdog.lock
+heartbeat makes this supervisor stand down and let the bat loop own
+recovery (the shipped installer stages no watchdog.bat).
+
 Disable with ANIME_APP_SUPERVISOR=0; interval via
 ANIME_APP_SUPERVISOR_INTERVAL (seconds, default 60, min 5).
 """
@@ -47,6 +51,9 @@ HEALTH_KEY = {"llama": "llm", "tts": "tts", "comfyui": "comfyui",
               "dashboard": "dashboard"}
 COOLDOWNS = {"llama": 300, "comfyui": 300, "tts": 180, "dashboard": 120}
 ZOMBIE_AFTER_S = 180
+# watchdog.bat's WD_STALE_S default (WD_INTERVAL=60 -> 60*4+60): a
+# watchdog.lock heartbeat younger than this means the bat loop is alive.
+WATCHDOG_STALE_S = 300
 
 
 def port_open(port, host="127.0.0.1", timeout=1.0):
@@ -268,8 +275,31 @@ class Supervisor:
     def enabled(self):
         return os.environ.get("ANIME_APP_SUPERVISOR", "1") != "0"
 
+    def _watchdog_owns(self):
+        """True while watchdog.bat's lock heartbeat is fresh: the bat
+        loop then owns recovery and this supervisor must not double-
+        respawn. Fail-open (any doubt = normal supervision): stand
+        down only on positive evidence of a live heartbeat. Wall
+        clock, not now_fn: the lock mtime is wall-clock epoch, like
+        watchdog.bat's own Get-Date age check."""
+        root = Path(self.root) if self.root else setup_mod.ROOT
+        lock = root / "watchdog.lock"
+        try:
+            age = time.time() - lock.stat().st_mtime
+            # Lower bound: a future-dated mtime (clock set back after the
+            # watchdog died) is a large negative age, which a plain
+            # `< stale` check would treat as fresh forever. WATCHDOG_STALE_S
+            # assumes watchdog.bat's default WD_INTERVAL=60; a custom
+            # interval changes the bat's stale window to interval*4+60
+            # and this constant no longer matches -- documented coupling.
+            return lock.is_dir() and -60 <= age < WATCHDOG_STALE_S
+        except OSError:
+            return False
+
     # -- one tick (also the unit-test entry point) ------------------------
     def tick(self):
+        if self._watchdog_owns():
+            return {}  # watchdog.bat owns recovery this tick
         now = self.now_fn()
         try:
             health = self.health_fn()
