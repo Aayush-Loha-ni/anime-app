@@ -153,46 +153,18 @@ def chapter_numbers(novel):
 
 
 def _pid_alive(pid):
-    """PID liveness, biased to over-detect (a false 'alive' only delays
-    recovery; a false 'dead' is the ch018 VRAM bug). Windows: OpenProcess
-    failure with ERROR_INVALID_PARAMETER (87) = no such pid (dead);
-    access-denied (5) or any other failure = assume alive. Unparsable /
-    non-positive pids are dead -- that is a parse failure, not liveness."""
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
-        return False
-    if pid <= 0:
-        return False
-    if os.name == "nt":
+    """PID liveness via the canonical json_util.pid_alive (identical
+    alive-biased semantics: false 'alive' only delays recovery, false
+    'dead' is the ch018 VRAM bug). Fallback only for a broken install
+    where json_util cannot load: alive-biased for any parseable pid."""
+    mod = _load_json_util(SCRIPTS)
+    if mod is None:
         try:
-            import ctypes
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_bool,
-                                        ctypes.c_ulong]
-            h = k32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
-            if not h:
-                return ctypes.get_last_error() != 87
-            try:
-                k32.GetExitCodeProcess.restype = ctypes.c_int
-                k32.GetExitCodeProcess.argtypes = [
-                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-                code = ctypes.c_ulong()
-                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return True
-                return code.value == 259  # STILL_ACTIVE
-            finally:
-                k32.CloseHandle(h)
-        except Exception:
-            return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except (ProcessLookupError, OSError):
-        return False
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return False
+        return pid > 0
+    return mod.pid_alive(pid)
 
 
 def foreign_render_alive(root=None, pid_alive_fn=None):

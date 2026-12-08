@@ -72,6 +72,18 @@ class SupervisorStandDownTests(unittest.TestCase):
         self.assertEqual(set(want), {"llama", "tts", "comfyui", "dashboard"})
         self.assertEqual(len(starts), 1)
 
+    def test_watchdog_stale_constant_matches_bat_formula(self):
+        # The 300s stand-down window must equal watchdog.bat's
+        # WD_STALE_S default (WD_INTERVAL=60 -> 60*4+60). The bat text is
+        # the contract; if someone retunes the formula, this fails until
+        # supervisor.WATCHDOG_STALE_S is updated to match.
+        from supervisor import WATCHDOG_STALE_S
+        bat = (Path(__file__).resolve().parent.parent / "watchdog.bat") \
+            .read_text(encoding="utf-8", errors="replace")
+        self.assertIn('set "WD_INTERVAL=60"', bat)
+        self.assertIn("%WD_INTERVAL% * 4 + 60", bat)
+        self.assertEqual(WATCHDOG_STALE_S, 60 * 4 + 60)
+
     def test_no_watchdog_lock_recovers_normally(self):
         sup, starts, kills = self._sup()
         want = sup.tick()
