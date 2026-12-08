@@ -1205,7 +1205,7 @@ async def api_quality(novel: str = DEFAULT_NOVEL_ID):
 @limiter.limit("6/minute")
 async def api_issues(request: Request):
     # ponytail: the comment here claimed this avoided blocking, but it called a
-    # SYNCHRONOUS wrapper (ep.ensure_services -> ep.http_get, which retries 3x
+    # SYNCHRONOUS wrapper (ep.ensure_services -> httpio.http_get, which retries 3x
     # with a 5s sleep) straight from an `async def`. Measured on this box with
     # the LLM and TTS down: llm_health 16.1s + /health 22.2s = 38s, worst case
     # ~75s, with the single-threaded event loop blocked the whole time.

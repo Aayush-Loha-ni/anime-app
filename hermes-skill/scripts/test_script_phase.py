@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 import episode_producer as ep
+from pipeline import httpio
 
 
 def _scene(i):
@@ -65,7 +66,7 @@ class ScriptSalvageTests(unittest.TestCase):
 class LlmLaunchGuardTests(unittest.TestCase):
     def test_no_second_llama_server_while_one_is_loading(self):
         with patch.object(ep, "llm_health", return_value=False), \
-                patch.object(ep, "http_get", return_value={"status": "ok",
+                patch.object(httpio, "http_get", return_value={"status": "ok",
                                                             "loaded": True}), \
                 patch.object(ep, "_llm_server_pids", return_value=[4242]), \
                 patch.object(ep, "_launch_detached") as launch:
@@ -77,7 +78,7 @@ class LlmLaunchGuardTests(unittest.TestCase):
 
     def test_llm_is_launched_when_no_server_exists(self):
         with patch.object(ep, "llm_health", return_value=False), \
-                patch.object(ep, "http_get", return_value={"status": "ok",
+                patch.object(httpio, "http_get", return_value={"status": "ok",
                                                             "loaded": True}), \
                 patch.object(ep, "_llm_server_pids", return_value=[]), \
                 patch.object(ep, "_launch_detached") as launch:

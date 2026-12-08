@@ -14,7 +14,7 @@ Module map (section headers in file order; search the symbol, not lines):
   Configuration      load_config() defaults + config.json merge
   Novels             _novel_context swap, per-novel path binding
   Studio Rules       rules/*.md loading + adherence (RULES)
-  HTTP Helpers       http_post_json (http_get/ComfyUIError: pipeline/httpio.py)
+  HTTP Helpers       http_post_json + httpio seam (pipeline/httpio.py)
   Logging + Progress log()/set_progress(), progress_live.json ownership
   Service Checks     ensure_services/ensure_llm/ensure_comfyui, FAILURE_MODES
   Character Bible    load_character_bible(), character/props prompts
@@ -63,10 +63,9 @@ from pathlib import Path
 from json_util import loads_json, dump_json_atomic, load_json_file
 from reference_selector import ReferenceImageSelector
 from best_image_selector import BestImageSelector
-# HTTP seam (pipeline/httpio.py): imported into this namespace on purpose --
-# ep.http_get / ep.ComfyUIError stay the patch + call surface for the whole
-# producer and its tests. New code imports pipeline.httpio directly.
-from pipeline.httpio import http_get, ComfyUIError  # noqa: F401
+# HTTP seam (pipeline/httpio.py): qualified calls only (httpio.http_get);
+# tests patch pipeline.httpio.http_get at the definition site.
+from pipeline import httpio
 
 # Pipeline upgrade modules
 # ponytail: only what is actually called. comfy_patch (426 lines) and
@@ -1360,12 +1359,12 @@ def _comfy_wait(prompt_id, tries, delay, label):
         # time already spent by the caller, so a leading sleep was pure
         # dead time (3-5s per asset).
         try:
-            history = http_get(f"{CONFIG['comfyui_url']}/history/{prompt_id}", timeout=10)
+            history = httpio.http_get(f"{CONFIG['comfyui_url']}/history/{prompt_id}", timeout=10)
         except Exception as e:
             unreachable += 1
             # 3 in a row = ComfyUI is down, not "busy". Fail fast.
             if unreachable >= 3:
-                raise ComfyUIError(
+                raise httpio.ComfyUIError(
                     0, f"{label}: ComfyUI unreachable after 3 attempts "
                        f"({e}) — job {prompt_id} abandoned")
             if _ < tries - 1:
@@ -1391,9 +1390,8 @@ def _comfy_output_filename(entry):
 
 
 # --- HTTP Helpers --------------------------------------------------
-# http_get + ComfyUIError moved verbatim to pipeline/httpio.py (imported
-# at the top of this module). http_post_json stays here: it logs via
-# log() and raises ComfyUIError.
+# http_get + httpio.ComfyUIError live in pipeline/httpio.py (qualified calls).
+# http_post_json stays here: it logs via log() and raises via httpio.
 
 
 def http_post_json(url, payload, timeout=60, headers=None):
@@ -1416,7 +1414,7 @@ def http_post_json(url, payload, timeout=60, headers=None):
             except Exception:
                 node_errs = {}
             log(f"  [ComfyUI {e.code}] {json.dumps(node_errs)[:500]}")
-            raise ComfyUIError(e.code, detail)
+            raise httpio.ComfyUIError(e.code, detail)
         except (ConnectionResetError, urllib.error.URLError, TimeoutError, OSError):
             if attempt < 2:
                 time.sleep(5)
@@ -1460,7 +1458,7 @@ def _llm_headers_kw():
 def llm_health(timeout=5):
     """True when the OpenAI-compatible LLM server answers."""
     try:
-        r = http_get(f"{_llm_base()}/v1/models", timeout=timeout,
+        r = httpio.http_get(f"{_llm_base()}/v1/models", timeout=timeout,
                      **_llm_headers_kw())
         return bool(r and (r.get("data") or r.get("object") == "list"))
     except Exception:
@@ -1834,13 +1832,13 @@ def ensure_services(auto_start=True, wait_s=180):
             # flight) answers /system_stats slowly, and the 5s probe marked a
             # healthy server down for a whole 180s deadline loop (ch008
             # fast2/fast3 aborts, 2026-12-05).
-            http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
+            httpio.http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
             s["comfyui"] = True
         except Exception:
             pass
         try:
             tts_url = CONFIG.get("tts_url", "http://localhost:5003")
-            r = http_get(f"{tts_url}/health", timeout=5)
+            r = httpio.http_get(f"{tts_url}/health", timeout=5)
             # ponytail: gate on loaded, not just listening. During the ~3GB
             # preload window status is ok but synthesis would wedge behind
             # the load — wait it out (deadline loop) instead of failing late.
@@ -2092,7 +2090,7 @@ def _preflight_inner(chapter_num):
     try:
         # http_get returns the parsed body, NOT (code, body) — unpacking it
         # into two names silently "worked" by yielding the dict's KEYS.
-        _health = http_get(f"{CONFIG.get('tts_url', 'http://localhost:5003')}/health",
+        _health = httpio.http_get(f"{CONFIG.get('tts_url', 'http://localhost:5003')}/health",
                            timeout=5)
         if isinstance(_health, dict) and _health.get("reference"):
             _served = Path(_health["reference"])
@@ -2758,7 +2756,7 @@ def unload_llm():
 def _serving_id():
     """Model id currently serving :8080 ('' when down). Profile-agnostic."""
     try:
-        r = http_get(f"{_llm_base()}/v1/models", timeout=5,
+        r = httpio.http_get(f"{_llm_base()}/v1/models", timeout=5,
                      **_llm_headers_kw())
         ids = [m.get("id", "") for m in r.get("data", [])]
         return ids[0] if ids else ""
@@ -2892,7 +2890,7 @@ def ensure_llm():
 def ensure_comfyui():
     try:
         # 20s to match ensure_services: busy ComfyUI answers slowly (above).
-        http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
+        httpio.http_get(f"{CONFIG['comfyui_url']}/system_stats", timeout=20)
         return True
     except Exception:
         log("[FAIL] ComfyUI not running")
@@ -4850,15 +4848,15 @@ def _fal_poll_result(submit, api_key, timeout_s=900, interval_s=5):
     headers = {"Authorization": f"Key {api_key}"} if api_key else {}
     if not status_url:
         if response_url:
-            return http_get(response_url, timeout=120, headers=headers)
+            return httpio.http_get(response_url, timeout=120, headers=headers)
         raise RuntimeError(f"fal submit returned no status_url: {str(submit)[:200]}")
     deadline = time.time() + max(1, int(timeout_s))
     while True:
-        st = http_get(status_url, timeout=60, headers=headers)
+        st = httpio.http_get(status_url, timeout=60, headers=headers)
         status = str((st or {}).get("status") or "").upper()
         if status in ("COMPLETED", "COMPLETE", "SUCCESS", "SUCCEEDED"):
             if response_url:
-                return http_get(response_url, timeout=120, headers=headers)
+                return httpio.http_get(response_url, timeout=120, headers=headers)
             return st
         if status in ("ERROR", "FAILED", "FAILURE", "CANCELLED"):
             raise RuntimeError(f"fal job failed: {str(st)[:300]}")
@@ -5560,7 +5558,7 @@ def generate_character_sheet(char_key):
             made[vname] = dst
             if base_path is None:
                 base_path = str(dst)  # fullbody anchors the rest
-        except (ComfyUIError, Exception) as e:
+        except (httpio.ComfyUIError, Exception) as e:
             log(f"  [WARN] Card view failed: {char_key} {vname} ({str(e)[:100]})", 2)
     _tiled = [(v, made[v]) for v, _ in SHEET_VIEWS if v in made]
     if len(_tiled) < 2:
@@ -6460,7 +6458,7 @@ def _echo_nodes_available():
     if "ok" in _echo_node_cache:
         return _echo_node_cache["ok"]
     try:
-        info = http_get(f"{CONFIG['comfyui_url']}/object_info", timeout=60)
+        info = httpio.http_get(f"{CONFIG['comfyui_url']}/object_info", timeout=60)
         missing = [n for n in _ECHO_NODES if n not in info]
         ok = not missing
         if not ok:
@@ -6533,7 +6531,7 @@ def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
         result = http_post_json(f"{CONFIG['comfyui_url']}/prompt",
                                 {"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=30)
         prompt_id = result["prompt_id"]
-    except ComfyUIError as e:
+    except httpio.ComfyUIError as e:
         # The pack being absent is now caught up front by
         # _echo_nodes_available(); reaching here means it IS installed and
         # something else is wrong, so say which.
@@ -6541,7 +6539,7 @@ def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
         return None
     try:
         return _comfy_output_filename(_comfy_wait(prompt_id, 120, 5, "echo"))
-    except ComfyUIError as e:
+    except httpio.ComfyUIError as e:
         # lipsync is a nice-to-have — the still clip is kept instead.
         log(f"  [WARN] EchoMimic poll failed ({str(e)[:120]})")
         return None
@@ -7038,7 +7036,7 @@ def check_tts_server():
         return True  # hosted TTS: no local server/health to probe
     try:
         tts_url = CONFIG.get("tts_url", "http://localhost:5003")
-        result = http_get(f"{tts_url}/health", timeout=5)
+        result = httpio.http_get(f"{tts_url}/health", timeout=5)
         if not (result and result.get("status") == "ok"
                 and result.get("loaded", False)):
             return False
@@ -10499,7 +10497,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         break
                     finally:
                         shutil.rmtree(_hg, ignore_errors=True)
-            except (ComfyUIError, Exception) as e:
+            except (httpio.ComfyUIError, Exception) as e:
                 # ponytail: ComfyUI dying is RECOVERABLE, not a reason to
                 # degrade the shot. comfy-aimdo aborts the whole process on
                 # a failed CUDA allocation (cudaErrorMemoryAllocation) rather

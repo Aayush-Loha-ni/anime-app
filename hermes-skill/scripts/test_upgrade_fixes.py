@@ -52,6 +52,7 @@ sys.path.insert(0, str(HERE))
 os.environ["ANIME_NO_PROGRESS"] = "1"
 
 import episode_producer as ep  # noqa: E402
+from pipeline import httpio
 import render_supervisor as sup  # noqa: E402
 from json_util import loads_json, strip_trailing_commas  # noqa: E402
 from pipeline import preflight as pf  # noqa: E402
@@ -2244,13 +2245,13 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         from unittest import mock
         with mock.patch("urllib.request.urlopen") as resp:
             resp.return_value.read.return_value = b'{"reference": "x.wav"}'
-            body = ep.http_get("http://x/health", timeout=1)
+            body = httpio.http_get("http://x/health", timeout=1)
         self.assertIsInstance(body, dict)
         self.assertEqual(body["reference"], "x.wav")
 
     def test_preflight_ok_when_tts_server_is_down(self):
         from unittest import mock
-        with mock.patch.object(ep, "http_get",
+        with mock.patch.object(httpio, "http_get",
                                side_effect=OSError("connection refused")):
             probs = list(ep.preflight(900) and ep.LAST_PREFLIGHT_PROBLEMS
                          or ep.LAST_PREFLIGHT_PROBLEMS)
@@ -2262,7 +2263,7 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
     def test_preflight_uses_the_served_reference(self):
         from unittest import mock
         served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
-        with mock.patch.object(ep, "http_get",
+        with mock.patch.object(httpio, "http_get",
                                return_value={"status": "ok", "loaded": True,
                                              "reference": str(served)}):
             ep.preflight(900)
@@ -2276,7 +2277,7 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         is valid — that is the whole point of the L5 fix."""
         from unittest import mock
         served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
-        with mock.patch.object(ep, "http_get",
+        with mock.patch.object(httpio, "http_get",
                                return_value={"reference": str(served)}):
             ep.preflight(900)
         joined = " | ".join(ep.LAST_PREFLIGHT_PROBLEMS)

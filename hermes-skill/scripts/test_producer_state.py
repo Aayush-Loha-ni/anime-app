@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import episode_producer as ep
+from pipeline import httpio
 
 
 TEMP_ROOT = Path(tempfile.gettempdir())
@@ -105,10 +106,10 @@ class ProducerStateTests(unittest.TestCase):
     def test_tts_health_accepts_reference_path(self):
         health = {"status": "ok", "loaded": True,
                   "reference": str(self.root / "voice_user" / "rec.m4a")}
-        with patch.object(ep, "http_get", return_value=health):
+        with patch.object(httpio, "http_get", return_value=health):
             self.assertTrue(ep.check_tts_server())
             self.assertTrue(ep.check_tts_server())
-        with patch.object(ep, "http_get",
+        with patch.object(httpio, "http_get",
                           return_value={"status": "ok", "loaded": False}):
             self.assertFalse(ep.check_tts_server())
 

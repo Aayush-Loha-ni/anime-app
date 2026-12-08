@@ -1,12 +1,10 @@
 """HTTP seam extracted from episode_producer (verbatim move).
 
 Only the pure pieces live here: http_get (no producer state) and
-ComfyUIError (the /prompt rejection carriers). http_post_json stays in
-the producer because it logs through log() and raises ComfyUIError --
-importing it back into ep's namespace keeps ep.http_get / ep.ComfyUIError
-working for existing callers and test patch targets (patch.object(ep,
-"http_get", ...) still intercepts every producer-internal caller).
-New code should import from here directly.
+ComfyUIError (the /prompt rejection carriers). Callers use qualified
+httpio.http_get(...) and patch pipeline.httpio.http_get at this
+definition site. http_post_json stays in the producer because it logs
+through log() and raises httpio.ComfyUIError.
 """
 import http.client
 import time

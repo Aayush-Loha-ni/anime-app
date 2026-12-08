@@ -10,6 +10,7 @@ import wave
 import numpy as np
 
 import episode_producer as ep
+from pipeline import httpio
 
 
 class MediaQATests(unittest.TestCase):
@@ -180,7 +181,7 @@ class MediaQATests(unittest.TestCase):
         self.assertEqual(ep._echo_frames({**scene, "_dur": 500}), 5000)
         self.assertEqual(ep._echo_frames({**scene, "_dur": 0.1}), 12)
         with patch.object(ep, "http_post_json", return_value={"prompt_id": "p"}), \
-                patch.object(ep, "http_get", return_value={"p": {"outputs": {"6": {"images": [{"filename": "e.png"}]}}}}), \
+                patch.object(httpio, "http_get", return_value={"p": {"outputs": {"6": {"images": [{"filename": "e.png"}]}}}}), \
                 patch.object(ep, "find_comfy_file", return_value=self.root / "e.png"), \
                 patch.object(ep, "frames_to_clip", side_effect=lambda src, dst, **kw: True), \
                 patch.object(ep, "stage_comfy_input", side_effect=lambda p: str(p)), \
