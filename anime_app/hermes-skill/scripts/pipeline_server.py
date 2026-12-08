@@ -274,7 +274,7 @@ async def _async_check_one(client, url, key, timeout=1.0):
         return key, False
 
 async def async_services_check(fast_check=True):
-    """Parallel async health checks with 1s TTL cache. Returns {ok, services}."""
+    """Parallel async health checks with 3s TTL cache. Returns {ok, services}."""
     now = time.time()
     with _svc_lock:
         if _svc_cache["data"] is not None and now - _svc_cache["ts"] < 3.0:
@@ -282,6 +282,8 @@ async def async_services_check(fast_check=True):
     timeout = 1.0 if fast_check else 3.0
     llm_url = (ep.CONFIG.get("llm_url") or ep.CONFIG.get("ollama_url")
                 or "http://127.0.0.1:8080").rstrip("/")
+    if llm_url.endswith("/v1"):
+        llm_url = llm_url[:-3]  # probes below append /v1/models (see _llm_base)
     comfy_url = ep.CONFIG.get("comfyui_url", "http://127.0.0.1:8188")
     tts_url = ep.CONFIG.get("tts_url", "http://127.0.0.1:5003")
     async with httpx.AsyncClient() as client:
@@ -1726,8 +1728,8 @@ async def api_settings_set(request: Request, req: SettingsReq):
             # It is currently UNREACHABLE for every dashboard key, and that is
             # deliberate rather than redundant: test_settings_bounds_never_
             # exceed_the_producer_schema guarantees each SETTINGS_SCHEMA range
-            # is a subset of _CONFIG_SCHEMA, so the endpoint's own clamp at
-            # :1186-1191 always lands in range first. Keeping the call means a
+            # is a subset of _CONFIG_SCHEMA, so the endpoint's own int/float
+            # clamps above always land in range first. Keeping the call means a
             # future key added to _CONFIG_SCHEMA alone cannot be written out of
             # range from this route — the invariant is enforced by a test, not
             # by remembering to add a bounds entry here.

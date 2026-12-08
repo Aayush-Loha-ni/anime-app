@@ -116,7 +116,7 @@ marked ⚡ and can land on any day, in any order relative to the phases below.**
 - **Source:** Audit 1, B4. Depends on #1 (same tick).
 - **Evidence:** only llama gets the listening-but-unhealthy >180 s kill
   (`supervisor.py:42,163-179`, gated `svc == "llama"` at `:172`);
-  `kill_verified_llama` (`:53-79`) is llama-only. A wedged TTS/dashboard
+  `kill_verified_service` is llama-only in its current callers. A wedged TTS/dashboard
   holds its port forever and is never recovered.
 - **Fix sketch:** generalize the verified-kill: per-service
   (exe name + `--port` match) for TTS (`:5003`) and dashboard (`:8000`),
@@ -138,7 +138,7 @@ marked ⚡ and can land on any day, in any order relative to the phases below.**
   (`setup.py:384-469`) spawns on "not healthy" with no process-exists check.
 - **Fix sketch:** before spawning ComfyUI, check whether a ComfyUI process
   already exists (verified name + `main.py`/port args, same pattern as
-  `kill_verified_llama`); if yes, stand down and reset the cooldown clock
+  `kill_verified_service`); if yes, stand down and reset the cooldown clock
   instead of spawning. Apply in both `supervisor.tick` and
   `setup._start_services_locked` — one helper, two callers.
 - **Effort:** S–M. **Risk:** Medium — process match must not false-positive
@@ -244,7 +244,7 @@ marked ⚡ and can land on any day, in any order relative to the phases below.**
 
 ### #10 Ship the voice tooling; decide LoRA — B1, B2
 - **Source:** Audit 1, B1 + B2. **Sequence:** `setup.py` ref work first
-  (already exists: `_ref_check`, `setup.py:73-122`, `_ref_ready` `:125-126`),
+  (already exists: `_ref_check`, `setup.py:73-122`),
   then script shipping, then UI in §5.
 - **Evidence (B1):** `cosy-server/` contains `prep_ref.py`, `install_ref.py`,
   `build_hybrid.py`, `score_voice.py` (plus `render_hybrid.py`,

@@ -211,13 +211,6 @@ def kill_verified_service(svc, port=None):
     return _taskkill(_matching_pids(rows, svc, port))
 
 
-def kill_verified_llama(port=8080):
-    """Kill llama-server processes bound to `port` (kept name/signature:
-    only processes NAMED llama-server.exe whose command line carries
-    --port <port>). Returns killed pids."""
-    return kill_verified_service("llama", port)
-
-
 class Supervisor:
     def __init__(self, store=None, root=None, interval=None,
                  health_fn=None, starter_fn=None, port_open_fn=None,

@@ -1310,7 +1310,9 @@ def _comfy_wait(prompt_id, tries, delay, label):
     """
     unreachable = 0
     for _ in range(tries):
-        time.sleep(delay)
+        # Poll first, sleep after: jobs often finish during queue/upload
+        # time already spent by the caller, so a leading sleep was pure
+        # dead time (3-5s per asset).
         try:
             history = http_get(f"{CONFIG['comfyui_url']}/history/{prompt_id}", timeout=10)
         except Exception as e:
@@ -1320,10 +1322,14 @@ def _comfy_wait(prompt_id, tries, delay, label):
                 raise ComfyUIError(
                     0, f"{label}: ComfyUI unreachable after 3 attempts "
                        f"({e}) — job {prompt_id} abandoned")
+            if _ < tries - 1:
+                time.sleep(delay)
             continue
         unreachable = 0
         if prompt_id in history:
             return history[prompt_id]
+        if _ < tries - 1:
+            time.sleep(delay)
     return None
 
 
@@ -7229,14 +7235,6 @@ def create_hook_clip(scenes, chapter_num, output_path):
         return False
     return True
 # --- Subtitle Generator (kinetic captions) -------------------------
-def _ass_ts(seconds):
-    seconds = max(0, float(seconds))
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
-
-
 def _ass_sec(ts):
     """Reverse of _ass_ts (H:MM:SS.cc) for srt export."""
     try:

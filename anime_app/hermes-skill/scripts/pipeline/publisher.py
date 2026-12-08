@@ -69,7 +69,8 @@ def effective_publish_cfg(config):
     installs that only carry the nested dict behave exactly as before.
     Returns the nested dict publish_package expects."""
     cfg = config if isinstance(config, dict) else {}
-    out = dict(cfg.get("publish") or {})
+    nested = cfg.get("publish")
+    out = dict(nested) if isinstance(nested, dict) else {}
     if "publish_enabled" in cfg:
         v = cfg["publish_enabled"]
         out["enabled"] = (v.lower() in ("1", "true", "yes", "on")

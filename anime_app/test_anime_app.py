@@ -557,14 +557,29 @@ class PublishSettingsTests(AnimeAppCase):
                 "metadata": {"title_options": ["T"], "description": "D",
                              "tags": []}}
 
+    def test_upload_post_cfg_env_fallback(self):
+        pub = self._load_publisher()
+        with mock.patch.dict(os.environ,
+                             {"UPLOAD_POST_API_KEY": "EK",
+                              "UPLOAD_POST_USER": "EU",
+                              "UPLOAD_POST_API_BASE": "https://x.example/"}):
+            self.assertEqual(pub._upload_post_cfg({}),
+                             ("EK", "EU", "https://x.example"))
+            # creds-file values win over the environment
+            key = pub._upload_post_cfg(
+                {"upload_post": {"api_key": "CK", "user": "CU"}})[0]
+            self.assertEqual(key, "CK")
+
     def test_facebook_x_without_upload_post_creds_fail_per_platform(self):
         pub = self._load_publisher()
-        out = pub.publish_package(
-            self._publish_pkg(),
-            {"enabled": True, "platforms": ["facebook", "x"],
-             "privacy": "public"},
-            pkg_dir=str(self.tmp), creds_path=str(self.tmp / "no-creds.json"),
-            log=lambda m: None)
+        with mock.patch.dict(os.environ, {"UPLOAD_POST_API_KEY": "",
+                                          "UPLOAD_POST_USER": ""}):
+            out = pub.publish_package(
+                self._publish_pkg(),
+                {"enabled": True, "platforms": ["facebook", "x"],
+                 "privacy": "public"},
+                pkg_dir=str(self.tmp), creds_path=str(self.tmp / "no-creds.json"),
+                log=lambda m: None)
         for plat in ("facebook", "x"):
             self.assertFalse(out["results"][plat]["ok"], plat)
             self.assertIn("upload_post", out["results"][plat]["error"], plat)
@@ -647,6 +662,365 @@ class PublishSettingsTests(AnimeAppCase):
             log=lambda m: None)
         self.assertEqual(out.get("blocked"), "NO_RELEASE_REPORT")
         self.assertEqual(out["results"], {})
+
+    # -- YouTube / Instagram / TikTok uploaders (scripted httpx) ---------
+
+    def _uploader_fixture(self, fail_ig=False):
+        pub = self._load_publisher()
+        video = self.tmp / "ep.mp4"
+        video.write_bytes(b"x" * 25)
+        creds = {
+            "youtube": {"client_id": "YID", "client_secret": "YS",
+                        "refresh_token": "YRT", "access_token": "OLD",
+                        "expires_at": 0},
+            "instagram": {"client_id": "IID", "client_secret": "IS",
+                          "access_token": "OLDIG", "expires_at": 0,
+                          "ig_user_id": "IGU"},
+            "tiktok": {"client_key": "TK", "client_secret": "TS",
+                       "access_token": "OLDTT", "refresh_token": "TT_OLD",
+                       "expires_at": 0},
+        }
+        creds_path = self.tmp / "creds.json"
+        creds_path.write_text(json.dumps(creds), encoding="utf-8")
+        pkg = {"video_path": str(video), "chapter": 1,
+               "release_report": {"verdict": "READY"},
+               "metadata": {"title_options": ["T"], "description": "D",
+                            "tags": ["anime"]}}
+        cfg = {"enabled": True, "platforms": ["youtube", "instagram", "tiktok"],
+               "privacy": "private",
+               "instagram": {"video_url": "https://example.invalid/ep.mp4"}}
+        log = []
+
+        class Resp:
+            def __init__(self, status=200, body=None, headers=None):
+                self.status_code = status
+                self._body = body or {}
+                self.headers = headers or {}
+                self.text = json.dumps(self._body)
+
+            def json(self):
+                return self._body
+
+        class FakeClient:
+            puts = []    # (url, Content-Range, byte-length)
+            posts = []   # (url, json, data, headers)
+            ig_fail = fail_ig
+
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def post(self, url, json=None, data=None, headers=None,
+                     params=None, files=None):
+                type(self).posts.append((url, json, data, headers))
+                if "oauth2.googleapis.com/token" in url:
+                    return Resp(body={"access_token": "YT_AT",
+                                      "expires_in": 3600})
+                if "upload/youtube/v3/videos" in url:
+                    return Resp(headers={"location": "https://up.example/sess"})
+                if "open.tiktokapis.com/v2/oauth/token/" in url:
+                    return Resp(body={"access_token": "TT_AT",
+                                      "refresh_token": "TT_NEW",
+                                      "expires_in": 86400})
+                if "/v2/post/publish/video/init/" in url:
+                    return Resp(body={"error": {"code": "ok"},
+                                      "data": {"publish_id": "PID1",
+                                               "upload_url": "https://tt.example/up"}})
+                if "/status/fetch/" in url:
+                    return Resp(body={"data": {"status": "PUBLISH_COMPLETE"}})
+                if "graph.facebook.com" in url and url.endswith("/media_publish"):
+                    return Resp(body={"id": "MID1"})
+                if "graph.facebook.com" in url and url.endswith("/media"):
+                    return Resp(body={"id": "CID1"})
+                raise AssertionError(f"unexpected POST {url}")
+
+            def get(self, url, params=None, headers=None):
+                if "graph.facebook.com" in url and "oauth/access_token" in url:
+                    return Resp(body={"access_token": "IG_AT",
+                                      "expires_in": 5183944})
+                if "graph.facebook.com" in url:
+                    return Resp(body={"status_code":
+                                      "ERROR" if type(self).ig_fail else "FINISHED"})
+                raise AssertionError(f"unexpected GET {url}")
+
+            def put(self, url, content=None, headers=None):
+                blob = content if isinstance(content, (bytes, bytearray)) \
+                    else content.read()
+                rng = (headers or {}).get("Content-Range", "")
+                type(self).puts.append((url, rng, len(blob)))
+                if "up.example/sess" in url:
+                    total = int(rng.rsplit("/", 1)[1])
+                    end = int(rng.split("-")[1].split("/")[0])
+                    if end == total - 1:
+                        return Resp(body={"id": "VID1"})
+                    return Resp(status=308)
+                return Resp()
+
+        def _dispatch_post(url, **kw):
+            return FakeClient().post(url, json=kw.get("json"),
+                                     data=kw.get("data"),
+                                     headers=kw.get("headers"))
+
+        def _dispatch_get(url, **kw):
+            return FakeClient().get(url, params=kw.get("params"))
+
+        ctx = (mock.patch.object(pub.httpx, "Client", FakeClient),
+               mock.patch.object(pub.httpx, "post", _dispatch_post),
+               mock.patch.object(pub.httpx, "get", _dispatch_get),
+               mock.patch.object(pub.time, "sleep", lambda *a: None),
+               mock.patch.object(pub, "CHUNK", 10))
+        return pub, pkg, cfg, creds_path, FakeClient, ctx, log
+
+    def _run_publishers(self, fx):
+        from contextlib import ExitStack
+        pub, pkg, cfg, creds_path, fake, ctx, log = fx
+        with ExitStack() as stack:
+            for c in ctx:
+                stack.enter_context(c)
+            return pub.publish_package(pkg, cfg, pkg_dir=str(self.tmp),
+                                       creds_path=str(creds_path),
+                                       log=log.append)
+
+    def test_youtube_instagram_tiktok_uploaders(self):
+        fx = self._uploader_fixture()
+        pub, pkg, cfg, creds_path, fake, ctx, log = fx
+        out = self._run_publishers(fx)
+        res = out["results"]
+        self.assertTrue(res["youtube"]["ok"], res)
+        self.assertTrue(res["instagram"]["ok"], res)
+        self.assertTrue(res["tiktok"]["ok"], res)
+        self.assertEqual(res["youtube"]["result"]["url"], "https://youtu.be/VID1")
+        self.assertEqual(res["instagram"]["result"]["url"],
+                         "https://www.instagram.com/reel/MID1/")
+        # YouTube PUT ranges tile the 25-byte file exactly (CHUNK=10)
+        ranges = []
+        for url, rng, n in fake.puts:
+            if "up.example" in url:
+                a, b = rng.split(" ")[1].split("/")
+                lo, hi = a.split("-")
+                ranges.append((int(lo), int(hi), n))
+        ranges.sort()
+        self.assertEqual(ranges, [(0, 9, 10), (10, 19, 10), (20, 24, 5)])
+        # Session opened with the refreshed bearer token
+        sess = [p for p in fake.posts if "upload/youtube" in p[0]][0]
+        self.assertEqual(sess[3]["Authorization"], "Bearer YT_AT")
+        # Instagram: private -> not shared to feed
+        media = [p for p in fake.posts if p[0].endswith("/media")][0]
+        self.assertEqual(media[2]["share_to_feed"], "false")
+        # TikTok: private -> SELF_ONLY
+        init = [p for p in fake.posts if "/video/init/" in p[0]][0]
+        self.assertEqual(init[1]["post_info"]["privacy_level"], "SELF_ONLY")
+        # TikTok refresh-token rotation persisted to the creds file
+        disk = json.loads(creds_path.read_text(encoding="utf-8"))
+        self.assertEqual(disk["tiktok"]["refresh_token"], "TT_NEW")
+        # publish_result.json written next to the package
+        pr = json.loads((self.tmp / "publish_result.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(pr["results"]), ["instagram", "tiktok", "youtube"])
+        self.assertTrue(all(v["ok"] for v in pr["results"].values()))
+
+    def test_instagram_container_error_fails_only_instagram(self):
+        fx = self._uploader_fixture(fail_ig=True)
+        out = self._run_publishers(fx)
+        res = out["results"]
+        self.assertFalse(res["instagram"]["ok"])
+        self.assertIn("container failed", res["instagram"]["error"])
+        self.assertTrue(res["youtube"]["ok"], res)
+        self.assertTrue(res["tiktok"]["ok"], res)
+
+
+class SettingsBoundsInvariantTests(AnimeAppCase):
+    """The invariant pipeline_server's settings comment relies on: every
+    numeric dashboard range is a subset of the producer's _CONFIG_SCHEMA
+    range, so the endpoint clamp can never write a value the producer
+    would immediately clamp again (or reject)."""
+
+    def test_settings_bounds_never_exceed_the_producer_schema(self):
+        import ast
+
+        def assign(tree, name):
+            return next(node.value for node in tree.body
+                        if isinstance(node, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == name
+                                for t in node.targets))
+
+        ps_src = (jobs_mod.SCRIPTS / "pipeline_server.py").read_text(encoding="utf-8")
+        settings = ast.literal_eval(assign(ast.parse(ps_src), "SETTINGS_SCHEMA"))
+        smap = {s["key"]: s for s in settings}
+
+        ep_src = (jobs_mod.SCRIPTS / "episode_producer.py").read_text(encoding="utf-8")
+        node = assign(ast.parse(ep_src), "_CONFIG_SCHEMA")
+        prod = {}
+        for k_node, v_node in zip(node.keys, node.values):
+            elts = v_node.elts  # (type, min, max); type is a bare name
+            prod[ast.literal_eval(k_node)] = (
+                ast.literal_eval(elts[1]) if len(elts) > 1 else None,
+                ast.literal_eval(elts[2]) if len(elts) > 2 else None)
+
+        violations, shared = [], 0
+        for key, spec in smap.items():
+            if key not in prod or spec.get("type") not in ("int", "float"):
+                continue
+            shared += 1
+            plo, phi = prod[key]
+            slo, shi = spec.get("min"), spec.get("max")
+            if plo is not None and (slo is None or slo < plo):
+                violations.append(f"{key}: settings min {slo} < producer min {plo}")
+            if phi is not None and (shi is None or shi > phi):
+                violations.append(f"{key}: settings max {shi} > producer max {phi}")
+        self.assertGreaterEqual(shared, 10)  # extraction really compared pairs
+        self.assertEqual(violations, [])
+
+
+class SettingsRedactionTests(AnimeAppCase):
+    """Executable coverage for pipeline_server's *_api_key redaction: keys
+    must never appear in GET/POST/batch responses, and the masked value
+    round-tripping through the UI must keep the stored key."""
+
+    def test_settings_responses_never_contain_api_keys(self):
+        import importlib
+        from fastapi.testclient import TestClient
+        # pipeline_server binds its own `supervisor` (scripts/) and sets
+        # ANIME_NO_PROGRESS at import; keep both out of the module graph the
+        # rest of the suite sees (anime_app/supervisor.py is a different
+        # module with the same top-level name).
+        _saved_sup = sys.modules.pop("supervisor", None)
+        _saved_env = os.environ.pop("ANIME_NO_PROGRESS", None)
+        try:
+            ps = importlib.import_module("pipeline_server")
+        finally:
+            if _saved_sup is not None:
+                sys.modules["supervisor"] = _saved_sup
+            if _saved_env is not None:
+                os.environ["ANIME_NO_PROGRESS"] = _saved_env
+        self.assertIn("hermes-skill", Path(ps.sup.__file__).as_posix())
+        ep = ps.ep
+        cfg_file = self.tmp / "config.json"
+        cfg_file.write_text(json.dumps({
+            "llm_api_key": "SECRET-LLM", "image_api_key": "",
+            "video_api_key": "SECRET-VID", "tts_api_key": "SECRET-TTS"}),
+            encoding="utf-8")
+        client = TestClient(ps.app)
+        with mock.patch.object(ep, "CONFIG_FILE", cfg_file), \
+                mock.patch.object(ep, "CONFIG", dict(ep.CONFIG)):
+            r = client.get("/api/settings")
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            for secret in ("SECRET-LLM", "SECRET-VID", "SECRET-TTS"):
+                self.assertNotIn(secret, r.text)
+            vals = r.json()["values"]
+            self.assertEqual(vals["llm_api_key"], "********")
+            self.assertEqual(vals["image_api_key"], "")
+
+            r = client.post("/api/settings",
+                            json={"key": "llm_api_key", "value": "********"})
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            self.assertNotIn("SECRET-LLM", r.text)
+            disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk["llm_api_key"], "SECRET-LLM")
+
+            r = client.post("/api/settings/batch", json={"values": {
+                "llm_api_key": "********", "video_api_key": "NEWSECRET"}})
+            self.assertEqual(r.status_code, 200, r.text[:300])
+            self.assertNotIn("NEWSECRET", r.text)
+            self.assertNotIn("SECRET-VID", r.text)
+            disk = json.loads(cfg_file.read_text(encoding="utf-8"))
+            self.assertEqual(disk["video_api_key"], "NEWSECRET")
+            self.assertEqual(disk["llm_api_key"], "SECRET-LLM")
+
+
+class HostedProducerTests(AnimeAppCase):
+    """Hosted-API branches in the vendored producer, exercised with the
+    transport patched at the module seams (http_post_json / requests.post)
+    and real files asserted on disk."""
+
+    _ep_mod = None
+
+    def _ep(self):
+        if type(self)._ep_mod is None:
+            import importlib
+            type(self)._ep_mod = importlib.import_module("episode_producer")
+        return type(self)._ep_mod
+
+    def test_llm_base_strips_v1_and_auth_header_only_when_keyed(self):
+        ep = self._ep()
+        with mock.patch.object(ep, "CONFIG",
+                               {"llm_url": "https://openrouter.ai/api/v1",
+                                "llm_api_key": "K"}):
+            self.assertEqual(ep._llm_base(), "https://openrouter.ai/api")
+            self.assertEqual(ep._llm_auth_headers(),
+                             {"Authorization": "Bearer K"})
+        with mock.patch.object(ep, "CONFIG",
+                               {"llm_url": "http://127.0.0.1:8080"}):
+            self.assertEqual(ep._llm_base(), "http://127.0.0.1:8080")
+            self.assertEqual(ep._llm_auth_headers(), {})
+
+    def test_openai_compatible_still_writes_file_without_negative(self):
+        import base64
+        ep = self._ep()
+        seen = {}
+
+        def fake_post(url, payload, timeout=300, headers=None):
+            seen["url"], seen["payload"], seen["headers"] = url, payload, headers
+            return {"data": [{"b64_json": base64.b64encode(b"PNGDATA").decode()}]}
+
+        out_dir = self.tmp / "out"
+        cfg = {"image_provider": "openai-compatible",
+               "image_api_url": "https://img.example/v1/",
+               "image_api_key": "IK", "image_api_model": "m1"}
+        with mock.patch.object(ep, "CONFIG", cfg), \
+                mock.patch.object(ep, "http_post_json", fake_post), \
+                mock.patch.object(ep, "_comfy_dirs", return_value=[out_dir]):
+            name = ep._generate_still_api("a prompt", "bad neg", 1024, 768,
+                                          42, "pfx")
+        self.assertEqual(name, "pfx_00001_.png")
+        self.assertEqual((out_dir / name).read_bytes(), b"PNGDATA")
+        self.assertEqual(seen["url"], "https://img.example/v1/images/generations")
+        self.assertEqual(seen["headers"], {"Authorization": "Bearer IK"})
+        self.assertNotIn("negative_prompt", seen["payload"])
+        self.assertEqual(seen["payload"]["size"], "1536x1024")
+
+    def test_tts_elevenlabs_and_together_wire_shapes(self):
+        ep = self._ep()
+        seen = {}
+
+        class Resp:
+            status_code = 200
+            content = b"WAV"
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            seen.update(url=url, json=json, headers=headers)
+            return Resp()
+
+        with mock.patch.object(ep, "CONFIG",
+                               {"tts_provider": "elevenlabs",
+                                "tts_api_key": "EK", "tts_voice": "VOICE1"}), \
+                mock.patch("requests.post", fake_post):
+            self.assertEqual(ep._tts_post("hello", 1.0), b"WAV")
+        self.assertIn("/v1/text-to-speech/VOICE1", seen["url"])
+        self.assertEqual(seen["headers"], {"xi-api-key": "EK"})
+
+        with mock.patch.object(ep, "CONFIG",
+                               {"tts_provider": "openai-compatible",
+                                "tts_api_url": "https://api.together.ai/v1",
+                                "tts_api_key": "TK", "tts_api_model": "m",
+                                "tts_voice": "v"}), \
+                mock.patch("requests.post", fake_post):
+            ep._tts_post("hello", 1.25)
+        self.assertEqual(seen["url"], "https://api.together.ai/v1/audio/speech")
+        self.assertEqual(seen["headers"], {"Authorization": "Bearer TK"})
+        self.assertNotIn("speed", seen["json"])  # Together 400s on speed
+
+        with mock.patch.object(ep, "CONFIG",
+                               {"tts_provider": "openai-compatible",
+                                "tts_api_url": ""}), \
+                mock.patch("requests.post", side_effect=fake_post) as mp:
+            with self.assertRaises(RuntimeError):
+                ep._tts_post("hello", 1.0)
+            mp.assert_not_called()
 
 
 class SingletonAndForeignRenderTests(AnimeAppCase):

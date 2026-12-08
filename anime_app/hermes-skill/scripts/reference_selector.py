@@ -26,16 +26,6 @@ Guidelines:
 - If multiple images partially meet criteria, select the one with highest overall consistency
 - Prioritize images without white borders, black edges, or additional framing"""
 
-_HUMAN_TEMPLATE = """<FRAME_DESC>
-{frame_description}
-</FRAME_DESC>
-
-<CANDIDATES>
-{candidates}
-</CANDIDATES>
-
-{format_instructions}"""
-
 _FORMAT = """{
   "best_image_index": <int>,
   "reason": "<brief explanation>"

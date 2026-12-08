@@ -62,11 +62,9 @@ PBS_URL = ("https://github.com/astral-sh/python-build-standalone/releases/downlo
 GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 
 # Extras on top of installer/requirements.txt (that file is NOT edited here):
-#   opencv-python-headless -- episode_producer imports cv2 lazily (function
-#       level) for frame work; headless avoids the GUI/Qt DLL baggage.
-#   safetensors -- producer loads .safetensors weights lazily for LoRA/stills.
-#   requests, slowapi -- already in requirements.txt; repeated here so the
-#       producer/pipeline deps stay explicit even if the txt is trimmed.
+# all four are also declared in requirements.txt now (cv2/safetensors were
+# found missing there in the 2026-12 dep audit); repeated here so the
+# producer/pipeline deps stay explicit even if the txt is trimmed.
 # nicegui (pipeline_server studio UI) is already pinned in requirements.txt.
 EXTRA_DEPS = ["opencv-python-headless", "safetensors", "requests", "slowapi"]
 

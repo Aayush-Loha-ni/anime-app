@@ -1323,7 +1323,9 @@ def _comfy_wait(prompt_id, tries, delay, label):
     """
     unreachable = 0
     for _ in range(tries):
-        time.sleep(delay)
+        # Poll first, sleep after: jobs often finish during queue/upload
+        # time already spent by the caller, so a leading sleep was pure
+        # dead time (3-5s per asset).
         try:
             history = http_get(f"{CONFIG['comfyui_url']}/history/{prompt_id}", timeout=10)
         except Exception as e:
@@ -1333,10 +1335,14 @@ def _comfy_wait(prompt_id, tries, delay, label):
                 raise ComfyUIError(
                     0, f"{label}: ComfyUI unreachable after 3 attempts "
                        f"({e}) — job {prompt_id} abandoned")
+            if _ < tries - 1:
+                time.sleep(delay)
             continue
         unreachable = 0
         if prompt_id in history:
             return history[prompt_id]
+        if _ < tries - 1:
+            time.sleep(delay)
     return None
 
 
@@ -5104,7 +5110,7 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # disagreement between the prompt's framing words and shot_size as
         # "the prompt is more specific, so the prompt wins", and suppressed the
         # framing clause on conflict. That premise is false here: _enforce_
-        # shot_diversity (see 3020-3031) STRIPS the writer's own framing lead
+        # shot_diversity (def _enforce_shot_diversity) STRIPS the writer's own framing lead
         # and injects FRAMING_POOL[i % 20] into image_prompt, while shot_size
         # is rotated by a separate pool (pools["shot_size"]). So both sides are
         # mechanical assignments that know nothing about each other, and the
@@ -7680,14 +7686,6 @@ def create_hook_clip(scenes, chapter_num, output_path):
         return False
     return True
 # --- Subtitle Generator (kinetic captions) -------------------------
-def _ass_ts(seconds):
-    seconds = max(0, float(seconds))
-    h = int(seconds // 3600)
-    m = int((seconds % 3600) // 60)
-    s = seconds % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
-
-
 def _ass_sec(ts):
     """Reverse of _ass_ts (H:MM:SS.cc) for srt export."""
     try:
@@ -9282,7 +9280,7 @@ def produce_episode(chapter_num, preserve=False, redo_scene_num=None, *,
                     prepare_services=False, reset_stop=False, requested_at=None,
                     hook_enabled=None, novel=None, overrides=None):
     """`overrides` apply verbatim for this render only (snapshot/restored);
-    validation/clamping is the caller's job (server: _validate_overrides)."""
+    validation/clamping is the caller's job (server: validate_overrides)."""
     with _novel_context(novel):
         return _produce_episode_body(chapter_num, preserve, redo_scene_num,
                                      prepare_services=prepare_services,

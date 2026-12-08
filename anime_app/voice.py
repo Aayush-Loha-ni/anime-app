@@ -72,7 +72,7 @@ def _log_tail(log_path, limit=LOG_TAIL_CHARS):
 
 
 def validate_wav_path(root, wav_path):
-    """Resolve wav_path inside <root>/cosy-server or <root>/anime_app/logs.
+    """Resolve wav_path inside <root>/cosy-server, <root>/anime_app/logs or <root>/voice_user.
 
     Relative paths resolve against root. Traversal (incl. via symlinks,
     resolved first) and missing files are specific VoiceErrors."""

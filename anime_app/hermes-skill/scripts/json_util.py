@@ -260,7 +260,9 @@ def loads_json(text: str) -> object:
 def oai_chat(base_url, messages, timeout=120, max_tokens=300, temperature=0.1,
              model=None, api_key=None):
     """Chat completion against an OpenAI-compatible server (llama-server).
-    Returns the assistant text; raises on HTTP/parse failure."""
+    `base_url` is the server root, with or without a trailing /v1 (stripped
+    here, since this appends /v1/chat/completions). Returns the assistant
+    text; raises on HTTP/parse failure."""
     import urllib.request
     payload = {"messages": messages, "temperature": float(temperature),
                "max_tokens": int(max_tokens), "stream": False}
@@ -269,7 +271,10 @@ def oai_chat(base_url, messages, timeout=120, max_tokens=300, temperature=0.1,
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    req = urllib.request.Request(base_url.rstrip("/") + "/v1/chat/completions",
+    base = base_url.rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3]
+    req = urllib.request.Request(base + "/v1/chat/completions",
                                  data=json.dumps(payload).encode(),
                                  headers=headers,
                                  method="POST")

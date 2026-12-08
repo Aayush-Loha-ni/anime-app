@@ -21,3 +21,11 @@ nicegui>=3,<4
 mcp>=1.0
 # Desktop window (anime_app/desktop.py; system WebView2/WKWebView/WebKitGTK).
 pywebview>=4,<7
+# Producer runtime imports that used to leak in from the dev machine / TTS
+# stack only (fresh installs silently lost clip grading, Qwen LoRAs, and the
+# preflight RAM check): cv2 grading + face detect, safetensors LoRA headers,
+# psutil RAM probe, python-dotenv .env loading (config_loader).
+opencv-python-headless>=4.8
+safetensors>=0.4
+psutil>=5.9
+python-dotenv>=1.0

@@ -274,7 +274,7 @@ async def _async_check_one(client, url, key, timeout=1.0):
         return key, False
 
 async def async_services_check(fast_check=True):
-    """Parallel async health checks with 1s TTL cache. Returns {ok, services}."""
+    """Parallel async health checks with 3s TTL cache. Returns {ok, services}."""
     now = time.time()
     with _svc_lock:
         if _svc_cache["data"] is not None and now - _svc_cache["ts"] < 3.0:
@@ -282,6 +282,8 @@ async def async_services_check(fast_check=True):
     timeout = 1.0 if fast_check else 3.0
     llm_url = (ep.CONFIG.get("llm_url") or ep.CONFIG.get("ollama_url")
                 or "http://127.0.0.1:8080").rstrip("/")
+    if llm_url.endswith("/v1"):
+        llm_url = llm_url[:-3]  # probes below append /v1/models (see _llm_base)
     comfy_url = ep.CONFIG.get("comfyui_url", "http://127.0.0.1:8188")
     tts_url = ep.CONFIG.get("tts_url", "http://127.0.0.1:5003")
     async with httpx.AsyncClient() as client:

@@ -31,8 +31,11 @@ def check_services(config):
     """Check LLM, ComfyUI, TTS health. Returns dict of service -> {ok, detail}."""
     services = {}
 
-    # LLM (llama-server)
-    llm_url = config.get("llm_url", "http://127.0.0.1:8080")
+    # LLM (llama-server). Bases are pasted with /v1 (schema hint + presets);
+    # strip it since /v1/models is appended (and tolerate a null key).
+    llm_url = (config.get("llm_url") or "http://127.0.0.1:8080").rstrip("/")
+    if llm_url.endswith("/v1"):
+        llm_url = llm_url[:-3]
     code, body = _http_get(f"{llm_url}/v1/models", timeout=5)
     if code == 200:
         try:

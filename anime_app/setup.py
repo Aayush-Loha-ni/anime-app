@@ -35,7 +35,6 @@ from pathlib import Path
 import clients
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ROOT / "anime_app" / "hermes-skill" / "scripts"
 
 
 def _first_existing(candidates, root=None):
@@ -121,10 +120,6 @@ def _ref_check(root):
     return bool(wav_ok and text_ok), ("" if wav_ok and text_ok else
                                        f"wav+text clone needs both a reference wav "
                                        f"(exists={wav_ok}) and its transcript (set={text_ok})")
-
-
-def _ref_ready(root):
-    return _ref_check(root)[0]
 
 
 def detect(root=None, cfg=None, home=None):
