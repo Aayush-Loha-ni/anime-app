@@ -20,11 +20,12 @@ import json
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import httpx
 
-SCRIPTS = Path(__file__).resolve().parent / "hermes-skill" / "scripts"
+from jobs import pipeline_scripts_dir  # no cycle: jobs imports keepawake+stdlib only
+
+SCRIPTS = pipeline_scripts_dir()
 CONFIG_PATH = SCRIPTS / "config.json"
 DASHBOARD_URL = "http://127.0.0.1:8000"
 

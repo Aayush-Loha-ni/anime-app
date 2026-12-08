@@ -33,7 +33,25 @@ import keepawake
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-SCRIPTS = HERE / "hermes-skill" / "scripts"
+
+
+def pipeline_scripts_dir(root=None):
+    """Pipeline scripts dir under a layout root: shipped staged copy
+    first, dev tree second; shipped path when neither exists (the
+    shipped write target). <root> defaults to this install's root.
+    Candidates must hold a sentinel (episode_producer.py or the wizard
+    template) -- a bare exists() check is fooled by leftover husks of a
+    deleted vendored tree (gitignored config.json + __pycache__ only)."""
+    root = Path(root) if root else ROOT
+    for cand in (root / "anime_app" / "hermes-skill" / "scripts",
+                 root / "hermes-skill" / "scripts"):
+        if (cand / "episode_producer.py").is_file() \
+                or (cand / "config.template.json").is_file():
+            return cand
+    return root / "anime_app" / "hermes-skill" / "scripts"
+
+
+SCRIPTS = pipeline_scripts_dir()
 DB_PATH = HERE / "jobs.db"
 LOG_DIR = HERE / "logs"
 PROGRESS_FILE = ROOT / "progress_live.json"
@@ -246,7 +264,7 @@ def _load_token_bucket(root):
     one bucket implementation (spend/grant/status), never reimplemented.
     Raises if missing/unloadable; the caller decides fail-open/closed."""
     root = Path(root) if root else ROOT
-    path = root / "hermes-skill" / "scripts" / "pipeline" / "tokens.py"
+    path = pipeline_scripts_dir(root) / "pipeline" / "tokens.py"
     if not path.is_file():
         raise FileNotFoundError(f"token bucket module not found: {path}")
     key = str(path.resolve())
@@ -274,7 +292,7 @@ def _token_enabled_in_config(root):
     overrides). Only consulted when the bucket module cannot be loaded,
     to decide whether failing closed is required."""
     root = Path(root) if root else ROOT
-    files = [str(p) for base in (root, root / "hermes-skill" / "scripts")
+    files = [str(p) for base in (root, pipeline_scripts_dir(root))
              for p in (base / "app.config", base / "local.config",
                        base / "dev.config")]
     try:
