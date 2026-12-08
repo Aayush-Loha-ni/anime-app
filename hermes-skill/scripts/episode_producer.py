@@ -9420,6 +9420,174 @@ def find_chapter_file(chapter_num, chapters_dir=None):
     return None
 
 
+def _finish_episode(output, ver, scenes, scene_clips, dialogue_audios,
+                    chapter_num, dp, srt_path, vtt_path,
+                    _clip_checks, _clip_check_dir):
+    """Post-assembly tail of _produce_inner (Phases 8-9): rate/evolve,
+    EDL export, release report/package, opt-in publish, shorts +
+    thumbnail, done progress. Extracted verbatim; returns output."""
+    size_mb = output.stat().st_size / (1024 * 1024)
+    log(f"\n  DONE: {output.name} ({size_mb:.1f} MB)")
+    log(f"  Location: {output}")
+    # Phase 8: Rate + evolve (self-improving quality loop)
+    # ponytail: codex binds QA — the gate receipt and the assembly
+    # receipt must exist before rating. Keyed off the assembly version
+    # ACTUALLY used (`ver`), not a re-read of CONFIG: setting
+    # assembly_version="v1" in config.json used to switch off the QA
+    # receipt gate while v2 still ran, because this re-read CONFIG
+    # instead of using the resolved value.
+    _is_v2 = ver == "v2"
+    require_phase("qa", [
+        ("av-sync receipt present", (not _is_v2) or "qa_av_sync" in _LAST_ASSEMBLY),
+        ("assembly receipt present", (not _is_v2) or bool(_LAST_ASSEMBLY.get("scenes"))),
+    ])
+    log("\nPhase 8: Rating episode...")
+    free_comfyui_vram()
+    ensure_vlm()
+    # The clip-vs-still vision check, deferred out of the clip phase so it
+    # has the GPU to itself. Populates the same receipt key.
+    try:
+        _clip_vlm_flags = run_clip_still_checks(_clip_checks, scenes, chapter_num)
+        if _clip_vlm_flags:
+            _LAST_ASSEMBLY["clip_still_vlm_flags"] = _clip_vlm_flags
+        else:
+            _LAST_ASSEMBLY.pop("clip_still_vlm_flags", None)
+    except Exception as e:
+        # ponytail: loud, like the rating path below. This feeds
+        # _LAST_ASSEMBLY["clip_still_vlm_flags"] -> the release report,
+        # so a swallowed failure means the report silently claims the
+        # visual check passed.
+        log(f"  [FAIL] clip/still vision check failed — the release "
+            f"report will not reflect it: {type(e).__name__}: {e}", 1)
+    finally:
+        shutil.rmtree(_clip_check_dir, ignore_errors=True)
+    quality_log_entry = None
+    try:
+        quality_log_entry = rate_episode(chapter_num, scenes, scene_clips,
+                                         dialogue_audios, novel=current_novel_id())
+    except Exception as e:
+        # ponytail: LOUD, because this is not optional observability.
+        # quality_log.json is what evolve_quality() reads; a silent WARN
+        # left the file frozen and the tuner looping on stale history for
+        # days without anyone noticing. That is exactly how the
+        # NameError('_newest') from the quality_evolve split survived a
+        # 300-green test run and several real renders.
+        log(f"  [FAIL] Rating failed — the auto-tuner will not see this "
+            f"episode: {type(e).__name__}: {e}", 1)
+        import traceback
+        log("  " + traceback.format_exc().replace("\n", "\n  ")[:600], 2)
+        try:
+            from render_supervisor import record as _rec
+            _rec("warn", "rating failed (quality_log stale)",
+                 f"{type(e).__name__}: {str(e)[:120]}", resolved=False)
+        except Exception:
+            pass
+    finally:
+        stop_vlm()
+    try:
+        evolve_quality()
+    except Exception as e:
+        log(f"  [WARN] Evolve failed: {e}")
+    # Phase 9: Cost log + editable timeline export
+    try:
+        export_edl(chapter_num, scenes, output)
+    except Exception as e:
+        log(f"  [WARN] EDL export failed: {e}")
+    # Release report + release package (upgrade modules)
+    if _PIPELINE_UPGRADE:
+        try:
+            # The NOVEL's manifest, not the project's root one: a second
+            # novel has its own rights (a fan work's are non-commercial),
+            # and reading the legacy manifest let a fan-work episode come
+            # out of the release gate as if it were the owner's own work.
+            rights_manifest = load_rights_manifest(_asset(""))
+            _ow, _oh = get_output_dims()
+            report = create_release_report(chapter_num, scenes,
+                                          _LAST_ASSEMBLY,
+                                          rights_manifest=rights_manifest,
+                                          quality_log_entry=quality_log_entry,
+                                          expect_fps=float(CONFIG.get("fps", 24)),
+                                          expect_dims=(_ow, _oh))
+            save_release_report(report, Path(CONFIG["output_dir"]), chapter_num)
+            log(f"  Release report: {report['verdict']}", 1)
+            if report["verdict"] == "NOT_RELEASE_READY":
+                log(f"  [BLOCKER] Episode NOT release-ready — "
+                    f"{report['summary']['blockers']} blockers", 1)
+
+            _pkg = build_release_package(
+                chapter_num, output, scenes,
+                series_name=_novel_title(),
+                director_package=dp,
+                release_report=report,
+                rights_manifest=rights_manifest,
+                # ponytail: two caption standards shipped and the WORSE
+                # one was the deliverable. generate_subtitles (subtitle_
+                # generator.py) wraps to nothing and has no CPS concept —
+                # videos/ch002.srt hit 55 chars/line. The ASS-derived
+                # sidecar next to the mp4 enforces 42/17 and lands as
+                # chNNN_youtube.srt (measured 39/17.0). Prefer it; fall
+                # back to the generator's when captions are off.
+                srt_path=(_platform_srt(output) or srt_path),
+                vtt_path=vtt_path)
+            log("  Release package built", 1)
+
+            # Opt-in auto-publish. Default OFF; the owner turns it on in
+            # config.json (see pipeline/publisher.py for the per-platform
+            # caveats — Instagram needs a public video_url, TikTok needs an
+            # audited app for public posts).
+            # Lazy import on purpose: publisher pulls in httpx, and a box
+            # without httpx must not take the whole upgrade module set
+            # down through the top-of-file try/except ImportError.
+            _pub_on = bool((CONFIG.get("publish") or {}).get("enabled", False)) \
+                or CONFIG.get("publish_enabled") is True \
+                or str(CONFIG.get("publish_enabled") or "").lower() \
+                in ("1", "true", "yes", "on")
+            if _pub_on:
+                try:
+                    from pipeline.publisher import effective_publish_cfg, publish_package
+                    _pub = publish_package(_pkg, effective_publish_cfg(CONFIG), log=log)
+                    _ok = [p for p, r in (_pub.get("results") or {}).items()
+                           if isinstance(r, dict) and r.get("ok")]
+                    if _ok:
+                        log(f"  Published to: {', '.join(_ok)}", 1)
+                except Exception as e:
+                    log(f"  [WARN] Publish step failed: {e}", 1)
+
+            # Pass the pipeline-known facts. add_analytics_entry used to
+            # be called with the chapter number alone, so every render
+            # appended a metric-free row that polluted the last-5 window
+            # propose_experiments() reads.
+            add_analytics_entry(
+                _asset(""), chapter_num, novel=current_novel_id(),
+                quality_score=(quality_log_entry or {}).get("score"),
+                episode_seconds=_LAST_ASSEMBLY.get("streams", {}).get("video_duration"),
+                scene_count=len(scenes),
+                verdict=report.get("verdict"))
+        except Exception as e:
+            log(f"  [WARN] Release package failed: {e}", 1)
+
+    # M3: Shorts + thumbnail were dead code — wire after assembly,
+    # guarded so failures never block the shipped episode.
+    if bool(CONFIG.get("shorts_enabled", False)):
+        try:
+            _sh = build_shorts_cut(output, chapter_num, scenes)
+            log(f"  Shorts cut: {_sh}" if _sh else "  [WARN] Shorts cut failed", 1)
+        except Exception as e:
+            log(f"  [WARN] Shorts cut failed: {e}")
+    try:
+        _th = pick_thumbnail(CONFIG["images_dir"], chapter_num, scenes)
+        if _th:
+            log(f"  Thumbnail still: {Path(_th).name}", 1)
+    except Exception as e:
+        log(f"  [WARN] Thumbnail pick failed: {e}")
+    set_progress("done", 1, 1, f"{output.name}")
+    try:
+        (ROOT / "render_chapter").unlink()
+    except Exception:
+        pass
+    return output
+
+
 def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     try:
         LIVE_PROGRESS.unlink()
@@ -10746,166 +10914,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     output = assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, sub_path)
 
     if output and output.exists():
-        size_mb = output.stat().st_size / (1024 * 1024)
-        log(f"\n  DONE: {output.name} ({size_mb:.1f} MB)")
-        log(f"  Location: {output}")
-        # Phase 8: Rate + evolve (self-improving quality loop)
-        # ponytail: codex binds QA — the gate receipt and the assembly
-        # receipt must exist before rating. Keyed off the assembly version
-        # ACTUALLY used (`ver`), not a re-read of CONFIG: setting
-        # assembly_version="v1" in config.json used to switch off the QA
-        # receipt gate while v2 still ran, because this re-read CONFIG
-        # instead of using the resolved value.
-        _is_v2 = ver == "v2"
-        require_phase("qa", [
-            ("av-sync receipt present", (not _is_v2) or "qa_av_sync" in _LAST_ASSEMBLY),
-            ("assembly receipt present", (not _is_v2) or bool(_LAST_ASSEMBLY.get("scenes"))),
-        ])
-        log("\nPhase 8: Rating episode...")
-        free_comfyui_vram()
-        ensure_vlm()
-        # The clip-vs-still vision check, deferred out of the clip phase so it
-        # has the GPU to itself. Populates the same receipt key.
-        try:
-            _clip_vlm_flags = run_clip_still_checks(_clip_checks, scenes, chapter_num)
-            if _clip_vlm_flags:
-                _LAST_ASSEMBLY["clip_still_vlm_flags"] = _clip_vlm_flags
-            else:
-                _LAST_ASSEMBLY.pop("clip_still_vlm_flags", None)
-        except Exception as e:
-            # ponytail: loud, like the rating path below. This feeds
-            # _LAST_ASSEMBLY["clip_still_vlm_flags"] -> the release report,
-            # so a swallowed failure means the report silently claims the
-            # visual check passed.
-            log(f"  [FAIL] clip/still vision check failed — the release "
-                f"report will not reflect it: {type(e).__name__}: {e}", 1)
-        finally:
-            shutil.rmtree(_clip_check_dir, ignore_errors=True)
-        quality_log_entry = None
-        try:
-            quality_log_entry = rate_episode(chapter_num, scenes, scene_clips,
-                                             dialogue_audios, novel=current_novel_id())
-        except Exception as e:
-            # ponytail: LOUD, because this is not optional observability.
-            # quality_log.json is what evolve_quality() reads; a silent WARN
-            # left the file frozen and the tuner looping on stale history for
-            # days without anyone noticing. That is exactly how the
-            # NameError('_newest') from the quality_evolve split survived a
-            # 300-green test run and several real renders.
-            log(f"  [FAIL] Rating failed — the auto-tuner will not see this "
-                f"episode: {type(e).__name__}: {e}", 1)
-            import traceback
-            log("  " + traceback.format_exc().replace("\n", "\n  ")[:600], 2)
-            try:
-                from render_supervisor import record as _rec
-                _rec("warn", "rating failed (quality_log stale)",
-                     f"{type(e).__name__}: {str(e)[:120]}", resolved=False)
-            except Exception:
-                pass
-        finally:
-            stop_vlm()
-        try:
-            evolve_quality()
-        except Exception as e:
-            log(f"  [WARN] Evolve failed: {e}")
-        # Phase 9: Cost log + editable timeline export
-        try:
-            export_edl(chapter_num, scenes, output)
-        except Exception as e:
-            log(f"  [WARN] EDL export failed: {e}")
-        # Release report + release package (upgrade modules)
-        if _PIPELINE_UPGRADE:
-            try:
-                # The NOVEL's manifest, not the project's root one: a second
-                # novel has its own rights (a fan work's are non-commercial),
-                # and reading the legacy manifest let a fan-work episode come
-                # out of the release gate as if it were the owner's own work.
-                rights_manifest = load_rights_manifest(_asset(""))
-                _ow, _oh = get_output_dims()
-                report = create_release_report(chapter_num, scenes,
-                                              _LAST_ASSEMBLY,
-                                              rights_manifest=rights_manifest,
-                                              quality_log_entry=quality_log_entry,
-                                              expect_fps=float(CONFIG.get("fps", 24)),
-                                              expect_dims=(_ow, _oh))
-                save_release_report(report, Path(CONFIG["output_dir"]), chapter_num)
-                log(f"  Release report: {report['verdict']}", 1)
-                if report["verdict"] == "NOT_RELEASE_READY":
-                    log(f"  [BLOCKER] Episode NOT release-ready — "
-                        f"{report['summary']['blockers']} blockers", 1)
-
-                _pkg = build_release_package(
-                    chapter_num, output, scenes,
-                    series_name=_novel_title(),
-                    director_package=dp,
-                    release_report=report,
-                    rights_manifest=rights_manifest,
-                    # ponytail: two caption standards shipped and the WORSE
-                    # one was the deliverable. generate_subtitles (subtitle_
-                    # generator.py) wraps to nothing and has no CPS concept —
-                    # videos/ch002.srt hit 55 chars/line. The ASS-derived
-                    # sidecar next to the mp4 enforces 42/17 and lands as
-                    # chNNN_youtube.srt (measured 39/17.0). Prefer it; fall
-                    # back to the generator's when captions are off.
-                    srt_path=(_platform_srt(output) or srt_path),
-                    vtt_path=vtt_path)
-                log("  Release package built", 1)
-
-                # Opt-in auto-publish. Default OFF; the owner turns it on in
-                # config.json (see pipeline/publisher.py for the per-platform
-                # caveats — Instagram needs a public video_url, TikTok needs an
-                # audited app for public posts).
-                # Lazy import on purpose: publisher pulls in httpx, and a box
-                # without httpx must not take the whole upgrade module set
-                # down through the top-of-file try/except ImportError.
-                _pub_on = bool((CONFIG.get("publish") or {}).get("enabled", False)) \
-                    or CONFIG.get("publish_enabled") is True \
-                    or str(CONFIG.get("publish_enabled") or "").lower() \
-                    in ("1", "true", "yes", "on")
-                if _pub_on:
-                    try:
-                        from pipeline.publisher import effective_publish_cfg, publish_package
-                        _pub = publish_package(_pkg, effective_publish_cfg(CONFIG), log=log)
-                        _ok = [p for p, r in (_pub.get("results") or {}).items()
-                               if isinstance(r, dict) and r.get("ok")]
-                        if _ok:
-                            log(f"  Published to: {', '.join(_ok)}", 1)
-                    except Exception as e:
-                        log(f"  [WARN] Publish step failed: {e}", 1)
-
-                # Pass the pipeline-known facts. add_analytics_entry used to
-                # be called with the chapter number alone, so every render
-                # appended a metric-free row that polluted the last-5 window
-                # propose_experiments() reads.
-                add_analytics_entry(
-                    _asset(""), chapter_num, novel=current_novel_id(),
-                    quality_score=(quality_log_entry or {}).get("score"),
-                    episode_seconds=_LAST_ASSEMBLY.get("streams", {}).get("video_duration"),
-                    scene_count=len(scenes),
-                    verdict=report.get("verdict"))
-            except Exception as e:
-                log(f"  [WARN] Release package failed: {e}", 1)
-
-        # M3: Shorts + thumbnail were dead code — wire after assembly,
-        # guarded so failures never block the shipped episode.
-        if bool(CONFIG.get("shorts_enabled", False)):
-            try:
-                _sh = build_shorts_cut(output, chapter_num, scenes)
-                log(f"  Shorts cut: {_sh}" if _sh else "  [WARN] Shorts cut failed", 1)
-            except Exception as e:
-                log(f"  [WARN] Shorts cut failed: {e}")
-        try:
-            _th = pick_thumbnail(CONFIG["images_dir"], chapter_num, scenes)
-            if _th:
-                log(f"  Thumbnail still: {Path(_th).name}", 1)
-        except Exception as e:
-            log(f"  [WARN] Thumbnail pick failed: {e}")
-        set_progress("done", 1, 1, f"{output.name}")
-        try:
-            (ROOT / "render_chapter").unlink()
-        except Exception:
-            pass
-        return output
+        return _finish_episode(output, ver, scenes, scene_clips,
+                               dialogue_audios, chapter_num, dp, srt_path,
+                               vtt_path, _clip_checks, _clip_check_dir)
 
     log("  Assembly failed")
     return None

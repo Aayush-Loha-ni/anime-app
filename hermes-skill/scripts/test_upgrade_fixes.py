@@ -2945,7 +2945,9 @@ class SpeedWithoutQualityLossTests(unittest.TestCase):
                       "the clip phase must QUEUE the check")
         self.assertNotIn("_vlm_clip_matches_still(", body,
                          "the check must not run while ComfyUI owns the GPU")
-        # ...and Phase 8 must actually run it
+        # ...and Phase 8 must actually run it (now in _finish_episode,
+        # the extracted post-assembly tail)
+        body = inspect.getsource(ep._finish_episode)
         self.assertIn("run_clip_still_checks(_clip_checks", body)
         # Phase 8 is after free_comfyui_vram() + ensure_vlm()
         i_free = body.index("free_comfyui_vram()")
