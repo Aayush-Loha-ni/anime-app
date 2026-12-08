@@ -60,6 +60,12 @@ jobs:
           $tauri = (Get-Content desktop-tauri/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           if ($code -ne $want -or $tauri -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri" }
 
+      - name: Run app tests
+        shell: powershell
+        run: |
+          python -m pip install -r installer/requirements.txt
+          python -m unittest discover -s anime_app -t anime_app -p "test_*.py"
+
       - name: Build embedded-python sidecar
         shell: powershell
         run: python desktop-tauri/scripts/build_sidecar.py

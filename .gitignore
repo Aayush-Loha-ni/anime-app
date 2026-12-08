@@ -111,3 +111,6 @@ characters/props.json
 /pinned.json
 /rights_manifest.json
 /memory.md
+
+# Runtime novel library (per-machine data; installs start empty)
+novels/

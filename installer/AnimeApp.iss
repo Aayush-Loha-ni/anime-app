@@ -18,6 +18,7 @@ AppId={{7E3A1C4E-9B2D-4A61-8F0E-2C5D6B7A8010}
 AppName=Anime Creator
 AppVersion={#AppVersion}
 AppPublisher=Anime Creator
+LicenseFile=..\LICENSE
 DefaultDirName={localappdata}\Programs\AnimeApp
 DefaultGroupName=Anime Creator
 DisableProgramGroupPage=yes

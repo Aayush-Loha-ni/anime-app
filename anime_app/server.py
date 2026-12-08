@@ -531,8 +531,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     # Self-hosted fonts (Phase 2 item 18): explicit route with font/woff2 --
     # StaticFiles guesses octet-stream for .woff2 here, which some browsers
     # reject for @font-face.
-    _FONTS = {"inter-var.woff2", "jetbrains-mono-400.woff2",
-              "jetbrains-mono-600.woff2"}
+    _FONTS = {"inter-var.woff2", "jetbrains-mono-400.woff2"}
 
     @app.get("/static/fonts/{name}")
     def font_file(name: str):
