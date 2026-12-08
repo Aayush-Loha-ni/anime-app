@@ -10,8 +10,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# Dev layout (root hermes-skill/) and installed layout (vendored under
-# anime_app/) both work; shipped packages only have the vendored tree.
+# Dev layout (root hermes-skill/) and installed layout (staged under
+# anime_app/) both work; shipped packages only have the staged tree.
 for _cand in (ROOT / "anime_app" / "hermes-skill" / "scripts",
               ROOT / "hermes-skill" / "scripts"):
     if (_cand / "episode_producer.py").is_file():

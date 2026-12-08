@@ -28,14 +28,20 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "scripts"
 
-EXCLUDE_NAMES = {"config.json", "config.template.json"}
+EXCLUDE_NAMES = {"config.json", "config.template.json",
+                 # per-machine cascade overrides (pipeline/config.py reads
+                 # these from the scripts dir) -- staging one would ship
+                 # the build machine's local config/secrets.
+                 "local.config", "dev.config", ".env",
+                 "local.yaml", "dev.yaml"}
+EXCLUDE_SUFFIXES = (".bak-animeapp", ".pyc", ".pyo")
 
 # Exact-string depth transforms, root form -> staged form. Each must occur
 # exactly once in its file; the script fails loudly otherwise.
 TRANSFORMS = {
     "episode_producer.py": [
         (b"ROOT = Path(__file__).parent.parent.parent  # Anime Series root",
-         b"ROOT = Path(__file__).parent.parent.parent.parent  # Anime Series root (vendored: +1 level)"),
+         b"ROOT = Path(__file__).parent.parent.parent.parent  # Anime Series root (staged: +1 level)"),
     ],
     "pipeline_server.py": [
         (b"ROOT = Path(__file__).parent.parent.parent",
@@ -57,7 +63,7 @@ TRANSFORMS = {
     ],
     "pipeline/config.py": [
         (b"root = scripts.parent.parent  # <project-root>",
-         b"root = scripts.parent.parent.parent  # <project-root> (vendored: +1 level)"),
+         b"root = scripts.parent.parent.parent  # <project-root> (staged: +1 level)"),
     ],
     "pipeline/config_loader.py": [
         (b"mod_root = here.parents[3] if len(here.parents) > 3 else here.parent",
@@ -106,13 +112,21 @@ def wanted() -> list[Path]:
     for p in sorted(SRC.rglob("*")):
         if not p.is_file() or "__pycache__" in p.parts:
             continue
-        if p.name.startswith("test_") or p.name in EXCLUDE_NAMES:
+        if p.name.startswith("test_") or p.name in EXCLUDE_NAMES \
+                or p.name.startswith("config.json.tmp-") \
+                or p.name.endswith(EXCLUDE_SUFFIXES):
             continue
         out.append(p.relative_to(SRC))
     return out
 
 
 def main(dest: Path):
+    # Refuse to stage onto/inside the source tree: transforms applied
+    # in-place would corrupt the canonical root forms (and re-running
+    # staging over its own output ratchets .parent anchors).
+    dest_r, src_r = Path(dest).resolve(), SRC.resolve()
+    if dest_r == src_r or dest_r.is_relative_to(src_r):
+        raise SystemExit(f"refusing to stage into the source tree: {dest}")
     files = wanted()
     for rel in files:
         out = dest / rel
@@ -141,12 +155,14 @@ def generate_template(config_path: Path, dest_path: Path):
     def home_token(s):
         if not isinstance(s, str) or not s:
             return s
+        if home and s.lower() == home.lower():
+            return "__HOME__"
         out = s
         if home:
             out = out.replace(home + "\\", "__HOME__\\")
             out = out.replace(home.replace("\\", "/") + "/", "__HOME__/")
-        out = re.sub(r"[A-Za-z]:\\Users\\[^\\]+\\", r"__HOME__\\", out)
-        out = re.sub(r"[A-Za-z]:/Users/[^/]+/", "__HOME__/", out)
+        out = re.sub(r"[A-Za-z]:\\Users\\[^\\]+\\", r"__HOME__\\", out, flags=re.I)
+        out = re.sub(r"[A-Za-z]:/Users/[^/]+/", "__HOME__/", out, flags=re.I)
         return out
 
     def walk(o):
@@ -185,6 +201,20 @@ def generate_template(config_path: Path, dest_path: Path):
     cfg = walk(cfg)
     for key in [k for k in cfg if k.endswith("_api_key") or k.startswith("publish_")]:
         del cfg[key]
+
+    def strip_secrets(o, in_publish=False):
+        # Recursive backstop: *_api_key at any depth, and token/secret/
+        # password keys inside the publish subtree, never ship.
+        if isinstance(o, dict):
+            for k in [k for k in o
+                      if k.lower().endswith("_api_key")
+                      or (in_publish and any(w in k.lower()
+                                             for w in ("token", "secret", "password")))]:
+                del o[k]
+            for k, v in o.items():
+                strip_secrets(v, in_publish or k == "publish")
+
+    strip_secrets(cfg)
     pub = cfg.get("publish")
     if isinstance(pub, dict):
         pub["enabled"] = False

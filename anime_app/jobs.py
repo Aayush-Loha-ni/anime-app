@@ -39,14 +39,15 @@ def pipeline_scripts_dir(root=None):
     """Pipeline scripts dir under a layout root: shipped staged copy
     first, dev tree second; shipped path when neither exists (the
     shipped write target). <root> defaults to this install's root.
-    Candidates must hold a sentinel (episode_producer.py or the wizard
-    template) -- a bare exists() check is fooled by leftover husks of a
-    deleted vendored tree (gitignored config.json + __pycache__ only)."""
-    root = Path(root) if root else ROOT
+    Candidate sentinel is episode_producer.py ONLY: a template-only husk
+    (wizard output without code) must not shadow a complete dev tree,
+    and a bare exists() is fooled by leftover husks (config.json +
+    __pycache__). Setup fixtures that stage a template-only dir still
+    resolve correctly via the shipped-path fallback below."""
+    root = Path(root) if root and str(root) != "." else ROOT
     for cand in (root / "anime_app" / "hermes-skill" / "scripts",
                  root / "hermes-skill" / "scripts"):
-        if (cand / "episode_producer.py").is_file() \
-                or (cand / "config.template.json").is_file():
+        if (cand / "episode_producer.py").is_file():
             return cand
     return root / "anime_app" / "hermes-skill" / "scripts"
 
@@ -80,7 +81,13 @@ def novels_module():
         sys.modules[spec.name] = mod  # dataclasses look the module up here
         spec.loader.exec_module(mod)
         _novels_mod = mod
-    except Exception:
+    except Exception as e:
+        # Loud, not silent: a broken resolver must not degrade to the
+        # shim unnoticed (wrong novel lists look like data bugs).
+        logger.warning("pipeline/novels.py load failed from %s (%s: %s); "
+                       "falling back to the local shim",
+                       path, type(e).__name__, e)
+        sys.modules.pop("anime_novels", None)
         class _Shim:  # minimal stand-in, same call shapes as pipeline.novels
             @staticmethod
             def novels_dir(root=None):
@@ -243,10 +250,17 @@ def _read_lock_pid(fh):
 
 def _load_json_util(scripts):
     """Load hermes-skill/scripts/json_util.py by path as 'json_util'
-    (tokens.py imports it top-level). Reuses an already-loaded module."""
-    if "json_util" in sys.modules:
-        return sys.modules["json_util"]
+    (tokens.py imports it top-level). Reuses an already-loaded module
+    only when it came from the requested path -- a module cached from
+    the other layout (dev vs shipped in one process) must not win."""
     path = Path(scripts) / "json_util.py"
+    existing = sys.modules.get("json_util")
+    if existing is not None:
+        have = getattr(existing, "__file__", None)
+        if have and Path(have).resolve() == path.resolve():
+            return existing
+        if not path.is_file():
+            return existing
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location("json_util", path)

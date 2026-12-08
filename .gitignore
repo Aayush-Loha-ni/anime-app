@@ -89,6 +89,9 @@ cosy-server/variants33/direct/
 # Installer build staging + output (regenerable via installer\make_installer.ps1)
 installer/build/
 dist/
+# In-place staged/dogfood pipeline trees + their wizard-written config:
+# a leftover husk here must never become addable (holds API keys).
+anime_app/hermes-skill/
 # Config backups + per-machine overrides hold the same secrets class as
 # config.json (setup.py writes config.json.bak-animeapp with full keys;
 # app.config's cascade reads local.config/dev.config; config_loader

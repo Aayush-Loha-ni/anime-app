@@ -66,20 +66,32 @@ function HomeToken($s) {
     return $out
 }
 
+# Python (3.11+) is required BEFORE wiping staging: stage_pipeline.py runs
+# on it, and a late/missing check would destroy the previous staging tree
+# before failing. Get-Command alone passes the Microsoft Store stub.
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    throw "python not found on PATH -- required to stage hermes-skill/scripts (hermes-skill/stage_pipeline.py)"
+}
+python -c "import sys; exit(0 if sys.version_info[0:2] >= (3,11) else 1)"
+if ($LASTEXITCODE -ne 0) { throw "Python 3.11+ required to stage hermes-skill/scripts (found: $(python --version 2>&1))" }
+
 Write-Host "Staging -> $Staging"
 if (Test-Path $Staging) { Remove-Item $Staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Staging | Out-Null
 
 Copy-Tree (Join-Path $Root 'anime_app') (Join-Path $Staging 'anime_app') `
-    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json')
+    @('__pycache__', 'logs', 'kits', '.pytest_cache') @('jobs.db', 'jobs.db-wal', 'jobs.db-shm', 'jobs.db.singleton', 'jobs.db.corrupt-*', '*.pyc', 'test_*.py', 'config.json', '*.bak-animeapp', '.env', 'local.config', 'dev.config', 'local.yaml', 'dev.yaml')
+# A husk anime_app/hermes-skill/ copied in from a dirty dev tree (leftover
+# staged copy or wizard output) must not survive into the shipment:
+# stage_pipeline.py writes fresh files but never deletes extras.
+$husk = Join-Path $Staging 'anime_app\hermes-skill'
+if (Test-Path $husk) { Remove-Item $husk -Recurse -Force }
 # The pipeline (hermes-skill/scripts + pipeline_server + modules) is STAGED
 # into anime_app/hermes-skill/scripts from the root tree at build time by
 # hermes-skill/stage_pipeline.py (depth transforms applied; no test_*.py,
 # no config.json) -- fail loudly if python is missing/fails rather than
-# shipping an app with no pipeline.
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    throw "python not found on PATH -- required to stage hermes-skill/scripts (hermes-skill/stage_pipeline.py)"
-}
+# shipping an app with no pipeline. (Python presence/version checked
+# before the staging wipe above.)
 & python (Join-Path $Root 'hermes-skill\stage_pipeline.py') (Join-Path $Staging 'anime_app\hermes-skill\scripts')
 if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py failed (rc=$LASTEXITCODE)" }
 # pipeline/config.yaml ships verbatim and carries the dev machine's

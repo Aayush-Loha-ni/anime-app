@@ -176,8 +176,12 @@ def copy_sources(app_src, app_dst):
                 out.append(n)
             elif n.endswith(".pyc"):
                 out.append(n)
+            elif n.endswith(".bak-animeapp") or n in (
+                    ".env", "local.config", "dev.config",
+                    "local.yaml", "dev.yaml"):
+                out.append(n)  # per-machine config/secrets class; never ship
             elif str(p).replace("\\", "/") == "hermes-skill/scripts/config.json":
-                out.append(n)  # local secrets/config; config.template.json stays
+                out.append(n)  # local secrets/config; template is generated below
         return out
 
     shutil.copytree(app_src, app_dst, ignore=ignore)
@@ -311,10 +315,28 @@ def main():
             if launcher.is_file():
                 launcher.unlink()
     copy_sources(repo / "anime_app", app_dst)
+    # A husk anime_app/hermes-skill/ in the source tree (leftover staged
+    # copy) must not survive: staging writes fresh files, never deletes.
+    husk = app_dst / "hermes-skill"
+    if husk.exists():
+        shutil.rmtree(husk)
     # anime_app/ carries no checked-in pipeline copy; stage it from the
     # root hermes-skill/scripts tree (same transforms as the installer).
     run([sys.executable, str(repo / "hermes-skill" / "stage_pipeline.py"),
          str(app_dst / "hermes-skill" / "scripts")])
+    # Tokenize the staged pipeline/config.yaml exactly like the installer
+    # (HomeToken): the root copy carries this machine's ComfyUI paths.
+    yaml_path = app_dst / "hermes-skill" / "scripts" / "pipeline" / "config.yaml"
+    if yaml_path.is_file():
+        import re as _re
+        _home = os.environ.get("USERPROFILE") or str(Path.home())
+        _txt = yaml_path.read_text(encoding="utf-8")
+        if _home:
+            _txt = _txt.replace(_home + "\\", "__HOME__\\")
+            _txt = _txt.replace(_home.replace("\\", "/") + "/", "__HOME__/")
+        _txt = _re.sub(r"[A-Za-z]:\\Users\\[^\\]+\\", r"__HOME__\\", _txt, flags=_re.I)
+        _txt = _re.sub(r"[A-Za-z]:/Users/[^/]+/", "__HOME__/", _txt, flags=_re.I)
+        yaml_path.write_text(_txt, encoding="utf-8")
     # The wizard template is generated (never copied): same shared
     # generator the installer uses, so sidecar-only builds keep a
     # working Connect-models wizard instead of the {} fallback.
@@ -324,9 +346,11 @@ def main():
              "--template", str(root_cfg),
              str(app_dst / "hermes-skill" / "scripts" / "config.template.json")])
     else:
-        print("warning: root config.json missing -- sidecar ships without "
-              "config.template.json (setup wizard falls back to defaults)",
-              file=sys.stderr)
+        # Fail loud like the installer: a checkout without the tracked
+        # root config.json is broken; silently shipping a template-less
+        # wizard ({} fallback) hides it.
+        raise SystemExit("root config.json missing -- cannot generate "
+                         "config.template.json for the sidecar")
 
     binaries.mkdir(parents=True, exist_ok=True)
     for name in ("anime-server-x86_64-pc-windows-msvc.exe", "anime-server.exe"):

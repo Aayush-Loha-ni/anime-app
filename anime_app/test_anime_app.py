@@ -962,7 +962,7 @@ class SettingsRedactionTests(AnimeAppCase):
 
 
 class HostedProducerTests(AnimeAppCase):
-    """Hosted-API branches in the vendored producer, exercised with the
+    """Hosted-API branches in the producer, exercised with the
     transport patched at the module seams (http_post_json / requests.post)
     and real files asserted on disk."""
 
