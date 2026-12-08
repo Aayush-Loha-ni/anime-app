@@ -108,12 +108,15 @@ class PrepTests(VoiceCase):
         work_dir = self.cosy / "voice_work" / result["work_id"]
         self.assertTrue(work_dir.is_dir())
         self.assertEqual(result["transcript"], TRANSCRIPT)
-        self.assertEqual(Path(result["ref_wav"]), work_dir / "ref_24k.wav")
+        # resolve() both sides: CI temp dirs arrive via 8.3 short names
+        # (RUNNER~1) while voice.py returns resolved long paths.
+        self.assertEqual(Path(result["ref_wav"]).resolve(),
+                         (work_dir / "ref_24k.wav").resolve())
         self.assertTrue(Path(result["ref_wav"]).is_file())
         cmd, cwd = runner.calls[0]
         self.assertEqual(Path(cmd[1]).name, "prep_ref.py")
         self.assertIn("--dry-run", cmd)  # must never touch live ref.json
-        self.assertEqual(Path(cwd), self.cosy)
+        self.assertEqual(Path(cwd).resolve(), self.cosy.resolve())
         # live ref.json untouched by prep
         self.assertEqual(json.loads((self.cosy / "ref.json").read_text()),
                          self.old_ref)
