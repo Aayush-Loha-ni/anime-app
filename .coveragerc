@@ -1,0 +1,18 @@
+# Branch coverage measured 2026-12-08 (both suites, deps venv): 57%
+# production-only. Floor = measured minus margin for runner variance
+# (CI skips live-machine tests the dev box runs). Raise only in the
+# commit that pushes measured coverage up -- never lower to pass.
+[run]
+branch = true
+source =
+    anime_app
+    hermes-skill/scripts
+omit =
+    */anime_app/hermes-skill/*
+    */test_*.py
+
+[report]
+fail_under = 54
+omit =
+    */anime_app/hermes-skill/*
+    */test_*.py
