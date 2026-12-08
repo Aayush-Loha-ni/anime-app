@@ -467,53 +467,10 @@ def _redo_detail(body):
     return str(detail)[:500] if detail else ""
 
 
-def create_app(store=None, root=None, kit_dir=None, service_starter=None,
-               supervisor_enabled=None):
-    # Lazy default store: merely importing this module (uvicorn server:app,
-    # or the test suite) must not open the production jobs.db -- JobStore's
-    # boot recovery would mark a genuinely running job "interrupted".
-    holder = {"store": store}
-    injected_store = store is not None
-    sup_holder = {"sup": None}
-
-    def get_store():
-        if holder["store"] is None:
-            holder["store"] = JobStore(root=root,
-                                       quality_applier=clients.apply_quality)
-            app.state.store = holder["store"]
-        return holder["store"]
-
-    def get_supervisor():
-        if sup_holder["sup"] is None:
-            sup_holder["sup"] = Supervisor(store=get_store(), root=root)
-        return sup_holder["sup"]
-
-    def supervisor_on():
-        # Real runs (uvicorn server:app, no injected store) supervise by
-        # default; tests inject a store and stay quiet unless they ask.
-        # ANIME_APP_SUPERVISOR=0/1 overrides either way.
-        if supervisor_enabled is not None:
-            return bool(supervisor_enabled)
-        env = os.environ.get("ANIME_APP_SUPERVISOR")
-        if env is not None:
-            return env != "0"
-        return not injected_store
-
-    @asynccontextmanager
-    async def lifespan(app):
-        get_store().start()
-        if supervisor_on():
-            get_supervisor().start()
-        yield
-        if sup_holder["sup"] is not None:
-            sup_holder["sup"].stop()
-        get_store().stop()
-
-    app = FastAPI(title="Anime App", lifespan=lifespan)
-    app.state.store = holder["store"]
-    app.state.root = root
-    app.state.kit_dir = kit_dir
-
+def _register_static_setup_routes(app, root, service_starter):
+    """Static index/fonts/styles, health, keepawake and the setup-wizard
+    routes. Peeled verbatim out of create_app (behavior unchanged);
+    called at the same position so route matching order is preserved."""
     @app.get("/")
     def index():
         return FileResponse(STATIC_INDEX, media_type="text/html")
@@ -594,6 +551,56 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     @app.get("/api/setup/downloads")
     def setup_downloads():
         return {"downloads": setup_mod.download_statuses()}
+
+
+def create_app(store=None, root=None, kit_dir=None, service_starter=None,
+               supervisor_enabled=None):
+    # Lazy default store: merely importing this module (uvicorn server:app,
+    # or the test suite) must not open the production jobs.db -- JobStore's
+    # boot recovery would mark a genuinely running job "interrupted".
+    holder = {"store": store}
+    injected_store = store is not None
+    sup_holder = {"sup": None}
+
+    def get_store():
+        if holder["store"] is None:
+            holder["store"] = JobStore(root=root,
+                                       quality_applier=clients.apply_quality)
+            app.state.store = holder["store"]
+        return holder["store"]
+
+    def get_supervisor():
+        if sup_holder["sup"] is None:
+            sup_holder["sup"] = Supervisor(store=get_store(), root=root)
+        return sup_holder["sup"]
+
+    def supervisor_on():
+        # Real runs (uvicorn server:app, no injected store) supervise by
+        # default; tests inject a store and stay quiet unless they ask.
+        # ANIME_APP_SUPERVISOR=0/1 overrides either way.
+        if supervisor_enabled is not None:
+            return bool(supervisor_enabled)
+        env = os.environ.get("ANIME_APP_SUPERVISOR")
+        if env is not None:
+            return env != "0"
+        return not injected_store
+
+    @asynccontextmanager
+    async def lifespan(app):
+        get_store().start()
+        if supervisor_on():
+            get_supervisor().start()
+        yield
+        if sup_holder["sup"] is not None:
+            sup_holder["sup"].stop()
+        get_store().stop()
+
+    app = FastAPI(title="Anime App", lifespan=lifespan)
+    app.state.store = holder["store"]
+    app.state.root = root
+    app.state.kit_dir = kit_dir
+
+    _register_static_setup_routes(app, root, service_starter)
 
     @app.get("/api/novels")
     def novels():
