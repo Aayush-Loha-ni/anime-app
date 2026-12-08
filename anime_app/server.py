@@ -70,40 +70,30 @@ class CreateJobReq(BaseModel):
     overrides: dict | None = None  # per-render settings, dashboard schema rules
 
 
-# Mirror of pipeline_server SETTINGS_SCHEMA (key -> (type, min, max, options)).
-# platform/quality are excluded: they are first-class job fields above.
-OVERRIDE_SCHEMA = {
-    "fps": ("int", 8, 120, None),
-    "max_scene_clip_sec": ("float", 1.0, 60.0, None),
-    "beat_min_sec": ("float", 0.0, 60.0, None),
-    "encode_crf": ("int", 12, 28, None),
-    "burn_crf": ("int", 12, 28, None),
-    "still_width": ("int", 256, 4096, None),
-    "still_height": ("int", 256, 4096, None),
-    "h3_steps": ("int", 1, 100, None),
-    "subtitles": ("bool", None, None, None),
-    "kinetic_captions": ("bool", None, None, None),
-    "caption_outline": ("int", 0, 10, None),
-    "caption_safe_margin_v": ("int", 0, 800, None),
-    "shorts_enabled": ("bool", None, None, None),
-    "voice_speed": ("float", 0.5, 2.0, None),
-    "narration_gap": ("float", 0.0, 1.0, None),
-    "narration_only": ("bool", None, None, None),
-    "lipsync_engine": ("select", None, None, ["echo", "latentsync", "s2v"]),
-    "echo_enabled": ("bool", None, None, None),
-    "music_volume": ("float", 0.0, 0.5, None),
-    "audio_ducking": ("bool", None, None, None),
-    "lufs_target": ("float", -30.0, 0.0, None),
-    "music_track": ("string", None, None, None),
-    "animation_style": ("select", None, None,
-                        ["cinematic", "retro-cel", "painterly", "gothic", "noir", "soft", "chibi"]),
-    "image_seed_base": ("int", 0, 999999, None),
-    "image_cfg": ("float", 0.0, 4.0, None),
-    "face_check_enabled": ("bool", None, None, None),
-    "face_check_max_reframes": ("int", 2, 6, None),
-    "motion_prompt_extend": ("bool", None, None, None),
-    "h3_continuity_relay": ("bool", None, None, None),
-}
+# Per-render override schema DERIVED from pipeline_server.SETTINGS_SCHEMA
+# (key -> (type, min, max, options)) -- the dashboard schema is the single
+# source, so the two can't drift. Excluded: platform/quality (first-class
+# job fields above) and the APIs/Publish groups (provider endpoints, API
+# keys, publish tokens must never ride along in job rows). If the pipeline
+# server can't import (broken pipeline tree), overrides fail closed to
+# "unknown setting" 422s instead of taking the whole app down; the parity
+# test in test_anime_app.py catches a broken derivation in CI.
+def _derive_override_schema():
+    try:
+        import pipeline_server as _ps
+    except Exception:
+        return {}
+    out = {}
+    for spec in _ps.SETTINGS_SCHEMA:
+        key = spec["key"]
+        if key in ("platform", "quality") or spec.get("group") in ("APIs", "Publish"):
+            continue
+        out[key] = (spec["type"], spec.get("min"), spec.get("max"),
+                    spec.get("options"))
+    return out
+
+
+OVERRIDE_SCHEMA = _derive_override_schema()
 SCENE_EDITABLE = {"narration", "dialogue", "image_prompt", "shot_size",
                   "camera_move", "mood", "angle", "animation_hint",
                   "animation_style", "camera_lens", "camera_focal",

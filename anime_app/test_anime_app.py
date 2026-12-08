@@ -877,9 +877,10 @@ class SettingsBoundsInvariantTests(AnimeAppCase):
         self.assertEqual(violations, [])
 
     def test_app_override_schema_matches_pipeline_settings_schema(self):
-        # server.OVERRIDE_SCHEMA mirrors pipeline_server SETTINGS_SCHEMA
-        # by hand. Drift = the Studio UI offers a per-render setting the
-        # app server then 422s (or accepts one the pipeline ignores).
+        # server.OVERRIDE_SCHEMA is derived from pipeline_server
+        # SETTINGS_SCHEMA at import. This guards the derivation itself:
+        # a broken filter (wrong copy imported, predicate drift) must
+        # fail loudly here, not as silent 422s in the Studio UI.
         import ast
 
         def assign(tree, name):
