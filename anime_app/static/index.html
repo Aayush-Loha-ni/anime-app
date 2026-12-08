@@ -741,8 +741,16 @@ function showView(name, focus) {
   if (name === "settings" && $("settings-form") && !$("settings-form").dataset.loaded) {
     loadSettings();
   }
-  if (name === "studio") loadStudioScenes(false);
   if (name === "studio") {
+    loadStudioScenes(false);
+    // Attach to whatever is rendering NOW: this tab may never have watched
+    // the job (render started from Create, another tab, or the API), and
+    // Studio progress otherwise falsely reads "Nothing rendering yet".
+    refreshJobs().then(jobs => {
+      const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
+      if (active) { if (watchId !== active.id) watchJob(active.id); else updateStudioProgress(active); }
+      else if (!watchId) updateStudioProgress(null);
+    });
     const pl = $("problems-list");
     if (pl && !pl.dataset.autoloaded) { pl.dataset.autoloaded = "1"; refreshProblems(); }
   }
