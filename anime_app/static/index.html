@@ -173,7 +173,7 @@
   .style-thumb:hover { background:transparent; border:none; }
   .style-thumb img { width:84px; height:56px; object-fit:cover; border-radius:6px; display:block; }
   .style-thumb span { display:block; font-size:11px; text-align:center; margin-top:3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .style-thumb[aria-pressed="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
+  .style-thumb[aria-pressed="true"] img, .style-thumb[aria-checked="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
   .set-style-grid { flex:1; min-width:0; margin-top:0; flex-wrap:wrap; overflow:visible; }
   #style-hover-pop { position:fixed; z-index:80; width:344px; max-width:92vw; background:var(--panel2);
     border:1px solid var(--line2); border-radius:10px; padding:8px; pointer-events:none;
@@ -332,7 +332,7 @@
       <p id="novel-style" class="dim"></p>
       <button id="approve-rights-btn" class="small">Approve rights</button>
       <label for="chapter">Chapter</label><select id="chapter"></select>
-      <label for="quality">Quality</label>
+      <label>Quality</label>
       <div class="seg" role="group" aria-label="Quality">
         <button type="button" class="seg-btn on" data-seg-for="quality" data-seg-val="fast" aria-pressed="true">Fast</button>
         <button type="button" class="seg-btn" data-seg-for="quality" data-seg-val="final" aria-pressed="false">Final</button>
@@ -341,7 +341,7 @@
       <select id="quality" class="hidden" aria-hidden="true" tabindex="-1"><option value="fast">Fast (draft clips)</option><option value="final">Final (full quality)</option></select>
       <label for="platform">Platform</label>
       <select id="platform"><option value="youtube">YouTube (16:9)</option><option value="landscape">Landscape</option><option value="tiktok">Vertical 9:16 (TikTok/Reels/Shorts)</option></select>
-      <label for="ov-subtitles">Captions</label>
+      <label>Captions</label>
       <div class="seg" role="group" aria-label="Captions">
         <button type="button" class="seg-btn on" data-seg-for="ov-subtitles" data-seg-val="1" aria-pressed="true">Burned in</button>
         <button type="button" class="seg-btn" data-seg-for="ov-subtitles" data-seg-val="0" aria-pressed="false">Sidecar .srt only</button>
@@ -459,7 +459,7 @@
     </section>
     <section class="panel" id="panel-studio-progress" style="margin-top:16px">
       <h2>Progress</h2>
-      <p id="studio-phase" class="dim">Nothing rendering yet</p>
+      <p id="studio-phase" aria-live="polite" class="dim">Nothing rendering yet</p>
       <div class="barrow"><div class="bar" id="studio-bar" role="progressbar" aria-label="Render progress (Studio)" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="studio-bar-fill"></div></div><span id="studio-bar-pct" class="mono">0%</span></div>
       <div class="row" id="studio-steps" style="margin-top:8px"></div>
       <pre id="studio-log" class="log" style="height:140px">Log will appear here while rendering…</pre>
@@ -527,7 +527,7 @@
   <section class="view" data-view="connect" tabindex="-1"><div class="connect-grid">
     <section class="panel" id="panel-connect">
       <h2>Connect models</h2>
-      <p id="su-status" class="dim">First run? Detect your installed llama.cpp / ComfyUI, apply, then start the services.</p>
+      <p id="su-status" aria-live="polite" class="dim">First run? Detect your installed llama.cpp / ComfyUI, apply, then start the services.</p>
       <label for="su-llama-exe">llama-server.exe</label><input type="text" id="su-llama-exe">
       <label for="su-llm-gguf">Script model (.gguf)</label><input type="text" id="su-llm-gguf">
       <label for="su-llm-vlm-gguf">Vision model (.gguf, optional)</label><input type="text" id="su-llm-vlm-gguf">
@@ -539,7 +539,7 @@
         <button id="su-apply" class="small">Apply settings</button>
         <button id="su-start" class="small">Start services</button>
       </div>
-      <p id="su-msg" class="err"></p>
+      <p id="su-msg" aria-live="polite" class="err"></p>
       <div class="row" style="margin-top:6px">
         <button id="su-resolve" class="small">Resolve blocking issues</button>
       </div>
@@ -583,7 +583,7 @@
 <div id="cmdk" class="hidden" role="dialog" aria-modal="true" aria-label="Command palette">
   <div class="cmdk-panel">
     <input type="text" id="cmdk-input" placeholder="Jump to…" aria-label="Command search" autocomplete="off" aria-activedescendant="">
-    <div id="cmdk-list" role="listbox" aria-label="Commands"></div>
+    <div id="cmdk-list" aria-label="Commands"></div>
   </div>
 </div>
 <div id="style-hover-pop" class="hidden" aria-hidden="true"><img alt=""><div class="style-hover-label"></div></div>
@@ -712,7 +712,10 @@ document.querySelectorAll("[data-seg-for]").forEach(btn => btn.onclick = () => {
 // True multi-view routing: views toggle via [hidden]; nothing unmounts, polling keeps running.
 const VIEWS = ["create", "storyboard", "history", "studio", "settings", "connect"];
 const LEGACY = { "#panel-create": "create", "#panel-storyboard": "storyboard", "#panel-history": "history",
-                 "#panel-dashboard": "studio", "#panel-settings": "settings", "#panel-connect": "connect" };
+                 "#panel-dashboard": "studio", "#panel-settings": "settings", "#panel-connect": "connect",
+                 "#panel-studio-episode": "studio", "#panel-studio-progress": "studio",
+                 "#panel-studio-scenes": "studio", "#panel-studio-readiness": "studio",
+                 "#panel-studio-problems": "studio" };
 const VIEW_TITLES = {
   create: ["Create", "Novel chapter → YouTube episode"],
   storyboard: ["Storyboard", "Scenes and stills"],
@@ -741,18 +744,19 @@ function showView(name, focus) {
   if (name === "settings" && $("settings-form") && !$("settings-form").dataset.loaded) {
     loadSettings();
   }
+  if (name === "storyboard") refreshStoryboard();
+  if (name === "connect") { setupDetect(); loadDownloads(); }
+  if (name === "history" || name === "create") refreshOutputs();
   if (name === "studio") {
     loadStudioScenes(false);
     // Attach to whatever is rendering NOW: this tab may never have watched
     // the job (render started from Create, another tab, or the API), and
     // Studio progress otherwise falsely reads "Nothing rendering yet".
     refreshJobs().then(jobs => {
-      const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
-      if (active) { if (watchId !== active.id) watchJob(active.id); else updateStudioProgress(active); }
-      else if (!watchId) updateStudioProgress(null);
+      if (!attachActiveJob(jobs) && !watchId) updateStudioProgress(null);
     });
     const pl = $("problems-list");
-    if (pl && !pl.dataset.autoloaded) { pl.dataset.autoloaded = "1"; refreshProblems(); }
+    if (pl && Date.now() - (+pl.dataset.autoloaded || 0) > 60000) { pl.dataset.autoloaded = String(Date.now()); refreshProblems(); }
   }
   if (focus) { const v = document.querySelector(`[data-view="${name}"].view`); if (v) try { v.focus({ preventScroll: true }); } catch (e) { v.focus(); } }
 }
@@ -855,7 +859,7 @@ function renderCmdk(q) {
   cmdkFiltered = COMMANDS.filter(c => c.label.toLowerCase().includes((q || "").toLowerCase().trim()));
   if (cmdkIdx >= cmdkFiltered.length) cmdkIdx = 0;
   $("cmdk-list").innerHTML = cmdkFiltered.length
-    ? cmdkFiltered.map((c, i) => `<button type="button" id="cmdk-row-${i}" class="cmdk-row ${i === cmdkIdx ? "sel" : ""}" data-i="${i}" role="option" aria-selected="${i === cmdkIdx}">${esc(c.label)}${c.hint ? `<kbd>${c.hint}</kbd>` : ""}</button>`).join("")
+    ? cmdkFiltered.map((c, i) => `<button type="button" id="cmdk-row-${i}" class="cmdk-row ${i === cmdkIdx ? "sel" : ""}" data-i="${i}">${esc(c.label)}${c.hint ? `<kbd>${c.hint}</kbd>` : ""}</button>`).join("")
     : '<div class="cmdk-empty">No matching commands</div>';
   const cmdkInput = $("cmdk-input");
   if (cmdkInput) cmdkInput.setAttribute("aria-activedescendant", cmdkFiltered.length ? "cmdk-row-" + cmdkIdx : "");
@@ -914,7 +918,7 @@ async function refreshHealth() {
     svcPill("tts", "TTS :5003", h.tts.ok, h.tts.detail);
     svcPill("ffmpeg", "ffmpeg", h.ffmpeg.ok, h.ffmpeg.detail);
     if (h.quality && !qualityTouched) { $("quality").value = h.quality; syncSegs(); }
-  } catch (e) { document.querySelectorAll(".svc").forEach(el => { el.title = "status unknown — app server unreachable"; }); }
+  } catch (e) { document.querySelectorAll(".svc").forEach(el => { el.classList.remove("on"); el.title = "status unknown — app server unreachable"; }); }
 }
 // Render-progress ordering (UI only): novels sorted by their latest
 // finished episode (newest first, unrendered novels last in API order),
@@ -1020,9 +1024,12 @@ async function refreshStoryboard() {
         // (non-dict dashboard body, missing field) is a rejection.
         const why = typeof data.reason === "string" ? data.reason
           : typeof data.detail === "string" ? data.detail : "no reason given";
-        note.textContent = data.started === true
-          ? `Scene ${btn.dataset.redo} redo started — Refresh in a bit to see the new still.`
-          : `Pipeline server did not start the redo: ${why}`;
+        if (data.started === true) {
+          note.textContent = `Scene ${btn.dataset.redo} redo started — Refresh in a bit to see the new still.`;
+        } else {
+          note.textContent = `Pipeline server did not start the redo: ${why} — press Refresh to retry.`;
+          grid.querySelectorAll("[data-redo]").forEach(b => b.disabled = false);
+        }
       } catch (e) {
         if (gen !== sbGen) return;
         note.textContent = "Redo failed: " + e.message;
@@ -1067,6 +1074,17 @@ async function refreshStoryboard() {
     if (gen !== sbGen) return;
     grid.innerHTML = ""; note.textContent = e.message;
   }
+}
+// Attach this tab to the currently-rendering job (whoever started it:
+// this tab, another tab, or the API). Called from refreshJobs' success
+// path and showView('studio') -- previously only the tab that pressed
+// Generate ever watched, so Create/Studio read idle for renders started
+// elsewhere, and batch episodes 2..N rendered unwatched.
+function attachActiveJob(jobs) {
+  const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
+  if (active && watchId !== active.id) watchJob(active.id);
+  else if (active) updateStudioProgress(active);
+  return active || null;
 }
 async function refreshJobs() {
   try {
@@ -1124,6 +1142,7 @@ async function refreshJobs() {
         ["vertical", "reels", "shorts"].includes(j.platform) ? "tiktok" : j.platform;
       refreshStoryboard();
     });
+    attachActiveJob(jobs);
     return jobs;
   } catch (e) {
     const tb = $("jobs");
@@ -1224,6 +1243,7 @@ function showJob(j) {
   }
   const busy = ["queued", "running"].includes(j.status);
   $("generate").disabled = busy || !$("chapter").value;
+  const _sr = $("studio-render"); if (_sr) _sr.disabled = busy;
   $("cancel").classList.toggle("hidden", !busy);
   $("resume").classList.toggle("hidden", j.status !== "interrupted");
   updateStudioProgress(j);
@@ -1289,7 +1309,7 @@ async function refreshCosts(j) {
   $("job-line").dataset.costKey = key;
   try {
     const r = await fetch(`/api/costs?novel=${encodeURIComponent(j.novel)}&chapter=${j.chapter}`);
-    if (!r.ok) return;
+    if (!r.ok) { delete $("job-line").dataset.costKey; return; }
     const d = await r.json();
     const e = (d.entries || [])[0];
     if (e && currentJob && currentJob.id === j.id) {
@@ -1301,7 +1321,7 @@ async function refreshCosts(j) {
       if (bits.length) $("job-detail").textContent =
         (($("job-detail").textContent ? $("job-detail").textContent + " · " : "")) + bits.join(" · ");
     }
-  } catch (e) {}
+  } catch (e) { delete $("job-line").dataset.costKey; }
 }
 $("generate").onclick = async () => {
   $("next-render")?.classList.add("hidden");
@@ -1336,7 +1356,9 @@ $("generate").onclick = async () => {
 };
 $("cancel").onclick = async () => {
   if (!currentJob) return;
-  await api(`/api/jobs/${currentJob.id}/cancel`, { method: "POST" }).catch(() => {});
+  try {
+    await api(`/api/jobs/${currentJob.id}/cancel`, { method: "POST" });
+  } catch (e) { toast("Cancel failed: " + e.message, "err"); return; }
   toast("Stop requested — render cancelled.");
   watchJob(currentJob.id, batchNote);  // cancelling job 1 of a batch keeps the batch note
 };
@@ -1398,6 +1420,7 @@ $("new-novel-btn").onclick = async () => {
 function hideRenameRow() {
   $("rename-row")?.classList.add("hidden");
   $("novel-create-row")?.classList.remove("hidden");
+  $("rename-novel-btn")?.focus();
 }
 $("rename-novel-btn").onclick = () => {
   const sel = $("novel");
@@ -1615,7 +1638,7 @@ function renderSettings(schema, values) {
       } else if (key === "animation_style") {
         const curStyle = ANIM_STYLES.some(s => s.k === val) ? val : "cinematic";
         html += `<div class="set-row"><label>${label}</label><div class="style-gallery set-style-grid" role="radiogroup" aria-label="Animation style">` +
-          ANIM_STYLES.map(s => `<button type="button" class="style-thumb" data-style-key="${s.k}" role="radio" aria-checked="${curStyle === s.k}" aria-pressed="${curStyle === s.k}" aria-label="Use ${esc(s.label)} style"><img src="${styleImgSrc(s.k)}" alt="" loading="lazy"><span>${esc(s.label)}</span></button>`).join("") +
+          ANIM_STYLES.map(s => `<button type="button" class="style-thumb" data-style-key="${s.k}" role="radio" aria-checked="${curStyle === s.k}" aria-label="Use ${esc(s.label)} style"><img src="${styleImgSrc(s.k)}" alt="" loading="lazy"><span>${esc(s.label)}</span></button>`).join("") +
           `</div>${hint}</div>`;
       } else if (spec.type === "bool") {
         html += `<div class="set-row"><label for="${esc(id)}">${label}</label><input type="checkbox" id="${esc(id)}" data-set="${esc(key)}" data-kind="bool"${val ? " checked" : ""} style="width:auto">${hint}</div>`;
@@ -1668,7 +1691,6 @@ function renderSettings(schema, values) {
     if (res) {
       form.querySelectorAll("[data-style-key]").forEach(b => {
         const on = b === btn;
-        b.setAttribute("aria-pressed", on ? "true" : "false");
         b.setAttribute("aria-checked", on ? "true" : "false");
       });
     }
@@ -1714,6 +1736,8 @@ async function loadSettings() {
     return true;
   } catch (e) {
     if (st) st.textContent = `Settings failed to load: ${e.message}${pipelineDown(e)}`;
+    const f = $("settings-form");
+    if (f && !f.dataset.loaded) f.innerHTML = '<p class="err">Settings could not load — check the pipeline dashboard is up, then press Reload settings.</p>';
     return false;
   }
 }
@@ -2065,6 +2089,8 @@ async function loadStudioScenes(force) {
   const body = $("studio-scenes-body"), empty = $("studio-scenes-empty"), sel = $("studio-scene-select");
   if (!novel || !ch) {
     if (body) body.innerHTML = "";
+    if (sel) sel.innerHTML = "";
+    const _ss = $("studio-scene-style"); if (_ss) _ss.innerHTML = "";
     if (empty) { empty.textContent = "Pick a novel and chapter in Create first."; empty.classList.remove("hidden"); }
     return;
   }
@@ -2082,6 +2108,8 @@ async function loadStudioScenes(force) {
     syncStudioSceneStyle();
   } catch (e) {
     if (body) body.innerHTML = "";
+    if (sel) sel.innerHTML = "";
+    const _ss = $("studio-scene-style"); if (_ss) _ss.innerHTML = "";
     if (empty) { empty.textContent = "No script yet — render once from Create. (" + e.message + ")"; empty.classList.remove("hidden"); }
   }
 }
@@ -2173,7 +2201,7 @@ $("su-apply").onclick = async () => {
     $("su-msg").className = data.warnings && data.warnings.length ? "err" : "okmsg";
     $("su-msg").textContent = "Settings applied." +
       (data.warnings && data.warnings.length ? " Warnings: " + data.warnings.join("; ") : "");
-    setupDetect();
+    setupDetect(); loadSettings();
   } catch (e) { $("su-msg").className = "err"; $("su-msg").textContent = e.message; }
   finally { btn.disabled = false; }
 };
@@ -2204,7 +2232,7 @@ async function applyApiPreset(values, label) {
   try {
     await pipeJson("/api/pipeline/settings/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values }) });
     toast(`${label} preset applied — settings saved.`, "ok");
-    refreshSettings();
+    refreshSettings(); loadSettings();
     refreshHealth();
   } catch (e) {
     toast(`${label} preset not applied: ${e.message}${pipelineDown(e)}`, "err");
@@ -2335,9 +2363,17 @@ $("publish-btn").onclick = async () => {
 let voiceWorkId = null;
 async function pollVoice(workId, label) {
   const st = $("voice-status");
+  let voiceFails = 0;
   for (let i = 0; i < 600; i++) {
     while (document.hidden) await new Promise(res => setTimeout(res, 3000));
-    const r = await fetch("/api/voice/status/" + encodeURIComponent(workId));
+    let r;
+    try { r = await fetch("/api/voice/status/" + encodeURIComponent(workId)); }
+    catch (e) {
+      if (++voiceFails >= 5) throw e;
+      await new Promise(res => setTimeout(res, 3000));
+      continue;
+    }
+    voiceFails = 0;
     if (!r.ok) throw new Error("voice job not found (server restarted?)");
     const d = await r.json();
     if (d.state === "done") return d;
@@ -2391,7 +2427,10 @@ async function loadMusicTracks(preselect) {
     const sel = $("ov-music-track");
     sel.innerHTML = '<option value="">Automatic</option>' + tracks.map(t =>
       `<option value="${esc(t)}" ${t === preselect ? "selected" : ""}>${esc(t)}</option>`).join("");
-  } catch (e) {}
+  } catch (e) {
+    const sel = $("ov-music-track");
+    if (sel && !sel.options.length) sel.innerHTML = '<option value="">(music unavailable — dashboard down?)</option>';
+  }
 }
 async function checkForUpdate() {
   try {
@@ -2443,9 +2482,11 @@ async function loadDownloads() {
 let dlTimer = null;
 async function pollDownloads() {
   if (dlTimer) return;
+  let dlFails = 0;
   const tick = async () => {
     if (document.hidden) return;
     try {
+      dlFails = 0;
       const sd = await (await fetch("/api/setup/downloads")).json();
       const running = (sd.downloads || []).filter(s => s.state === "running");
       for (const s of running) {
@@ -2458,28 +2499,43 @@ async function pollDownloads() {
         clearInterval(dlTimer); dlTimer = null;
         loadDownloads(); setupDetect();
       }
-    } catch (e) {}
+    } catch (e) {
+      if (++dlFails >= 5) { clearInterval(dlTimer); dlTimer = null; loadDownloads(); }
+    }
   };
   await tick();
   dlTimer = setInterval(tick, 2000);
 }
 
+async function loadNovels() {
+  novels = await (await fetch("/api/novels")).json();
+  await refreshOutputs();  // loads lastOutputs first, then sorts + preselects last-rendered novel
+  if (novels.length) fillChapters($("novel").value || novels[0].id);
+}
+// Returning to a visible tab: refresh live state immediately (intervals
+// skip while hidden) and retry a failed novels load once.
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  refreshJobs(); refreshHealth(); refreshOutputs();
+  if (!$("novel").value) loadNovels().catch(() => {});
+});
 (async function init() {
   refreshHealth(); setInterval(() => { if (document.hidden) return; refreshHealth(); }, 30000);
   try {
-    novels = await (await fetch("/api/novels")).json();
-    await refreshOutputs();  // loads lastOutputs first, then sorts + preselects last-rendered novel
-    if (novels.length) fillChapters($("novel").value || novels[0].id);
-  } catch (e) {}
+    await loadNovels();
+  } catch (e) {
+    const m = $("novel-msg");
+    if (m) m.textContent = "Could not load novels — is the app server running? (" + e.message + ")";
+  }
   fillPresets();
   setupDetect();
   refreshSettings();
   loadDownloads();
   checkForUpdate();
   const jobs = await refreshJobs();
-  setInterval(() => { if (document.hidden) return; refreshJobs(); }, 15000);
-  const active = (jobs || []).find(j => ["queued", "running"].includes(j.status));
-  if (active) watchJob(active.id);  // resume showing a render already in progress
+  setInterval(() => { if (document.hidden) return; refreshJobs(); refreshOutputs(); }, 15000);
+  attachActiveJob(jobs);  // resume showing a render already in progress
+  if (!watchId && jobs && jobs[0] && jobs[0].status === "interrupted") watchJob(jobs[0].id);
 })();
 </script>
 </body>

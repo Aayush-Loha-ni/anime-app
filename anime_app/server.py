@@ -81,16 +81,16 @@ class CreateJobReq(BaseModel):
 def _derive_override_schema():
     try:
         import pipeline_server as _ps
+        out = {}
+        for spec in _ps.SETTINGS_SCHEMA:
+            key = spec["key"]
+            if key in ("platform", "quality") or spec.get("group") in ("APIs", "Publish"):
+                continue
+            out[key] = (spec["type"], spec.get("min"), spec.get("max"),
+                        spec.get("options"))
+        return out
     except Exception:
         return {}
-    out = {}
-    for spec in _ps.SETTINGS_SCHEMA:
-        key = spec["key"]
-        if key in ("platform", "quality") or spec.get("group") in ("APIs", "Publish"):
-            continue
-        out[key] = (spec["type"], spec.get("min"), spec.get("max"),
-                    spec.get("options"))
-    return out
 
 
 OVERRIDE_SCHEMA = _derive_override_schema()
@@ -1223,7 +1223,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         for k, v in req.fields.items():
             if not isinstance(v, str) or len(v) > 4000:
                 raise HTTPException(422, f"Bad value for {k}: must be a short string")
-            if k == "animation_style" and v and v not in OVERRIDE_SCHEMA["animation_style"][3]:
+            if k == "animation_style" and v and (OVERRIDE_SCHEMA.get("animation_style") or (None, None, None, None))[3] and v not in OVERRIDE_SCHEMA["animation_style"][3]:
                 raise HTTPException(422, f"Unknown animation_style: {v}")
         if novel.chapter_file(chapter) is None:
             raise HTTPException(404, f"chapter {chapter} not found in {novel_id}")

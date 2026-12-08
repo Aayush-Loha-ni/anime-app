@@ -52,12 +52,18 @@ def _load_json_util(scripts):
             return sys.modules["json_util"]
         # Cached from the other layout: load fresh from `path` below
         # (mirrors jobs._load_json_util path-verified reuse).
+    prev = sys.modules.get("json_util")
     try:
         spec = importlib.util.spec_from_file_location("json_util", path)
         mod = importlib.util.module_from_spec(spec)
         sys.modules["json_util"] = mod
         spec.loader.exec_module(mod)
     except Exception as e:
+        # Never leave the half-initialized module registered: restore.
+        if prev is not None:
+            sys.modules["json_util"] = prev
+        else:
+            sys.modules.pop("json_util", None)
         logger.warning("ledger: json_util load failed (%s); using local "
                        "lock/atomic-write fallback", e)
         return None

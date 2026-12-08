@@ -73,7 +73,7 @@ def _ffmpeg_status(cfg):
         else:
             try:
                 v = subprocess.run([ffmpeg, "-version"], capture_output=True,
-                                   text=True, timeout=10).stdout.splitlines()
+                                   text=True, timeout=3).stdout.splitlines()
                 detail = v[0] if v else ffmpeg
                 _FFMPEG_DETAIL_CACHE[ffmpeg] = detail  # cache successes only
             except Exception as e:
@@ -156,10 +156,16 @@ def health(cfg=None):
               "ffmpeg": _ffmpeg_status, "dashboard": _probe_dashboard}
     out = {}
     with ThreadPoolExecutor(max_workers=len(probes)) as ex:
-        futs = {key: ex.submit(fn, cfg) for key, fn in probes.items()}
+        import time as _time
+        _t0 = {}
+        futs = {}
+        for key, fn in probes.items():
+            _t0[key] = _time.monotonic()
+            futs[key] = ex.submit(fn, cfg)
         for key, fut in futs.items():
             try:
                 out[key] = fut.result()
+                out[key]["ms"] = round((_time.monotonic() - _t0[key]) * 1000)
             except Exception as e:  # one bad probe must not take health down
                 msg = f"probe error: {e}"
                 out[key] = {

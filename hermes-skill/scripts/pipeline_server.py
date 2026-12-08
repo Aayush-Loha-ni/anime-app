@@ -137,17 +137,26 @@ for _mount, _dir in (("/videos", "videos"), ("/images", "images"),
     try:
         app.mount(_mount, StaticFiles(directory=str(_LEGACY_ROOT / _dir)),
                   name=_mount.strip("/"))
-    except Exception:
-        pass
+    except Exception as e:
+        logging.getLogger("pipeline_server").warning(
+            "static mount %s failed: %s", _mount, e)
 
 
 # ponytail: started from the startup hook, NOT at import. This used to be a
 # bare module-level Thread().start() with fix=True, so importing this module
 # booted ComfyUI / llama-server / cosy-server with no way to stop it.
+_SUP_THREAD = None
+
+
 @app.on_event("startup")
 def _on_startup():
+    global _SUP_THREAD
     _auto_start_services()
-    threading.Thread(target=_supervisor_loop, daemon=True).start()
+    # Guard: lifespan re-entry (restart in-process) must not stack
+    # immortal supervisor loops.
+    if _SUP_THREAD is None or not _SUP_THREAD.is_alive():
+        _SUP_THREAD = threading.Thread(target=_supervisor_loop, daemon=True)
+        _SUP_THREAD.start()
 
 
 # ---------------------------------------------------------------------------
@@ -846,8 +855,9 @@ async def api_start(request: Request, req: StartReq):
         # render that never started.
         try:
             token_bucket.grant(ini_config.token_cost_render())
-        except Exception:
-            pass
+        except Exception as ge:
+            logging.getLogger("pipeline_server").warning(
+                "token refund grant failed (render never started): %s", ge)
         return {"started": False, "reason": str(e)}
     out = {"started": True, "chapter": req.chapter, "novel": nid, "task_id": t.id}
     if overrides:
@@ -914,8 +924,9 @@ async def api_continue(request: Request):
     except (RuntimeError, OSError) as e:
         try:
             token_bucket.grant(ini_config.token_cost_render())
-        except Exception:
-            pass
+        except Exception as ge:
+            logging.getLogger("pipeline_server").warning(
+                "token refund grant failed (render never started): %s", ge)
         return {"started": False, "reason": str(e)}
     return {"started": True, "chapter": chapter, "novel": novel_id,
             "task_id": t.id}
@@ -975,8 +986,9 @@ async def api_redo(request: Request, req: RedoReq):
     except (RuntimeError, OSError) as e:
         try:
             token_bucket.grant(ini_config.token_cost_redo())
-        except Exception:
-            pass
+        except Exception as ge:
+            logging.getLogger("pipeline_server").warning(
+                "token refund grant failed (redo never started): %s", ge)
         return {"started": False, "reason": str(e)}
     return {"started": True, "chapter": req.chapter, "scene": req.scene,
             "novel": nid, "task_id": t.id}

@@ -41,7 +41,6 @@ import argparse
 import base64
 import errno
 import hashlib
-import http.client
 import json
 import math
 import threading
@@ -1288,8 +1287,9 @@ def load_rules():
     try:
         for p in sorted(rd.glob("*.md")):
             out[p.stem] = p.read_text(encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"  [WARN] rules load failed ({type(e).__name__}: {e}); "
+              "phase gates will no-op", file=sys.stderr)
     return out
 
 
@@ -7181,7 +7181,6 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
         log("  [ERROR] Qwen3-TTS server not running or stale reference loaded")
         return False
 
-    tts_url = CONFIG.get("tts_url", "http://localhost:5003")
     output_path.with_suffix(".cache.json").unlink(missing_ok=True)
     log("  Generating TTS with user-voice clone...")
 
@@ -7190,7 +7189,6 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     # UnboundLocalError and kill the render with the wrong error.
     prior = output_path.read_bytes() if output_path.is_file() else None
     try:
-        import requests
         _sp = _voice_speed_for(_ck)
         _segs = split_for_tts(text)
         _chunked = len(_segs) > 1
@@ -7443,8 +7441,9 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
                 trimmed.replace(output_path)
             elif trimmed.exists():
                 trimmed.unlink()
-        except Exception:
-            pass
+        except Exception as e:
+            log(f"  [WARN] TTS fade-trim failed ({type(e).__name__}): "
+                "untrimmed tail may click", 1)
         log("  TTS generated with user-voice clone")
         output_path.with_suffix(".txt").write_text(text, encoding="utf-8")
         output_path.with_suffix(".cache.json").write_text(
@@ -8722,7 +8721,6 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
         # heads used to restart 2-3x per scene (lip seams at every restart);
         # long clips decoded 4x for nothing. loops=0 (flag omitted)
         # when the clip already covers the slot.
-        import math as _math
         _cdur = 0.0
         try:
             _pr = subprocess.run(
@@ -10318,7 +10316,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # first and last frames, which cannot see a subject swap; these record how
     # far each clip drifted from the still it was made from.
     _drift_log = {}
-    _clip_vlm_flags = []
     _clip_checks = []
     # Frames for the deferred vision check. Kept on disk (not in _temp) so a
     # crash does not lose them, and cleaned up after Phase 8.

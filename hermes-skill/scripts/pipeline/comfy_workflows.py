@@ -33,7 +33,7 @@ def build_still_workflow(scene, prompt_text, negative, gen_w, gen_h, seed, save_
     _unet_cls = "UnetLoaderGGUF" if _ckpt.lower().endswith(".gguf") else "UNETLoader"
     _te = str(CONFIG.get("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors"))
     _vae = str(CONFIG.get("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors"))
-    _model_ref, _clip_ref, _extra, _trigger = ["1", 0], ["0", 0], {}, None
+    _model_ref, _clip_ref, _extra = ["1", 0], ["0", 0], {}
     # The novel's STYLE LoRA goes FIRST in the chain, so the character's
     # identity LoRA sits on top of the book's look (Qwen-Image chains
     # LoRAs natively: 21 -> 20 -> sampler).
@@ -68,7 +68,7 @@ def build_still_workflow(scene, prompt_text, negative, gen_w, gen_h, seed, save_
                              "inputs": {"model": _model_ref, "clip": _clip_ref,
                                         "lora_name": _hits[-1].name,
                                         "strength_model": _ls, "strength_clip": _ls}}
-            _model_ref, _clip_ref, _trigger = ["20", 0], ["20", 1], _ck
+            _model_ref, _clip_ref = ["20", 0], ["20", 1]
             log(f"  LoRA: {_hits[-1].name} @ {_ls}", 2)
             break
     # Trigger resolution hoisted to _lora_trigger_suffix (shared with the

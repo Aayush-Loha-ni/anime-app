@@ -265,8 +265,19 @@ def _load_json_util(scripts):
         return None
     spec = importlib.util.spec_from_file_location("json_util", path)
     mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get("json_util")
     sys.modules["json_util"] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        # Never cache a half-initialized module under "json_util":
+        # restore the previous entry (or none) so later callers retry
+        # or fall back instead of hitting a broken module.
+        if prev is not None:
+            sys.modules["json_util"] = prev
+        else:
+            sys.modules.pop("json_util", None)
+        raise
     return mod
 
 
@@ -889,19 +900,27 @@ class JobStore:
         instead of a short age window. Stale files from earlier runs and
         post-terminal writes are rejected."""
         last_hb = 0.0
+        warned = False
         while not halt.is_set():
             try:
                 data = json.loads(self.progress_file.read_text(encoding="utf-8"))
                 hb = float(data.get("heartbeat", 0) or 0)
                 if hb > last_hb and hb >= not_before - 2 and time.time() - hb < 1200:
                     last_hb = hb
+                    warned = False
                     pct = max(0, min(100, int(float(data.get("percent") or 0))))
                     self._update(job_id, stage=data.get("phase"),
                                  detail=data.get("detail"), progress=pct,
                                  eta=data.get("eta") or None,
                                  only_status=("running",))
-            except Exception:
-                pass
+            except Exception as e:
+                # Log once per failure streak: a corrupt progress file
+                # otherwise freezes DB progress/detail silently for hours
+                # while log_tail keeps flowing.
+                if not warned:
+                    logger.warning("progress sync for job %s failing: %s: %s",
+                                   job_id, type(e).__name__, e)
+                    warned = True
             halt.wait(2)
 
     def _token_gate(self):
