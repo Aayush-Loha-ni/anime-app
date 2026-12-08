@@ -2831,11 +2831,20 @@ class H3RecipeTests(unittest.TestCase):
         self.assertIn("slow push in", p)
 
     def test_prompt_without_a_description_does_not_lead_with_junk(self):
+        # Owner rule: narration leads the description when there is no
+        # image_prompt — but never a leading comma, and the still tag stays.
         scene = {"image_prompt": "", "camera_move": "push-in", "mood": "tense",
                  "type": "action", "narration": "x", "characters": []}
         p = ep._h3_prompt(scene)
-        self.assertTrue(p.startswith("subject from <Picture 1>"),
-                        f"empty description must not leave a leading comma: {p[:60]!r}")
+        self.assertTrue(p.startswith("depicting: x,"),
+                        f"narration lead expected, no junk prefix: {p[:60]!r}")
+        self.assertIn("subject from <Picture 1>", p)
+        # No narration/description to lead with: still no leading-comma junk.
+        scene.pop("narration")
+        p = ep._h3_prompt(scene)
+        self.assertFalse(p.startswith(","),
+                         f"empty description must not leave a leading comma: {p[:60]!r}")
+        self.assertIn("subject from <Picture 1>", p)
 
     def test_trailing_full_stop_does_not_double_up(self):
         scene = {"image_prompt": "A mill on fire at night.", "camera_move": "push-in",

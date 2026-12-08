@@ -321,7 +321,7 @@ class IntegrationTests(unittest.TestCase):
     def test_animation_style_presets_wired(self):
         import episode_producer as ep
         self.assertEqual(sorted(ep.ANIMATION_STYLES),
-                         ["cinematic", "gothic", "noir", "painterly", "retro-cel", "soft"])
+                         ["chibi", "cinematic", "gothic", "noir", "painterly", "retro-cel", "soft"])
         with patch.dict(ep.CONFIG, {"animation_style": "cinematic"}):
             self.assertEqual(ep._animation_style({}), "cinematic")
         self.assertEqual(ep._animation_style({"animation_style": "noir"}), "noir")

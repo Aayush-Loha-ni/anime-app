@@ -165,6 +165,7 @@ class PublisherTest(unittest.TestCase):
 
         self.handler = h
         pkg = {"video_path": str(self.video), "chapter": 7,
+               "release_report": {"verdict": "READY"},
                "metadata": {"title_options": ["T"], "description": "D"}}
         out = P.publish_package(
             pkg, {"platforms": ["tiktok", "youtube"]},
@@ -174,7 +175,8 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(out["results"]["youtube"]["result"]["id"], "VID1")
 
     def test_unknown_privacy_falls_back_to_private(self):
-        pkg = {"video_path": str(self.video), "chapter": 1}
+        pkg = {"video_path": str(self.video), "chapter": 1,
+               "release_report": {"verdict": "READY"}}
         out = P.publish_package(
             pkg, {"platforms": ["tiktok"], "privacy": "PUBLIC-TO-EVERYONE"},
             creds_path=str(self.creds_file), log=lambda m: None)
@@ -187,6 +189,7 @@ class PublisherTest(unittest.TestCase):
 
     def test_youtube_request_shape_and_privacy(self):
         pkg = {"video_path": str(self.video), "chapter": 3,
+               "release_report": {"verdict": "READY"},
                "metadata": {"title_options": ["Ep 3"], "description": "desc",
                             "tags": ["anime", "gothic"]}}
         out = P.publish_package(
@@ -264,6 +267,7 @@ class PublisherTest(unittest.TestCase):
     def test_instagram_two_step_publish(self):
         out = P.publish_package(
             {"video_path": str(self.video), "chapter": 1,
+             "release_report": {"verdict": "READY"},
              "metadata": {"title_options": ["T"], "description": "d",
                           "tags": ["anime"]}},
             {"platforms": ["instagram"], "privacy": "public",
@@ -280,6 +284,7 @@ class PublisherTest(unittest.TestCase):
     def test_tiktok_single_chunk_file_upload(self):
         out = P.publish_package(
             {"video_path": str(self.video), "chapter": 1,
+             "release_report": {"verdict": "READY"},
              "metadata": {"title_options": ["T"], "description": "d"}},
             {"platforms": ["tt"], "privacy": "public"},
             creds_path=str(self.creds_file), log=lambda m: None)
@@ -333,6 +338,7 @@ class PublisherTest(unittest.TestCase):
 
     def test_publish_result_written_next_to_the_package(self):
         pkg = {"video_path": str(self.video), "chapter": 1,
+               "release_report": {"verdict": "READY"},
                "metadata": {"title_options": ["T"], "description": "d"}}
         P.publish_package(pkg, {"platforms": ["youtube"]},
                           creds_path=str(self.creds_file), log=lambda m: None)
@@ -347,6 +353,7 @@ class PublisherTest(unittest.TestCase):
         pkgdir.mkdir()
         (pkgdir / "ch001_youtube.mp4").write_bytes(b"x" * 1024)
         pkg = {"video_path": str(self.tmp / "moved_away.mp4"), "chapter": 1,
+               "release_report": {"verdict": "READY"},
                "metadata": {"title_options": ["T"], "description": "d"}}
         out = P.publish_package(pkg, {"platforms": ["youtube"]},
                                 pkg_dir=str(pkgdir),

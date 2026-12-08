@@ -91,9 +91,15 @@ REM A heartbeat has none of those dependencies: the loop touches a file it
 REM already owns, and staleness is arithmetic on a timestamp. The claim itself
 REM is New-Item -Force, which is atomic, so two racing starts cannot both win.
 if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
+set "WD_CLAIM_FAILED="
 powershell -NoProfile -NonInteractive -Command ^
   "$d='%WD_LOCK%'; $stale=[double]'%WD_STALE_S%'; if(Test-Path -LiteralPath $d){ $age=((Get-Date)-(Get-Item -LiteralPath $d).LastWriteTime).TotalSeconds; if($age -lt $stale){ exit 1 }; Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }; New-Item -ItemType Directory -Path $d -Force | Out-Null; (Get-Item -LiteralPath $d).LastWriteTime=Get-Date; exit 0"
-if errorlevel 1 exit /b 1
+REM Stash the verdict BEFORE any rd: rd clobbers ERRORLEVEL (2 on an
+REM already-deleted dir), so reading it afterwards crowns a CAS winner a
+REM loser. The decision below reads WD_CLAIM_FAILED, never ERRORLEVEL.
+if errorlevel 1 set "WD_CLAIM_FAILED=1"
+for /d %%D in ("%WD_LOCK%.reclaim*") do rd /s /q "%%D" >nul 2>&1
+if defined WD_CLAIM_FAILED exit /b 1
 exit /b 0
 
 :wd_beat

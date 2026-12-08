@@ -449,7 +449,13 @@ class ProducerStateTests(unittest.TestCase):
         for key in ep._STILL_CFG_KEYS:
             with self.subTest(config_key=key):
                 original = ep.CONFIG.get(key)
+                orig_provider = ep.CONFIG.get("image_provider")
                 try:
+                    # image_api_model is provider-gated by design: it only
+                    # enters the fingerprint under a hosted provider, so the
+                    # local-cache keys stay byte-identical at defaults.
+                    if key == "image_api_model":
+                        ep.CONFIG["image_provider"] = "fal"
                     ep.CONFIG[key] = ({"image_steps": 999} if key == "auto_tune"
                                       else "__moved__")
                     self.assertNotEqual(
@@ -457,6 +463,7 @@ class ProducerStateTests(unittest.TestCase):
                         f"config key {key!r} does not invalidate the still cache")
                 finally:
                     ep.CONFIG[key] = original
+                    ep.CONFIG["image_provider"] = orig_provider
 
     def test_fingerprint_tracks_character_bible(self):
         """Editing a character in characters.json must invalidate their stills.
@@ -1058,17 +1065,20 @@ class ProducerStateTests(unittest.TestCase):
                 "danbooru_tags": "1girl, old woman, grey hair, dark dress",
                 "prompt_tags": "elderly woman, grey hair, dark house dress",
                 "negative_tags": "young, bright colors"}})
-        before = set(ep.CHAR_BIBLE.get("characters", {}))
-        with patch.object(ep, "llm_chat", return_value=payload), \
+        # Hermetic bible (the sibling tests patch CHAR_BIBLE too): the real
+        # one is loaded from characters.json at import, which this worktree
+        # may not have — the assertion must not depend on it.
+        bible = {"characters": {"edvyn_crael": {
+            "full_name": "Edvyn Crael", "danbooru_tags": "1boy, dark hair"}}}
+        before = set(bible["characters"])
+        with patch.object(ep, "CHAR_BIBLE", bible), \
+             patch.object(ep, "llm_chat", return_value=payload), \
              patch.object(ep, "dump_json_atomic") as dump:
             ep._learn_new_characters(new_cast, None, 3)
-        after = set(ep.CHAR_BIBLE.get("characters", {}))
+        after = set(bible["characters"])
         self.assertIn("maret_ovrik", after - before,
                       "a new character must be added to the bible")
         self.assertTrue(dump.called, "the bible must be persisted")
-        # cleanup so we do not leak the test character into the real bible
-        if "maret_ovrik" not in before:
-            ep.CHAR_BIBLE.get("characters", {}).pop("maret_ovrik", None)
 
     def test_learn_new_characters_never_aborts_on_llm_failure(self):
         from unittest.mock import patch

@@ -38,9 +38,10 @@ _FORMAT = """{
 class BestImageSelector:
     """Pick the best candidate image from a batch."""
 
-    def __init__(self, ollama_url: str, model: str):
+    def __init__(self, ollama_url: str, model: str, api_key=None):
         self.ollama_url = ollama_url
         self.model = model
+        self.api_key = api_key
 
     def _b64(self, path: str) -> str:
         with open(path, "rb") as f:
@@ -69,7 +70,8 @@ class BestImageSelector:
                       for path in [ref_image_path] + candidate_paths]
             txt = oai_chat(self.ollama_url, [
                 {"role": "system", "content": _SYSTEM},
-                {"role": "user", "content": parts}], timeout=120)
+                {"role": "user", "content": parts}], timeout=120,
+                model=self.model, api_key=self.api_key)
             m = _re.search(r"\{.*\}", txt, flags=_re.DOTALL)
             if not m:
                 return 0, "no JSON in response", {}

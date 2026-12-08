@@ -145,19 +145,25 @@ class QwenIdentitySourceTests(unittest.TestCase):
     def test_lora_trigger_only_when_a_lora_actually_loaded(self):
         """`qwen_lora_trigger` is ONE character's token (ohwx_edvyn). Appended
         to a scene with no LoRA behind it, it dragged every LoRA-less character
-        toward Edvyn's face."""
-        lines = [ln for ln in self._src().splitlines()]
-        guard = next((i for i, ln in enumerate(lines)
-                      if ln.strip() == 'if "20" in _extra:'), None)
-        self.assertIsNotNone(guard, "the trigger guard on the LoRA node is gone")
-        assigns = [i for i, ln in enumerate(lines)
+        toward Edvyn's face. The logic now lives in _lora_trigger_suffix
+        (hoisted out of build_workflow for the hosted still path): the global
+        token may only ride when a character LoRA was actually found for the
+        configured owner (_ck_found), i.e. nested under that guard."""
+        body = inspect.getsource(ep._lora_trigger_suffix).splitlines()
+        guard = next((i for i, ln in enumerate(body)
+                      if ln.strip() == "if _ck_found is not None:"), None)
+        self.assertIsNotNone(guard, "the found-LoRA guard is gone from "
+                                    "_lora_trigger_suffix")
+        assigns = [i for i, ln in enumerate(body)
                    if 'CONFIG.get("qwen_lora_trigger"' in ln]
         self.assertEqual(len(assigns), 1, "expected exactly one trigger assignment")
         self.assertGreater(assigns[0], guard, "trigger assignment moved above its guard")
-        self.assertGreater(len(lines[assigns[0]]) - len(lines[assigns[0]].lstrip()),
-                           len(lines[guard]) - len(lines[guard].lstrip()),
+        self.assertGreater(len(body[assigns[0]]) - len(body[assigns[0]].lstrip()),
+                           len(body[guard]) - len(body[guard].lstrip()),
                            "the trigger assignment must be nested inside the guard, "
                            "or it fires for scenes with no LoRA loaded")
+        self.assertIn("_ck_found == _owner", "\n".join(body),
+                      "the global token must stay owner-gated")
 
 
     def test_duplicate_gate_needs_pixel_confirmation_not_just_the_hash(self):

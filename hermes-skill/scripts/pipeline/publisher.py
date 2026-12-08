@@ -28,12 +28,13 @@ Deliberate choices:
   post `SELF_ONLY`; the API returns an error rather than a silent downgrade.
 
 CLI:
-    python -m pipeline.publisher auth youtube|instagram|tiktok
-    python -m pipeline.publisher publish <package_dir> [--platforms yt,ig,tt]
+    python -m pipeline.publisher auth youtube|instagram|tiktok|upload-post
+    python -m pipeline.publisher publish <package_dir> [--platforms yt,ig,tt,fb,x]
 """
 
 import base64
 import hashlib
+import os
 import re
 import secrets
 import time
@@ -59,6 +60,33 @@ PRIVACY = {
 
 class PublishError(RuntimeError):
     """Any failure that should be reported per-platform, never crash a render."""
+
+
+def effective_publish_cfg(config):
+    """Fold the flat Settings keys (publish_enabled / publish_platforms /
+    publish_privacy / publish_instagram_video_url) over the nested
+    config["publish"] dict. Flat keys win when present in the config;
+    installs that only carry the nested dict behave exactly as before.
+    Returns the nested dict publish_package expects."""
+    cfg = config if isinstance(config, dict) else {}
+    nested = cfg.get("publish")
+    out = dict(nested) if isinstance(nested, dict) else {}
+    if "publish_enabled" in cfg:
+        v = cfg["publish_enabled"]
+        out["enabled"] = (v.lower() in ("1", "true", "yes", "on")
+                          if isinstance(v, str) else bool(v))
+    if "publish_platforms" in cfg:
+        plats = cfg["publish_platforms"]
+        if isinstance(plats, str):
+            plats = [p.strip().lower() for p in plats.split(",")]
+        out["platforms"] = [p for p in (plats or []) if p]
+    if "publish_privacy" in cfg and cfg["publish_privacy"]:
+        out["privacy"] = str(cfg["publish_privacy"]).lower()
+    if cfg.get("publish_instagram_video_url"):
+        ig = dict(out.get("instagram") or {})
+        ig["video_url"] = cfg["publish_instagram_video_url"]
+        out["instagram"] = ig
+    return out
 
 
 # --- credentials ------------------------------------------------------
@@ -319,6 +347,79 @@ def upload_tiktok(video_path, title, privacy="private", creds=None,
     return {"publish_id": pid}
 
 
+# --- aggregator (Facebook / X via Upload-Post) ------------------------
+# The AutoClip fork this was checked against has no native Facebook/X code
+# either — both go through the Upload-Post aggregator (account linking lives
+# on upload-post.com). One multipart call carries every aggregator platform.
+
+AGGREGATOR_PLATFORMS = {"facebook": "facebook", "fb": "facebook",
+                        "x": "x", "twitter": "x"}
+
+
+def _upload_post_cfg(creds):
+    up = (creds or {}).get("upload_post") or {}
+    api_key = up.get("api_key") or os.environ.get("UPLOAD_POST_API_KEY")
+    user = up.get("user") or os.environ.get("UPLOAD_POST_USER")
+    base = (up.get("base_url") or os.environ.get("UPLOAD_POST_API_BASE")
+            or "https://api.upload-post.com").rstrip("/")
+    return api_key, user, base
+
+
+def upload_upload_post(video_path, platforms, title, description,
+                       privacy="private", creds=None, log=print):
+    """Multipart-upload one video to Upload-Post for `platforms` (canonical
+    facebook/x names). Async on their side: submits, then polls status for
+    a few minutes. Returns {"request_id": ..., "status": ...}."""
+    api_key, user, base = _upload_post_cfg(creds)
+    if not api_key:
+        raise PublishError("upload_post: no api_key — run "
+                           "`python -m pipeline.publisher auth upload-post`")
+    if not user:
+        raise PublishError("upload_post: no user — run "
+                           "`python -m pipeline.publisher auth upload-post`")
+    if privacy != "public":
+        log("  [PUBLISH] NOTE: facebook/x via Upload-Post have no private "
+            "option — connected accounts publish publicly")
+    video = Path(video_path)
+    request_id = secrets.token_hex(16)
+    headers = {"Authorization": f"Apikey {api_key}",
+               "Idempotency-Key": request_id}
+    form = [("user", user), ("async_upload", "true"),
+            ("request_id", request_id), ("title", title[:2200])]
+    if description:
+        form.append(("description", description[:5000]))
+    for plat in platforms:
+        form.append(("platform[]", plat))
+    log(f"  Upload-Post: uploading {video.stat().st_size / 1e6:.0f} MB to "
+        f"{', '.join(platforms)} ...")
+    with open(video, "rb") as f, \
+            httpx.Client(timeout=httpx.Timeout(30.0, read=900.0)) as c:
+        r = c.post(f"{base}/api/upload", headers=headers, data=form,
+                   files={"video": (video.name, f, "video/mp4")})
+        _check(r, "upload-post submit")
+        status = ""
+        for _ in range(60):  # ~10 min of 10s polls at most
+            time.sleep(10)
+            st = c.get(f"{base}/api/uploadposts/status", headers=headers,
+                       params={"request_id": request_id})
+            if st.status_code != 200:
+                continue
+            body = st.json() or {}
+            status = str(body.get("status") or body.get("state") or "").lower()
+            if status in ("completed", "complete", "success", "done",
+                          "finished"):
+                break
+            if status in ("failed", "error"):
+                raise PublishError(f"upload-post failed: {st.text[:200]}")
+        else:
+            raise PublishError(
+                f"upload-post: no terminal status after polling "
+                f"(last={status or 'none'}) — check the Upload-Post "
+                f"dashboard before retrying (request_id={request_id})")
+    return {"request_id": request_id, "status": status,
+            "platforms": list(platforms)}
+
+
 # --- orchestrator -----------------------------------------------------
 
 def _resolve_video(pkg, pkg_dir=None):
@@ -354,6 +455,11 @@ def publish_package(pkg, publish_cfg, pkg_dir=None, creds_path=None, log=print):
         return {"results": results}
 
     report = pkg.get("release_report") or {}
+    if not report:
+        # No report = rights/readiness were never verified for this package;
+        # fail closed like the /api/publish rights gate does.
+        log("  [PUBLISH] BLOCKED — package carries no release report")
+        return {"blocked": "NO_RELEASE_REPORT", "results": results}
     if report.get("verdict") == "NOT_RELEASE_READY":
         log("  [PUBLISH] BLOCKED — episode is NOT release-ready: "
             f"{(report.get('summary') or {}).get('blockers')} blockers")
@@ -383,6 +489,24 @@ def publish_package(pkg, publish_cfg, pkg_dir=None, creds_path=None, log=print):
     creds = load_creds(creds_path)
     ig_cfg = cfg.get("instagram") or {}
 
+    # Facebook/X ride one shared Upload-Post call (see above); resolve it
+    # once here so each alias in the loop reports the same outcome.
+    agg_platforms = list(dict.fromkeys(
+        AGGREGATOR_PLATFORMS[p] for p in platforms if p in AGGREGATOR_PLATFORMS))
+    agg_outcome = None
+    if agg_platforms and privacy != "public":
+        # Upload-Post has no private option for facebook/x: never silently
+        # publish publicly behind the privacy=private default.
+        agg_outcome = ("err", "facebook/x via Upload-Post publish publicly "
+                              "— set publish privacy to public or drop them")
+    elif agg_platforms:
+        try:
+            agg_outcome = ("ok", upload_upload_post(
+                video, agg_platforms, title, description, privacy,
+                creds=creds, log=log))
+        except Exception as e:
+            agg_outcome = ("err", f"{type(e).__name__}: {e}")
+
     for platform in platforms:
         try:
             if platform in ("yt", "youtube"):
@@ -397,6 +521,10 @@ def publish_package(pkg, publish_cfg, pkg_dir=None, creds_path=None, log=print):
                 results[platform] = {"ok": True, "result": upload_tiktok(
                     video, title, privacy, creds=creds,
                     creds_path=creds_path, log=log)}
+            elif platform in AGGREGATOR_PLATFORMS:
+                if agg_outcome[0] != "ok":
+                    raise PublishError(agg_outcome[1])
+                results[platform] = {"ok": True, "result": agg_outcome[1]}
             else:
                 raise PublishError(f"unknown platform {platform!r}")
             log(f"  [PUBLISH] {platform}: {results[platform]['result']}")
@@ -526,9 +654,27 @@ def auth_tiktok(creds_path=None):
           "apps can only post SELF_ONLY.")
 
 
+def auth_upload_post(creds_path=None):
+    """Facebook/X go through Upload-Post: paste the API key + profile user
+    from upload-post.com (social accounts are linked there, not here)."""
+    c = load_creds(creds_path)
+    up = c.get("upload_post") or {}
+    _ask(up, "api_key", "Upload-Post API key: ")
+    _ask(up, "user", "Upload-Post profile/user name: ")
+    c["upload_post"] = up
+    save_creds(c, creds_path)
+    print(f"\nSaved Upload-Post credentials to "
+          f"{creds_path or DEFAULT_CREDS_PATH}")
+    print("Link Facebook/X accounts in your Upload-Post profile, then set "
+          "Settings -> Publish platforms to include facebook,x.")
+
+
 _AUTH = {"youtube": auth_youtube, "yt": auth_youtube,
          "instagram": auth_instagram, "ig": auth_instagram,
-         "tiktok": auth_tiktok, "tt": auth_tiktok}
+         "tiktok": auth_tiktok, "tt": auth_tiktok,
+         "upload-post": auth_upload_post, "upload_post": auth_upload_post,
+         "facebook": auth_upload_post, "fb": auth_upload_post,
+         "x": auth_upload_post, "twitter": auth_upload_post}
 
 
 def main(argv=None):
@@ -538,7 +684,7 @@ def main(argv=None):
     ap.add_argument("target", help="auth: platform; publish: package dir")
     ap.add_argument("--creds", default=None, help="credentials file path")
     ap.add_argument("--platforms", default="youtube",
-                    help="publish: comma list (youtube,instagram,tiktok)")
+                    help="publish: comma list (youtube,instagram,tiktok,facebook,x)")
     ap.add_argument("--privacy", default="private",
                     choices=sorted(PRIVACY))
     args = ap.parse_args(argv)

@@ -88,8 +88,10 @@ python -m uvicorn server:app --host 127.0.0.1 --port 8010
 python -m unittest discover -s . -p "test_*.py"     # app tests
 ```
 
-- The vendored pipeline at `anime_app/hermes-skill/` is the source of truth for
-  rendering; the repo-root `hermes-skill/` tree is kept only for dev tooling (`_jobs/`).
+- The repo-root `hermes-skill/` tree is the source of truth for the pipeline (it
+  carries the test suites); `anime_app/hermes-skill/` is a generated copy — edit
+  root, then run `python hermes-skill/sync_vendored.py` (depth lines for the
+  vendored location are applied by the script; `--check` verifies sync).
 - Pipeline internals: `hermes-skill/SKILL.md`. Design audits: `anime_app/DESIGN_AUDIT.md`,
   `anime_app/STANDALONE_AUDIT.md`.
 - Releases: tag `vX.Y.Z` → GitHub Actions builds `AnimeApp-Setup.exe` +
