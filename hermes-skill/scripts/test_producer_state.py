@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import episode_producer as ep
-from pipeline import httpio
+from pipeline import comfy_workflows, httpio
 
 
 TEMP_ROOT = Path(tempfile.gettempdir())
@@ -430,6 +430,7 @@ class ProducerStateTests(unittest.TestCase):
 
         # And every key the function reads must move the key.
         src = (inspect.getsource(ep.generate_image)
+               + inspect.getsource(comfy_workflows.build_still_workflow)
                + inspect.getsource(ep.get_output_dims))
         read = set(re.findall(r'CONFIG\.get\(\s*["\']([a-z0-9_]+)["\']', src))
         # comfyui_url is read but does not affect pixels (it is the endpoint).

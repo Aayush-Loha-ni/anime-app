@@ -52,7 +52,7 @@ sys.path.insert(0, str(HERE))
 os.environ["ANIME_NO_PROGRESS"] = "1"
 
 import episode_producer as ep  # noqa: E402
-from pipeline import httpio
+from pipeline import comfy_workflows, httpio
 import render_supervisor as sup  # noqa: E402
 from json_util import loads_json, strip_trailing_commas  # noqa: E402
 from pipeline import preflight as pf  # noqa: E402
@@ -2410,6 +2410,8 @@ class FlowMatchSamplerTests(unittest.TestCase):
         not enough — Echo_Sampler also lives at id 5."""
         import ast as _ast
         src = Path(ep.__file__).read_text(encoding="utf-8")
+        # still-workflow KSamplers moved to pipeline/comfy_workflows.py
+        src += Path(comfy_workflows.__file__).read_text(encoding="utf-8")
         tree = _ast.parse(src)
         out = []
         for node in _ast.walk(tree):
@@ -2911,7 +2913,8 @@ class SpeedWithoutQualityLossTests(unittest.TestCase):
         back on a 16 GB card.
         """
         import inspect
-        src = inspect.getsource(ep.generate_image)
+        src = (inspect.getsource(ep.generate_image)
+               + inspect.getsource(comfy_workflows.build_still_workflow))
         self.assertIn('still_encoder_device', src,
                       "it stays a config knob: the lever is real, it is just "
                       "closed on this hardware")
