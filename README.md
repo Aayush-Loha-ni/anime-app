@@ -22,6 +22,19 @@ Grab the latest from [Releases](https://github.com/Aayush-Loha-ni/anime-creator/
 - Optional voice stack: run `install.bat --tts` once (several GB), then set your
   reference clip in **Connect models → Voice**
 
+**Minimum hardware**
+
+- **Local models (default):** Windows 10/11 64-bit; **16 GB VRAM NVIDIA GPU**
+  (the pipeline's tested budget — 12 GB cards work via model offloading but
+  MiniMax H3 clips get slow and memory-tight; CPU-only video is impractical);
+  **16 GB RAM minimum, 32 GB recommended** (ComfyUI offloads weights to system
+  RAM between phases); ~100 GB free disk for the local models + voice stack
+  (each finished episode adds ~0.5–2 GB). Any modern quad-core CPU suffices —
+  the GPU does the heavy lifting.
+- **Hosted APIs instead:** no GPU needed at all — a modern dual-core machine
+  with 8 GB RAM and an internet connection (plus ffmpeg). Pick the
+  **Use hosted APIs** preset in Connect models, then add your keys.
+
 **First run:** launch Anime Creator from its shortcut (or `AnimeCreator.exe` in the
 folder) — a native desktop window opens on the local app at <http://127.0.0.1:8010/>.
 In **Connect models**: Detect → Apply settings → Start services.
