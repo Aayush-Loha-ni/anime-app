@@ -315,7 +315,7 @@ def pid_alive(pid) -> bool:
         # report render dead mid-run and restart services into the GPU).
         try:
             import ctypes
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenProcess.restype = ctypes.c_void_p
             k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
             k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
@@ -323,14 +323,21 @@ def pid_alive(pid) -> bool:
             k32.CloseHandle.argtypes = [ctypes.c_void_p]
             h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not h:
-                return False
+                # Alive-biased like the POSIX branch below: access denied
+                # means the pid exists but may not be queried — reading it
+                # as dead is what lets a supervisor restart services into a
+                # live render's GPU. Only ERROR_INVALID_PARAMETER (87, no
+                # such process) means dead.
+                return ctypes.get_last_error() != 87
             try:
                 code = ctypes.c_ulong()
-                return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True  # exists but unqueryable: alive-biased
+                return code.value == 259  # STILL_ACTIVE
             finally:
                 k32.CloseHandle(h)
         except Exception:
-            return False
+            return True
     try:
         os.kill(pid, 0)
         return True

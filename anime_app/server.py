@@ -1004,10 +1004,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         Job history rows are kept (their video links will 404)."""
         novel = _get_novel_or_404(novel_id, root=root)
         store = get_store()
-        active = [j for j in store.list(limit=5000)
-                  if j.get("novel") == novel_id
-                  and j.get("status") in ("queued", "running")]
-        if active:
+        if store.has_active_for_novel(novel_id):
             raise HTTPException(
                 409, "a render for this novel is queued or running -- "
                      "cancel it before deleting the novel")

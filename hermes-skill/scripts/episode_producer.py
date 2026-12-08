@@ -1484,24 +1484,18 @@ def note_phase(name):
             log(f"  [WARN] perf_log write failed ({type(e).__name__}: {e})", 3)
 
 
-# Lazy selectors — created on first use so they never block if
-# the LLM server is down; each call is fire-and-forget with a fallback.
-_sel_lock = threading.Lock()
-
+# Selectors are constructed fresh per call: construction is three attribute
+# writes (no I/O), and the old cached singleton silently kept stale
+# llm_url/model/api_key after Settings live-updates or novel-context swaps
+# (it had no invalidation). Each call stays fire-and-forget with fallback.
 def _reference_selector():
-    with _sel_lock:
-        if not hasattr(_reference_selector, "_inst"):
-            _reference_selector._inst = ReferenceImageSelector(
-                _llm_base(), _pick_vlm() or _llm_model())
-        return _reference_selector._inst
+    return ReferenceImageSelector(
+        _llm_base(), _pick_vlm() or _llm_model())
 
 
 def _best_image_selector():
-    with _sel_lock:
-        if not hasattr(_best_image_selector, "_inst"):
-            _best_image_selector._inst = BestImageSelector(
-                _llm_base(), _pick_vlm() or _llm_model())
-        return _best_image_selector._inst
+    return BestImageSelector(
+        _llm_base(), _pick_vlm() or _llm_model())
 
 
 def should_stop():
@@ -1788,7 +1782,8 @@ def ensure_services(auto_start=True, wait_s=180):
             # ponytail: gate on loaded, not just listening. During the ~3GB
             # preload window status is ok but synthesis would wedge behind
             # the load — wait it out (deadline loop) instead of failing late.
-            s["tts"] = bool(r and r.get("status") == "ok" and r.get("loaded", False))
+            s["tts"] = bool(r and r.get("status") == "ok" and r.get("loaded", False)
+                            and not r.get("stale", False))
         except Exception:
             pass
         return s
@@ -3343,10 +3338,17 @@ _vlm_consecutive_failures = 0
 _VLM_TRIP_AFTER = 3
 
 
-def gpu_heat_guard():
-    """Pause before GPU work if the card is too hot. No-op without NVIDIA."""
-    max_t = CONFIG.get("gpu_max_temp", 85)
-    cool_t = CONFIG.get("gpu_cooldown_temp", 78)
+_GPU_TEMP_CACHE = {"ts": 0.0, "temp": None}
+
+
+def _gpu_temp(force=False):
+    """GPU temperature C, or None. Cached 15s: nvidia-smi spawn costs ~50ms
+    and gpu_heat_guard runs 2+/scene; failures cached too so a missing or
+    wedged smi isn't re-paid per scene. The cooling loop passes force=True
+    so resume-from-heat stays prompt (its 30s sleep exceeds the TTL anyway)."""
+    now = time.time()
+    if not force and now - _GPU_TEMP_CACHE["ts"] < 15:
+        return _GPU_TEMP_CACHE["temp"]
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=temperature.gpu",
@@ -3354,6 +3356,17 @@ def gpu_heat_guard():
             capture_output=True, text=True, timeout=15)
         temp = int(out.stdout.strip().split()[0])
     except Exception:
+        temp = None
+    _GPU_TEMP_CACHE.update(ts=now, temp=temp)
+    return temp
+
+
+def gpu_heat_guard():
+    """Pause before GPU work if the card is too hot. No-op without NVIDIA."""
+    max_t = CONFIG.get("gpu_max_temp", 85)
+    cool_t = CONFIG.get("gpu_cooldown_temp", 78)
+    temp = _gpu_temp()
+    if temp is None:
         return  # no NVIDIA GPU / smi missing / empty output
     if temp < max_t:
         return
@@ -3366,13 +3379,8 @@ def gpu_heat_guard():
                 log("  [HEAT] stop requested during cooldown, aborting")
                 return
             time.sleep(30)
-            try:
-                out = subprocess.run(
-                    ["nvidia-smi", "--query-gpu=temperature.gpu",
-                     "--format=csv,noheader,nounits"],
-                    capture_output=True, text=True, timeout=15)
-                temp = int(out.stdout.strip().split()[0])
-            except Exception:
+            temp = _gpu_temp(force=True)
+            if temp is None:
                 return
             if temp <= cool_t:
                 log(f"  [HEAT] cooled to {temp}C, resuming")

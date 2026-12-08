@@ -67,9 +67,12 @@ def check_services(config):
         try:
             data = json.loads(body)
             loaded = data.get("loaded", False)
-            services["tts"] = {"ok": True, "detail": f"loaded: {loaded}"}
+            stale = data.get("stale", False)
+            ok = data.get("status") == "ok" and loaded and not stale
+            services["tts"] = {"ok": ok,
+                               "detail": f"loaded: {loaded}" + (" (stale)" if stale else "")}
         except json.JSONDecodeError:
-            services["tts"] = {"ok": True, "detail": "responding"}
+            services["tts"] = {"ok": False, "detail": "responding (unparseable health)"}
     else:
         services["tts"] = {"ok": False, "detail": f"HTTP {code}: {body[:200]}"}
 

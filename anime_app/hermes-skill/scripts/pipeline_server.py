@@ -268,7 +268,8 @@ async def _async_check_one(client, url, key, timeout=1.0):
         r = await client.get(url, timeout=timeout)
         if key == "tts":
             data = r.json()
-            return key, bool(data.get("status") == "ok" and data.get("loaded", False))
+            return key, bool(data.get("status") == "ok" and data.get("loaded", False)
+                            and not data.get("stale", False))
         return key, r.status_code == 200
     except Exception:
         return key, False

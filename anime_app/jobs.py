@@ -668,6 +668,16 @@ class JobStore:
                 "LIMIT 1").fetchone() is not None
         return own or foreign_render_alive(self.root)
 
+    def has_active_for_novel(self, novel_id):
+        """True if this store has a queued/running job for `novel_id`
+        (SQL-side LIMIT 1, so a long queue cannot push it out of a list()
+        window the way the old list(limit=5000) scan in delete_novel could)."""
+        with self._lock, self._conn() as c:
+            return c.execute(
+                "SELECT 1 FROM jobs WHERE novel=? "
+                "AND status IN ('queued','running') LIMIT 1",
+                (novel_id,)).fetchone() is not None
+
     def get(self, job_id):
         with self._lock, self._conn() as c:
             row = c.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
