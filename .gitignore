@@ -101,3 +101,13 @@ tokens.json.lock
 # Personal voice data (the author's clone reference; kept local, never committed)
 cosy-server/ref.json
 voice_user/
+
+# Authored novel + dev runtime state (kept local; shipped installs start empty —
+# archived outside the repo, see anime-creator-archive on the dev machine)
+chapters/
+characters/characters.json
+characters/props.json
+/series_bible.json
+/pinned.json
+/rights_manifest.json
+/memory.md
