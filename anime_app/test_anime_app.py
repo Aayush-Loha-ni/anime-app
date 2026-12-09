@@ -3834,6 +3834,13 @@ class ProjectsTests(AnimeAppCase):
                 self.assertEqual(r.status_code, 404)
                 self.assertFalse(opener.called)
 
+    def test_open_in_file_manager_uses_startfile_on_windows(self):
+        if not sys.platform.startswith("win"):
+            self.skipTest("Windows-only launch path")
+        with mock.patch.object(os, "startfile") as startfile:
+            server_mod._open_in_file_manager(self.novel / "videos")
+        startfile.assert_called_once_with(str(self.novel / "videos"))
+
     def test_project_paths_cannot_escape_novel_folder(self):
         with self.make_client() as client:
             r = client.get("/api/projects/testnovel/files",

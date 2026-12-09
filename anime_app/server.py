@@ -305,12 +305,20 @@ def _project_allowed_roots(novel, root):
 
 
 def _open_in_file_manager(path):
-    """Best-effort: open a folder in Explorer/Finder/xdg-open."""
+    """Best-effort: open a folder in Explorer/Finder/xdg-open.
+
+    Windows uses ShellExecute (os.startfile): it activates the new
+    Explorer window in the foreground, whereas a bare explorer.exe
+    spawn could open unseen behind the dashboard."""
+    import os
     import subprocess
     import sys
     try:
         if sys.platform.startswith("win"):
-            subprocess.Popen(["explorer.exe", str(path)])
+            try:
+                os.startfile(str(path))  # noqa: S606 - local desktop app, own folder only
+            except OSError:
+                subprocess.Popen(["explorer.exe", str(path)])
         elif sys.platform == "darwin":
             subprocess.Popen(["open", str(path)])
         else:
@@ -597,7 +605,10 @@ def _register_static_setup_routes(app, root, service_starter):
     called at the same position so route matching order is preserved."""
     @app.get("/")
     def index():
-        return FileResponse(STATIC_INDEX, media_type="text/html")
+        # no-store: UI fixes must land immediately, not after a hard
+        # refresh (stale cached JS made new buttons appear broken).
+        return FileResponse(STATIC_INDEX, media_type="text/html",
+                            headers={"Cache-Control": "no-store"})
 
     # Self-hosted fonts (Phase 2 item 18): explicit route with font/woff2 --
     # StaticFiles guesses octet-stream for .woff2 here, which some browsers
