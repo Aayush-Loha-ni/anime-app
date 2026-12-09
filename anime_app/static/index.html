@@ -130,7 +130,7 @@
   .proj-dir:focus-visible, .proj-file:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
   .proj-dir.active { border-color:var(--acc); background:var(--acc-wash); }
   .proj-dir svg { width:18px; height:18px; color:var(--acc-hi); margin-bottom:4px; }
-  .proj-dir-name { font-size:13.5px; font-weight:600; color:var(--txt); }
+  .proj-dir-name { font-size:13.5px; font-weight:600; color:var(--txt); max-width:calc(100% - 30px); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .proj-dir-sub { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
   .proj-dir.empty { opacity:.55; }
   .proj-files { margin-top:var(--sp-4); }
@@ -945,7 +945,7 @@ const COMMANDS = [
   { label: "Generate episode", run: () => { showView("create", true); $("generate").focus(); } },
   { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
   { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },
-  { label: "Start services", hint: "6", run: () => { showView("connect", true); const b = $("su-start"); if (b) b.focus(); } },
+  { label: "Start services", run: () => { showView("connect", true); const b = $("su-start"); if (b) b.focus(); } },
   { label: "Play voice preview", run: () => { showView("connect", false); const b = $("preview-btn"); if (b) b.click(); } },
 ];
 let cmdkIdx = 0, cmdkFiltered = COMMANDS, cmdkReturn = null;
@@ -1350,12 +1350,14 @@ function fmtBytes(n) {
 // the server, which confines them to the novel's own folder.
 const PROJ_FOLDER_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const PROJ_OPEN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>';
-async function openProjectFolder(novelId, path) {
+async function openProjectFolder(novelId, path, btn) {
+  if (btn) btn.disabled = true;
   try {
     const qs = path ? `?path=${encodeURIComponent(path)}` : "";
     await api(`/api/projects/${encodeURIComponent(novelId)}/open-folder${qs}`, { method: "POST" });
     toast("Folder opened in your file manager.", "ok");
   } catch (e) { toast("Could not open folder: " + (e.message || e), "err"); }
+  finally { if (btn) btn.disabled = false; }
 }
 function projFileIcon(path) {
   const ext = (String(path).split(".").pop() || "").toLowerCase();
@@ -1381,13 +1383,15 @@ async function loadProjects() {
     const styleLabel = k => (ANIM_STYLES.find(s => s.k === k) || {}).label || k;
     box.innerHTML = projects.map(p => {
       const dirs = p.dirs || [];
-      const totalFiles = dirs.reduce((a, d) => a + d.files, 0) + (p.root_files || []).length;
-      const totalSize = dirs.reduce((a, d) => a + d.size_bytes, 0);
+      const rootFiles = p.root_files || [];
+      const totalFiles = dirs.reduce((a, d) => a + d.files, 0) + rootFiles.length;
+      const totalSize = dirs.reduce((a, d) => a + d.size_bytes, 0)
+        + rootFiles.reduce((a, f) => a + (f.size_bytes || 0), 0);
       const chips = [
         p.style ? `<span class="proj-chip">${esc(styleLabel(p.style))}</span>` : "",
         `<span class="proj-chip">${p.chapters} chapter${p.chapters === 1 ? "" : "s"}</span>`,
         p.legacy ? '<span class="proj-chip">Legacy novel</span>' : "",
-        ...(p.root_files || []).map(f => `<span class="proj-chip">${projFileIcon(f)}<a target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(p.id)}/file?path=${encodeURIComponent(f)}">${esc(f)}</a></span>`),
+        ...rootFiles.map(f => `<span class="proj-chip">${projFileIcon(f.name)}<a target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(p.id)}/file?path=${encodeURIComponent(f.name)}">${esc(f.name)}</a></span>`),
       ].join("");
       return `
       <article class="proj-card">
@@ -1415,7 +1419,7 @@ async function loadProjects() {
       btn.onclick = () => loadProjectFiles(btn.dataset.proj, btn.dataset.dir, 0);
     });
     box.querySelectorAll("[data-open-proj]").forEach(btn => {
-      btn.onclick = () => openProjectFolder(btn.dataset.openProj, btn.dataset.openPath);
+      btn.onclick = () => openProjectFolder(btn.dataset.openProj, btn.dataset.openPath, btn);
     });
   } catch (e) {
     box.innerHTML = `<p class="err">Could not load projects: ${esc(e.message || e)}</p>`;
@@ -1455,6 +1459,8 @@ async function loadProjectFiles(novelId, dir, offset) {
     const nb = host.querySelector("[data-more]");
     if (nb) nb.onclick = () => loadProjectFiles(novelId, dir, shown);
   } catch (e) {
+    if (host._req !== reqToken) return;  // superseded: newer listing wins
+    if (offset && moreBtn) { moreBtn.disabled = false; return; }  // keep loaded rows
     host.innerHTML = `<p class="err">Could not list ${esc(dir)}/: ${esc(e.message || e)}</p>`;
   }
 }

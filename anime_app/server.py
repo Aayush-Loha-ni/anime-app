@@ -308,12 +308,15 @@ def _open_in_file_manager(path):
     """Best-effort: open a folder in Explorer/Finder/xdg-open."""
     import subprocess
     import sys
-    if sys.platform.startswith("win"):
-        subprocess.Popen(["explorer.exe", str(path)])
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
+    try:
+        if sys.platform.startswith("win"):
+            subprocess.Popen(["explorer.exe", str(path)])
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(path)])
+        else:
+            subprocess.Popen(["xdg-open", str(path)])
+    except OSError as e:
+        raise HTTPException(503, f"file manager unavailable: {e}") from e
 
 
 def _project_resolve(novel, root, rel):
@@ -354,7 +357,9 @@ def _project_entry(novel, root):
                        if p.is_dir() and p.name not in _SKIP_DIR_NAMES
                        and p.resolve().is_relative_to(nroot)),
                       key=lambda p: p.name)
-        root_files = sorted(p.name for p in nroot.iterdir() if p.is_file())
+        root_files = [{"name": p.name, "size_bytes": p.stat().st_size}
+                      for p in sorted(nroot.iterdir(), key=lambda x: x.name)
+                      if p.is_file() and p.resolve().is_relative_to(nroot)]
     else:
         dirs = sorted(allowed, key=lambda p: p.name)
         root_files = []
@@ -816,7 +821,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         try:
             target, nroot = _project_resolve(novel, root, path)
         except HTTPException:
-            if path:  # explicit subpath must stay confined
+            if path and path != ".":  # explicit subpath must stay confined
                 raise
             target = Path(novel.root).resolve()  # legacy root-layout
         if not target.is_dir():

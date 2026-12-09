@@ -760,6 +760,12 @@ def _frame_avg_color(path):
 # template from whatever it has (frames are best-effort throughout).
 ANALYZE_BUDGET_S = 780
 
+# Concurrent classify refcount (analyze endpoints run in a threadpool):
+# the VLM-restore thread must not swap the profile out from under a
+# second in-flight classify.
+_CLASSIFY_LOCK = threading.Lock()
+_CLASSIFY_COUNT = 0
+
 
 def analyze(url, include_frames=False, runner=None, workdir=None):
     """Analyze a YouTube URL into a template dict (see build_template)."""
@@ -902,15 +908,30 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                         _swapped_vlm = False
                 # Style classification (animation/video/caption look) from
                 # the actual frames; descriptions ride along aligned.
-                frame_style = _classify_frames(frame_paths, deadline=_deadline)
+                global _CLASSIFY_COUNT
+                with _CLASSIFY_LOCK:
+                    _CLASSIFY_COUNT += 1
+                try:
+                    frame_style = _classify_frames(frame_paths, deadline=_deadline)
+                finally:
+                    with _CLASSIFY_LOCK:
+                        _CLASSIFY_COUNT -= 1
                 if _swapped_vlm and _ep is not None:
                     # Return the text profile on a daemon thread so the
                     # 180s restore poll never eats the caller's budget;
                     # without this the VLM squats :8080 until next render.
-                    # Guarded: a second clone may be classifying right now
-                    # (or a render started) — never kill a busy VLM.
+                    # Guarded by the classify refcount: a second concurrent
+                    # clone may be classifying right now (its own restore
+                    # won't fire — it found the VLM already resident), so
+                    # this thread WAITS for the count to drain, then
+                    # re-checks sibling-render/liveness before swapping.
                     def _restore_text(_ep=_ep):
                         try:
+                            for _ in range(36):
+                                with _CLASSIFY_LOCK:
+                                    if _CLASSIFY_COUNT <= 0:
+                                        break
+                                time.sleep(5)
                             if _ep._sibling_render_live() or not _ep.vlm_available():
                                 return
                             _ep.ensure_llm()

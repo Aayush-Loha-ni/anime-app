@@ -73,7 +73,7 @@ chapters, and press **Generate**.
   TikTok natively; Facebook and X via an Upload-Post account you link. Sign-in tokens live
   in `~/.anime_pipeline_publish.json`, never in the app.
 - Light/dark themes (follows your OS on first run), `Ctrl+K` command palette,
-  keyboard shortcuts `1–6`, fully local by default — nothing leaves your machine except an
+  keyboard shortcuts `1–7`, fully local by default — nothing leaves your machine except an
   optional update check, hosted APIs you opt into, and whatever *you* publish.
 
 ## How it works

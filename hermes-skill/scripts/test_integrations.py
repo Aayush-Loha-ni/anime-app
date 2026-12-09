@@ -344,6 +344,13 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("_is_non_anime_style(scene)", gen_src)
         self.assertTrue(ep._is_non_anime_style({"animation_style": "stickman"}))
         self.assertFalse(ep._is_non_anime_style({"animation_style": "cinematic"}))
+        # Fingerprint: non-anime framing bumped to 3, anime stays 2 so
+        # existing anime still caches keep validating.
+        fp_src = inspect.getsource(ep._visual_fingerprint)
+        self.assertIn("3 if _is_non_anime_style(scene) else 2", fp_src)
+        # Stickman clip prompts must not reintroduce identity tags.
+        h3_src = inspect.getsource(ep._h3_prompt)
+        self.assertIn('_animation_style(scene) == "stickman"', h3_src)
 
     def test_workbench_combines_cards_and_blocks_live_edit(self):
         import episode_producer as ep

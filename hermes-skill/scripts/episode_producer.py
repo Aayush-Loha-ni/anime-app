@@ -5105,8 +5105,9 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
             prompt_text = f"{prompt_text}, {_ctags}"
     # Sheet-only character: identity words derived from its 3-view sheet by
     # the VLM (cached once). No image enters the workflow, so no gray panel.
-    _sheet_id = _sheet_identity_phrase(scene)
-    if _sheet_id and _animation_style(scene) != "stickman":
+    _sheet_id = _sheet_identity_phrase(scene) \
+        if _animation_style(scene) != "stickman" else ""
+    if _sheet_id:
         prompt_text = f"{prompt_text}, identity reference: {_sheet_id}"
 
     # STAGE LOCKS: outfit/prop/lighting changes live in the text prompt

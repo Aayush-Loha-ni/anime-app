@@ -1517,6 +1517,14 @@ class ComparisonTests(AnimeAppCase):
                        'data-view="projects"', 'id="panel-projects"',
                        'id="projects-list"'):
             self.assertIn(marker, html)
+        # Sidebar swap is pinned: Projects took History's slot (key 3),
+        # History is last (key 7); VIEWS order drives keyboard 1..7.
+        self.assertLess(html.index('data-view="projects"'),
+                        html.index('data-view="studio"'))
+        self.assertLess(html.index('data-view="connect"'),
+                        html.index('data-view="history"'))
+        self.assertIn('["create", "storyboard", "projects", "studio", '
+                      '"settings", "connect", "history"]', html)
 
     def test_style_reference_images_route(self):
         with self.make_client() as client:
@@ -3739,7 +3747,7 @@ class ProjectsTests(AnimeAppCase):
             self.assertEqual(p["folder"], "testnovel")
             self.assertEqual(p["style"], "gothic")
             self.assertEqual(p["chapters"], 1)
-            self.assertIn("novel.json", p["root_files"])
+            self.assertIn("novel.json", [f["name"] for f in p["root_files"]])
             dirs = {d["name"]: d for d in p["dirs"]}
             self.assertEqual(dirs["chapters"]["files"], 1)
             self.assertGreater(dirs["chapters"]["size_bytes"], 0)
