@@ -447,9 +447,12 @@ class AnalyzeTests(unittest.TestCase):
         # TikTok videos usually have no caption track: analyze must
         # degrade to a frames/metadata template (scenes=0), not raise.
         url = "https://www.tiktok.com/@maker/video/7312345678901234567"
+        runner = make_analyze_runner("no_captions")
         with tempfile.TemporaryDirectory() as td:
-            tpl = clone.analyze(url, runner=make_analyze_runner("no_captions"),
+            tpl = clone.analyze(url, runner=runner,
                                 workdir=str(Path(td) / "work"))
+        # TikTok needs Chrome impersonation or yt-dlp hits the anti-bot wall.
+        self.assertTrue(all("--impersonate" in c for c in runner.calls), runner.calls)
         self.assertEqual(tpl["source"]["url"], url)
         self.assertEqual(tpl["pacing"]["scenes"], 0)
         self.assertEqual(tpl["pacing"]["avg_scene_sec"], 0.0)

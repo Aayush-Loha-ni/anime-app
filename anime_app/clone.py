@@ -750,6 +750,10 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
     _deadline = time.monotonic() + ANALYZE_BUDGET_S
     normalized = validate_video_url(url)
     _is_tiktok = "tiktok.com" in (urlparse(normalized).hostname or "")
+    # TikTok serves an anti-bot challenge page to plain yt-dlp requests
+    # ("Unexpected response from webpage request", reproduced live);
+    # Chrome impersonation via curl_cffi passes it. YouTube unaffected.
+    _tt_args = ["--impersonate", "chrome"] if _is_tiktok else []
     runner = runner or _default_runner
     own_tmp = workdir is None
     tmp = Path(tempfile.mkdtemp(prefix="clone_")) if own_tmp else Path(workdir)
@@ -758,7 +762,7 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
     try:
         meta_res = _run_or_raise(
             runner,
-            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings", normalized],
+            ["yt-dlp", *_tt_args, "--dump-json", "--no-playlist", "--no-warnings", normalized],
             "metadata")
         try:
             raw_meta = json.loads(getattr(meta_res, "stdout", "") or "")
@@ -770,7 +774,7 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
 
         _run_or_raise(
             runner,
-            ["yt-dlp", "--skip-download", "--write-auto-subs", "--write-subs",
+            ["yt-dlp", *_tt_args, "--skip-download", "--write-auto-subs", "--write-subs",
              "--sub-format", "vtt/best", "--sub-langs", "en.*",
              "-o", str(tmp / "%(id)s.%(ext)s"), normalized],
             "captions")
@@ -818,9 +822,13 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
             _remain = _deadline - time.monotonic()
             dl = None
             if _remain > 240:  # else no budget left to classify anything
+                # TikTok formats are single-file portrait (576x1024+):
+                # the YouTube <=480p filter would match nothing there.
+                _fmt = "best[height<=1280]/best" if _is_tiktok else \
+                    "bv*[height<=480]+ba/b[height<=480]"
                 dl = _run_best_effort(
                     runner,
-                    ["yt-dlp", "-f", "bv*[height<=480]+ba/b[height<=480]",
+                    ["yt-dlp", *_tt_args, "-f", _fmt,
                      "--merge-output-format", "mp4", "-o", str(vid), normalized],
                     timeout=max(60, min(600, int(_remain) - 180)))
             if dl is not None and vid.is_file():
