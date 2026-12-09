@@ -70,7 +70,7 @@ GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 # found missing there in the 2026-12 dep audit); repeated here so the
 # producer/pipeline deps stay explicit even if the txt is trimmed.
 # nicegui (pipeline_server studio UI) is already pinned in requirements.txt.
-EXTRA_DEPS = ["opencv-python-headless", "safetensors", "requests", "slowapi"]
+EXTRA_DEPS = ["opencv-python-headless", "safetensors", "slowapi"]
 
 VERIFY_PORT = 18099
 
@@ -207,9 +207,9 @@ def verify(python_exe, py_dir, app_dst):
     scripts = app_dst / "hermes-skill" / "scripts"
 
     run([str(python_exe), "-c",
-         "import cv2, slowapi, nicegui, safetensors, requests, yt_dlp, curl_cffi; "
+         "import cv2, slowapi, nicegui, safetensors, yt_dlp, curl_cffi; "
          "print('imports ok: cv2', cv2.__version__, '| safetensors', safetensors.__version__, "
-         "'| requests', requests.__version__, '| slowapi ok | nicegui ok')"],
+         "'| slowapi ok | nicegui ok')"],
         cwd=str(app_dst), env=env, timeout=120)
 
     # Clone spawns yt-dlp as a module (the Scripts launcher is deleted

@@ -1,14 +1,14 @@
 # Anime Creator + pipeline runtime deps (installed into .venv by install.bat).
 # The producer runs under the same venv python (jobs spawn sys.executable),
-# so its imports live here too: requests/numpy/Pillow/PyYAML, plus slowapi
-# for the bundled :8000 dashboard.
+# so its imports live here too: numpy/Pillow/PyYAML, plus slowapi
+# for the bundled :8000 dashboard. (requests dropped 2026-12-09 audit:
+# last users migrated to httpx.)
 # Caps tested through fastapi 0.165 / httpx 0.28 / pydantic 2.13 / numpy 2.5
 # resolutions; raise after re-running suites in a fresh venv.
 fastapi>=0.110,<0.200
 uvicorn>=0.29,<1
 httpx>=0.27,<1
 pydantic>=2,<3
-requests>=2.31,<3
 numpy>=1.26,<3
 Pillow>=10,<14
 PyYAML>=6,<7
