@@ -220,7 +220,8 @@
   .out-actions { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:8px; }
   .out-card a.dlbtn { display:inline-block; }
   .render-card { display:flex; flex-direction:column; }
-  .render-card pre.log { flex:1; min-height:150px; }
+  .render-card pre.log { flex:none; height:180px; overflow:auto; }
+  .render-card pre.log.log-collapsed { max-height:44px; }
   .btn-solid { background:var(--acc); color:#fff; border-color:transparent; }
   .btn-solid:hover { border-color:transparent; filter:brightness(1.1); }
   .btn-ghost { background:transparent; border-color:transparent; color:var(--dim); }
@@ -390,6 +391,19 @@
       <label for="preset">Preset (novel + quality)</label><select id="preset"><option value="">— none —</option></select>
       <p id="preset-error" class="err"></p>
     </section>
+    <section class="panel" id="panel-clone">
+      <h2>Clone a style</h2>
+      <p class="hint">Analyze a YouTube video to copy its pacing and look as a reusable template.</p>
+      <label for="clone-template-select">Saved template</label>
+      <select id="clone-template-select"><option value="">— none —</option></select>
+      <label for="clone-url">YouTube video</label>
+      <input type="text" id="clone-url" placeholder="https://www.youtube.com/watch?v=…" aria-label="YouTube video URL">
+      <div class="row" style="margin-top:8px">
+        <button id="clone-analyze" class="small btn-solid">Analyze template</button>
+        <button id="clone-save" class="small hidden">Save as template</button>
+      </div>
+      <div id="clone-summary" class="dim hidden" style="white-space:pre-line;margin-top:8px"></div>
+    </section>
   </div>
   <div>
     <section class="panel render-card">
@@ -398,10 +412,14 @@
       <button id="next-render" class="hidden" style="width:100%;margin-top:8px">Render next chapter</button>
       <button id="resume" class="hidden" style="width:100%;margin-top:8px">Resume interrupted render</button>
       <button id="cancel" class="hidden" style="width:100%;margin-top:8px">Stop rendering</button>
+      <p id="clone-active" class="dim hidden" style="margin-top:6px"></p>
       <div id="job-line" class="dim" aria-live="polite">No job yet — pick a novel and chapter, then Generate.</div>
       <div class="barrow"><div class="bar" id="bar" role="progressbar" aria-label="Render progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="bar-fill"></div></div><span id="bar-pct" class="mono">0%</span></div>
+      <div id="job-clock" class="dim mono"></div>
+      <div id="job-phases" class="dim"></div>
       <div id="job-detail" class="dim"></div>
       <p id="job-error" class="err"></p>
+      <div style="text-align:right"><button type="button" id="log-toggle" class="small btn-ghost" aria-expanded="true">Log ▾</button></div>
       <pre id="log" class="log">Log will appear here while rendering…</pre>
       <video id="player" class="hidden" controls></video>
       <div class="row" style="margin-top:10px">
@@ -1138,7 +1156,7 @@ async function refreshJobs() {
     $("jobs").innerHTML = visible.map(j =>
       `<tr${j.id === watchId ? ' class="watched"' : ""}><td><button class="small" data-job="${esc(j.id)}">${esc(j.id.slice(0, 8))}</button></td><td>${esc(j.novel)}</td><td>${j.chapter}${j.kind === "continue" ? " (resume)" : ""}${j.platform && j.platform !== "youtube" ? " · " + esc(j.platform) : ""}</td>` +
       `<td>${esc(j.status)}</td><td>${esc(j.stage || "")}</td><td>${fmtDur(j)}</td>` +
-      `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
+      `<td>${j.output ? `<button class="small" data-play="${esc(j.id)}">Watch</button> ` : ""}${j.status === "interrupted" ? `<button class="small btn-solid" data-resume="${esc(j.id)}">Resume</button> ` : ""}<button class="small" data-use="${esc(j.id)}">Use</button></td></tr>`).join("")
       || (jobs.length
         ? '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs match this filter.</td></tr>'
         : '<tr><td colspan="7" class="dim" style="text-align:center;padding:18px">No jobs yet. <button type="button" class="small" onclick="showView(\'create\',true)">Generate your first episode</button></td></tr>');
@@ -1152,6 +1170,20 @@ async function refreshJobs() {
       if (j.platform) $("platform").value =
         ["vertical", "reels", "shorts"].includes(j.platform) ? "tiktok" : j.platform;
       refreshStoryboard();
+    });
+    document.querySelectorAll("[data-resume]").forEach(el => el.onclick = async () => {
+      const j = jobsById[el.dataset.resume]; if (!j) return;
+      el.disabled = true;
+      try {
+        const r = await api("/api/jobs/continue", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ novel: j.novel, chapter: j.chapter,
+            quality: j.quality, platform: j.platform || "youtube",
+            overrides: collectOverrides() }) });
+        const data = await r.json();
+        watchJob(data.job_id); refreshJobs();
+        toast("Resume started — rendering.", "ok");
+      } catch (e) { toast("Resume failed: " + e.message, "err"); el.disabled = false; }
     });
     attachActiveJob(jobs);
     return jobs;
@@ -1186,7 +1218,7 @@ async function refreshOutputs() {
       const tall = tallPs.includes(o.platform);
       return `<div class="out-card"><video preload="metadata" muted playsinline src="${esc(url)}"></video>` +
         `<div class="out-title">${esc(o.title)}${o.platform && o.platform !== "youtube" ? " · " + esc(o.platform) : ""}</div>` +
-        `<div class="dim">Chapter ${o.chapter} · ${date} · ${(o.size / 1048576).toFixed(1)} MB</div>` +
+        `<div class="dim">Chapter ${o.chapter} · <span data-dur></span>${date} · ${(o.size / 1048576).toFixed(1)} MB</div>` +
         `<div class="out-actions"><button class="small btn-solid" data-watch="${esc(url)}">Watch</button> ` +
         `<a class="dlbtn small" href="${esc(url)}">Download</a> ` +
         `<a class="dlbtn small btn-ghost" href="${esc(url)}" target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab">↗</a> ` +
@@ -1194,6 +1226,19 @@ async function refreshOutputs() {
         `<button class="small btn-ghost" data-variant="${i}">Variant ${tall ? "16:9" : "9:16"}</button></div></div>`;
     }).join("")
       || '<p class="dim">No finished episodes on disk yet.</p>';
+    document.querySelectorAll("#outputs .out-card").forEach(card => {
+      const v = card.querySelector("video"), s = card.querySelector("[data-dur]");
+      if (!v || !s) return;
+      const paint = () => {
+        const d = +v.duration;
+        if (!Number.isFinite(d) || d <= 0) return;
+        const t = Math.round(d), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+        s.textContent = (h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
+                            : m + ":" + String(sec).padStart(2, "0")) + " · ";
+      };
+      v.addEventListener("loadedmetadata", paint, { once: true });
+      if (v.readyState >= 1) paint();
+    });
     document.querySelectorAll("[data-watch]").forEach(b => b.onclick = () => {
       const p = $("watch-player");
       p.src = b.dataset.watch; p.classList.remove("hidden");
@@ -1214,6 +1259,51 @@ async function refreshOutputs() {
       outputsSig = null;  // next successful fetch must repaint over this note
     }
   }
+}
+let clockTimer = null, timingsId = null, timingsAt = 0;
+function fmtClockSecs(s) {
+  s = Math.max(0, Math.round(+s || 0));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
+           : m + ":" + String(sec).padStart(2, "0");
+}
+function fmtPhaseDur(s) {
+  s = Math.max(0, Math.round(+s || 0));
+  if (s < 60) return s + "s";
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h ? h + "h" + String(m).padStart(2, "0") + "m" : m + "m";
+}
+function tickJobClock() {
+  const el = $("job-clock"); if (!el) return;
+  const j = currentJob;
+  if (!j || !j.started_at) { el.textContent = ""; return; }
+  el.textContent = "Elapsed " + fmtClockSecs((j.finished_at || Date.now() / 1000) - j.started_at);
+  if (["queued", "running"].includes(j.status) && Date.now() - timingsAt >= 15000) {
+    timingsAt = Date.now(); fetchJobTimings(j.id);
+  }
+}
+async function fetchJobTimings(id) {
+  try {
+    const r = await fetch(`/api/jobs/${encodeURIComponent(id)}/timings`);
+    if (!r.ok) return;  // endpoint not built yet: clock still ticks, no error spam
+    const d = await r.json();
+    if (watchId !== id) return;
+    const el = $("job-phases"); if (!el) return;
+    const parts = (Array.isArray(d.phases) ? d.phases : [])
+      .map(p => `${p.label || p.phase} ${fmtPhaseDur(p.seconds)}`);
+    if (d.current) parts.push(`${d.current.label || d.current.phase} ${d.current.seconds ? fmtPhaseDur(d.current.seconds) + "…" : "…"}`);
+    el.textContent = parts.join(" · ");
+  } catch (e) {}
+}
+function syncJobClock(j) {
+  if (timingsId !== j.id) {
+    timingsId = j.id; timingsAt = 0;
+    const ph = $("job-phases"); if (ph) ph.textContent = "";
+  }
+  tickJobClock();
+  const busy = ["queued", "running"].includes(j.status);
+  if (busy && !clockTimer) clockTimer = setInterval(tickJobClock, 1000);
+  if (!busy && clockTimer) { clearInterval(clockTimer); clockTimer = null; }
 }
 function showJob(j) {
   currentJob = j;
@@ -1258,6 +1348,7 @@ function showJob(j) {
   $("cancel").classList.toggle("hidden", !busy);
   $("resume").classList.toggle("hidden", j.status !== "interrupted");
   updateStudioProgress(j);
+  syncJobClock(j);
   return busy;
 }
 // After a render completes: preselect that novel's next unrendered
@@ -1287,6 +1378,8 @@ function watchJob(id, note, auto) {
     tr.classList.toggle("watched", !!b && b.dataset.job === id);
   });
   clearInterval(pollTimer);
+  if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+  timingsId = null;
   const tick = async () => {
     if (document.hidden) return;
     if (watchId !== id) return;
@@ -1313,8 +1406,9 @@ function watchJob(id, note, auto) {
   };
   tick(); pollTimer = setInterval(tick, 3000);
 }
+let cloneSettings = {}, cloneName = "", cloneTemplate = null;
 function collectOverrides() {
-  const o = {};
+  const o = { ...(cloneSettings || {}) };
   if ($("ov-subtitles").value === "0") o.subtitles = false;
   if ($("ov-voice-speed").value) o.voice_speed = parseFloat($("ov-voice-speed").value);
   if ($("ov-animation-style").value) o.animation_style = $("ov-animation-style").value;
@@ -1393,6 +1487,11 @@ $("resume").onclick = async () => {
     watchJob(data.job_id); refreshJobs();
     toast("Resume started — rendering.", "ok");
   } catch (e) { $("job-error").textContent = e.message; toast("Resume failed: " + e.message, "err"); }
+};
+if ($("log-toggle")) $("log-toggle").onclick = () => {
+  const collapsed = $("log").classList.toggle("log-collapsed");
+  $("log-toggle").textContent = collapsed ? "Log ▴" : "Log ▾";
+  $("log-toggle").setAttribute("aria-expanded", String(!collapsed));
 };
 $("cancel-all").onclick = async () => {
   try {
@@ -2313,6 +2412,90 @@ $("preset").onchange = e => {
   $("novel").value = p.novel; fillChapters(p.novel);
   if (["fast", "final"].includes(p.quality)) { $("quality").value = p.quality; qualityTouched = true; syncSegs(); }
 };
+
+// Style clone (Create): analyze a YouTube video into a reusable template;
+// its settings seed every render until cleared (explicit UI overrides win).
+function updateCloneActive() {
+  const el = $("clone-active"); if (!el) return;
+  el.textContent = cloneName ? `Style template: ${cloneName}` : "";
+  el.classList.toggle("hidden", !cloneName);
+}
+function applyCloneTemplate(t, name) {
+  cloneTemplate = t || null;
+  cloneName = (t && t.name) || name || "";
+  cloneSettings = (t && t.settings) || {};
+  updateCloneActive();
+}
+async function loadCloneTemplates(preselect) {
+  const sel = $("clone-template-select"); if (!sel) return;
+  try {
+    const r = await fetch("/api/clone/templates");
+    if (!r.ok) return;  // endpoint not built yet: dropdown stays at — none —
+    const list = await r.json();
+    const keep = preselect || sel.value;
+    sel.innerHTML = '<option value="">— none —</option>' +
+      (Array.isArray(list) ? list : []).map(t =>
+        `<option value="${esc(t.name)}">${esc(t.title || t.name)}</option>`).join("");
+    if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+  } catch (e) {}
+}
+if ($("clone-template-select")) $("clone-template-select").onchange = async e => {
+  const name = e.target.value;
+  if (!name) { cloneName = ""; cloneSettings = {}; updateCloneActive(); return; }
+  try {
+    const r = await fetch(`/api/clone/templates/${encodeURIComponent(name)}`);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    applyCloneTemplate(await r.json(), name);
+    toast(`Style template “${cloneName}” active.`);
+  } catch (err) { toast("Could not load template: " + err.message, "err"); }
+};
+if ($("clone-analyze")) $("clone-analyze").onclick = async () => {
+  const url = $("clone-url").value.trim();
+  if (!/(youtube\.com\/|youtu\.be\/)/.test(url)) {
+    toast("Paste a YouTube URL (youtube.com/… or youtu.be/…).", "err");
+    $("clone-url").focus(); return;
+  }
+  const btn = $("clone-analyze");
+  btn.disabled = true; btn.textContent = "Analyzing…";
+  try {
+    const r = await api("/api/clone/analyze", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url, include_frames: false }) });
+    const t = await r.json();
+    cloneTemplate = t;
+    const src = t.source || {}, pac = t.pacing || {}, sty = t.style || {}, set = t.settings || {};
+    const styleKey = set.animation_style || "";
+    const styleLabel = (ANIM_STYLES.find(s => s.k === styleKey) || {}).label || styleKey ||
+      (Array.isArray(sty.sample_descriptions) ? sty.sample_descriptions[0] : "") || "—";
+    const lines = [
+      src.title || "(untitled)",
+      `Duration ${fmtClockSecs(src.duration_s || 0)} · Scenes ${pac.scenes ?? "—"} · Avg scene ${pac.avg_scene_sec != null ? Math.round(pac.avg_scene_sec) + "s" : "—"}`,
+      pac.hook ? `Hook: ${pac.hook}` : null,
+      `Style: ${styleLabel}`,
+    ].filter(Boolean);
+    const box = $("clone-summary");
+    box.textContent = lines.join("\n");
+    box.classList.remove("hidden");
+    $("clone-save").classList.remove("hidden");
+  } catch (e) { toast("Clone analysis failed: " + e.message, "err"); }
+  finally { btn.disabled = false; btn.textContent = "Analyze template"; }
+};
+if ($("clone-save")) $("clone-save").onclick = async () => {
+  if (!cloneTemplate) return;
+  const btn = $("clone-save");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/clone/save", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ template: cloneTemplate }) });
+    const d = await r.json().catch(() => ({}));
+    toast(`Template saved${d.name ? ": " + d.name : ""}.`, "ok");
+    await loadCloneTemplates(d.name || cloneTemplate.name);
+    applyCloneTemplate(cloneTemplate, d.name);
+  } catch (e) { toast("Save template failed: " + e.message, "err"); }
+  finally { btn.disabled = false; }
+};
+loadCloneTemplates();
 
 // Chapter import (native), rights approval, publishing, voice change, update check.
 $("import-file").addEventListener("change", e => {
