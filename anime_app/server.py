@@ -9,6 +9,7 @@ Run:  python -m uvicorn server:app --host 127.0.0.1 --port 8010
       (from this folder)
 """
 import fnmatch
+import glob
 import json
 import logging
 import math
@@ -1392,10 +1393,9 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         # The kit duplicates the episode (hundreds of MB): serve it
         # once, then delete the cached zip instead of accumulating
         # one per job on disk. A rebuild on the next request is cheap
-        # compared to the disk it frees.
-        # Range/HEAD probes must not consume the one-shot kit: only a
-        # plain full GET deletes it after serving.
-        _consume = request.method == "GET" and "range" not in request.headers
+        # compared to the disk it frees. Range probes are exempt:
+        # they may be followed by more ranges of the same kit.
+        _consume = "range" not in request.headers
         return FileResponse(kit, media_type="application/zip",
                             filename=f"{job['novel']}_ch{job['chapter']:03d}_kit.zip",
                             background=Background(_unlink_quiet, kit) if _consume else None)
@@ -1524,7 +1524,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         title = novel.title
         # Sweep trash stranded by a crash mid-delete (dot-folders are
         # skipped by novel discovery, but don't accumulate forever).
-        for _stale in novels_root.glob(f".{target.name}.trash-*"):
+        for _stale in novels_root.glob(f".{glob.escape(target.name)}.trash-*"):
             shutil.rmtree(_stale, ignore_errors=True)
         trash = target.with_name(
             f".{target.name}.trash-{uuid.uuid4().hex[:8]}")

@@ -558,6 +558,41 @@ class H3CacheSidecarTests(unittest.TestCase):
             still.write_bytes(b"different-png")
             self.assertFalse(ep._h3_cache_valid(clip, scene, still_path=still))
 
+    def test_relay_stamp_hashes_content_not_presence(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            relay = Path(td) / "prev.png"
+            relay.write_bytes(b"frame-A")
+            a = ep._relay_stamp(relay)
+            self.assertEqual(a, ep._relay_stamp(relay))  # stable
+            relay.write_bytes(b"frame-B")
+            self.assertNotEqual(a, ep._relay_stamp(relay))  # content-driven
+            self.assertIs(ep._relay_stamp(None), False)
+            # Unreadable/missing relay file: presence stamp (both the
+            # validate and write sites apply the same rule, so they agree).
+            self.assertIs(ep._relay_stamp(Path(td) / "missing.png"), True)
+
+    def test_fallback_usable_length_gate(self):
+        import tempfile
+        from unittest.mock import patch as _patch
+        with tempfile.TemporaryDirectory() as td:
+            clip = Path(td) / "fb.mp4"
+            clip.write_bytes(b"fake")
+            with _patch.object(ep, "_decode_ok", return_value=True), \
+                    _patch.object(ep, "video_fps_duration",
+                                  return_value=(24.0, 8.0)):
+                self.assertTrue(ep._h3_fallback_usable(clip, want_sec=9.0))
+                self.assertFalse(ep._h3_fallback_usable(clip, want_sec=11.0),
+                                 "3s short of slot must not ship")
+            with _patch.object(ep, "_decode_ok", return_value=True), \
+                    _patch.object(ep, "video_fps_duration",
+                                  return_value=(0.0, 0.0)):
+                self.assertTrue(ep._h3_fallback_usable(clip, want_sec=30.0),
+                                "unknown duration counts usable (adoption parity)")
+            self.assertFalse(ep._h3_fallback_usable(None, want_sec=5.0))
+            self.assertFalse(ep._h3_fallback_usable(
+                Path(td) / "nope.mp4", want_sec=5.0))
+
     def test_produce_inner_wires_sidecar_check_write_and_fallback(self):
         src = inspect.getsource(ep._produce_inner)
         self.assertIn("_h3_cache_valid", src)

@@ -1384,6 +1384,20 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
         self.assertEqual(words, 300)
         self.assertAlmostEqual(minutes, 1.0)
 
+    def test_director_approval_carry_over_rules(self):
+        prev = {"owner_approved": True, "_chapter_sha256": "abc"}
+        new = {"_chapter_sha256": "abc"}
+        self.assertTrue(ep._carry_director_approval(new, prev))
+        self.assertIs(new["owner_approved"], True)
+        changed = {"_chapter_sha256": "xyz"}
+        self.assertFalse(ep._carry_director_approval(changed, prev))
+        self.assertNotIn("owner_approved", changed)
+        self.assertFalse(ep._carry_director_approval(
+            {"_chapter_sha256": "abc"}, None))
+        self.assertFalse(ep._carry_director_approval(
+            {"_chapter_sha256": "abc"},
+            {"owner_approved": False, "_chapter_sha256": "abc"}))
+
     def test_director_warnings_log_but_never_raise(self):
         bible = {"characters": {"edvyn_crael": {"danbooru_tags": "1boy"}}}
         scenes = [{"characters": ["Maret Ovrik"],

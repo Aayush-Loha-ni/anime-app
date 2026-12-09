@@ -6193,6 +6193,30 @@ def _h3_prompt(scene):
     return extend_motion_prompt(prompt, scene)
 
 
+def _h3_fallback_usable(fallback_path, want_sec):
+    """A kept sidecar-mismatched clip may ship only if it decodes and
+    is not over 2s short of its narration slot (same rule as adoption;
+    unknown duration counts as usable, matching _len_stale)."""
+    if fallback_path is None or not Path(fallback_path).exists():
+        return False
+    if not _decode_ok(fallback_path):
+        return False
+    dur = video_fps_duration(fallback_path)[1]
+    return dur <= 0 or (want_sec - dur) <= 2.0
+
+
+def _carry_director_approval(new_dp, prev_dp):
+    """Carry owner approval across a regeneration when the chapter
+    text is unchanged (scene-only edits keep the owner's sign-off).
+    Returns True when carried."""
+    if not prev_dp or not prev_dp.get("owner_approved"):
+        return False
+    if prev_dp.get("_chapter_sha256") != new_dp.get("_chapter_sha256"):
+        return False
+    new_dp["owner_approved"] = prev_dp["owner_approved"]
+    return True
+
+
 def _relay_stamp(relay):
     """Fingerprint the relay frame's CONTENT (not just its presence):
     a regenerated previous clip must not let this scene adopt a clip
@@ -9950,10 +9974,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         dp["_scenes_sha256"] = _scenes_content_hash(scenes)
                         # Scene edits alone must not silently drop the
                         # owner's approval: carry it over when the
-                        # chapter text itself is unchanged.
-                        if _prev_dp and _prev_dp.get("owner_approved") \
-                                and _prev_dp.get("_chapter_sha256") == dp["_chapter_sha256"]:
-                            dp["owner_approved"] = _prev_dp["owner_approved"]
+                        # chapter text itself is unchanged (logged, so
+                        # the carry-over is never invisible).
+                        if _carry_director_approval(dp, _prev_dp):
+                            log("  Director's package: owner approval carried "
+                                "over (chapter unchanged, scenes regenerated)", 1)
                     save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
                     log("  Director's package generated", 1)
                 else:
@@ -10953,14 +10978,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     continue
             # Best-available: a sidecar-mismatched cache kept above is still a
             # real H3 clip (not a still-pan) — use it if regen failed, loudly.
-            _fb_ok = False
-            if _h3_fallback is not None and Path(_h3_fallback).exists() \
-                    and _decode_ok(_h3_fallback):
+            _fb_ok = _h3_fallback_usable(_h3_fallback, _want_sec)
+            if not _fb_ok and _h3_fallback is not None \
+                    and Path(_h3_fallback).exists() and _decode_ok(_h3_fallback):
                 _fb_dur = video_fps_duration(_h3_fallback)[1]
-                _fb_ok = _fb_dur <= 0 or (_want_sec - _fb_dur) <= 2.0
-                if not _fb_ok:
-                    log(f"  Scene {scene_num}: kept cached clip is {_fb_dur:.1f}s "
-                        f"vs {_want_sec:.1f}s needed — too short to ship", 1)
+                log(f"  Scene {scene_num}: kept cached clip is {_fb_dur:.1f}s "
+                    f"vs {_want_sec:.1f}s needed — too short to ship", 1)
             if _fb_ok:
                 log(f"  Scene {scene_num}: regeneration failed — using kept "
                     f"cached clip {_h3_fallback.name} (sidecar mismatch)", 1)

@@ -1788,6 +1788,23 @@ class ComparisonTests(AnimeAppCase):
             with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 self.assertIn("Second Title", z.read("copy.txt").decode())
 
+    def test_kit_head_probe_does_not_build(self):
+        with mock.patch.object(clients, "llm_publish_copy",
+                               return_value=None) as copy_mock, \
+             self.make_client() as client:
+            job_id = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1}).json()["job_id"]
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if client.get(f"/api/jobs/{job_id}").json()["status"] == "completed":
+                    break
+                time.sleep(0.3)
+            # GET-only route 405s HEAD at the router, so a probe can
+            # never trigger the expensive build in the first place.
+            r = client.head(f"/api/jobs/{job_id}/kit")
+            self.assertEqual(r.status_code, 405, r.text)
+            copy_mock.assert_not_called()  # no build happened at all
+
     def test_batch_skips_missing_requires_start_and_validates_first(self):
         self._extra_chapters(3)  # novel now has chapters 1 and 3, not 2
         with self.make_client() as client:
