@@ -457,6 +457,10 @@ class AnalyzeTests(unittest.TestCase):
                                 workdir=str(Path(td) / "work"))
         # TikTok needs Chrome impersonation or yt-dlp hits the anti-bot wall.
         self.assertTrue(all("--impersonate" in c for c in runner.calls), runner.calls)
+        # Module spawn, not the Scripts launcher (sidecar deletes those).
+        import sys as _sys
+        for c in runner.calls:
+            self.assertEqual(c[:3], [_sys.executable, "-m", "yt_dlp"], c)
         self.assertEqual(tpl["source"]["url"], url)
         self.assertEqual(tpl["pacing"]["scenes"], 0)
         self.assertEqual(tpl["pacing"]["avg_scene_sec"], 0.0)

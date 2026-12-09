@@ -212,6 +212,11 @@ def verify(python_exe, py_dir, app_dst):
          "'| requests', requests.__version__, '| slowapi ok | nicegui ok')"],
         cwd=str(app_dst), env=env, timeout=120)
 
+    # Clone spawns yt-dlp as a module (the Scripts launcher is deleted
+    # below), so verify the -m entry point itself, not just the import.
+    run([str(python_exe), "-m", "yt_dlp", "--version"],
+        cwd=str(app_dst), env=env, timeout=120)
+
     run([str(python_exe), "-c",
          "import sys; sys.path.insert(0, r'%s'); import episode_producer; "
          "_want = {'cinematic','retro-cel','painterly','gothic','noir','soft','chibi','pixar3d','stickman','flat-vector','claymation','pixel'}; "

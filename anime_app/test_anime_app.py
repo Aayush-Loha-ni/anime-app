@@ -1513,7 +1513,9 @@ class ComparisonTests(AnimeAppCase):
                        'data-studio-panel="panel-problems"',
                        'id="rename-novel-btn"', 'id="rename-row"',
                        'id="style-gallery"', 'id="style-preview-create"',
-                       'id="studio-scene-style-img"', 'id="api-preset-hosted"'):
+                       'id="studio-scene-style-img"', 'id="api-preset-hosted"',
+                       'data-view="projects"', 'id="panel-projects"',
+                       'id="projects-list"'):
             self.assertIn(marker, html)
 
     def test_style_reference_images_route(self):
@@ -3766,6 +3768,39 @@ class ProjectsTests(AnimeAppCase):
                             params={"path": "images/sub/b.png"})
             self.assertEqual(r3.status_code, 200)
             self.assertEqual(r3.content, b"PNG-BB")
+
+    def test_legacy_root_layout_confined_to_known_subdirs(self):
+        # Root-layout legacy novel (folder == project root): only its
+        # known subdirs are browsable; the root itself and root files
+        # must be refused (whole-repo walk would leak everything).
+        from fastapi.testclient import TestClient
+        legacy_root = self.tmp / "legacyproj"
+        (legacy_root / "chapters").mkdir(parents=True)
+        (legacy_root / "characters").mkdir(parents=True)
+        (legacy_root / "chapters" / "Chapter 1 - Start.txt").write_text(
+            "legacy chapter one", encoding="utf-8")
+        (legacy_root / "characters" / "characters.json").write_text(
+            "{}", encoding="utf-8")
+        (legacy_root / "secret.txt").write_text("root file", encoding="utf-8")
+        app = server_mod.create_app(store=self.make_store(),
+                                    root=legacy_root,
+                                    kit_dir=self.tmp / "kits2")
+        with TestClient(app) as client:
+            projects = client.get("/api/projects").json()
+            entry = next(p for p in projects if p["id"] == "sinners_world")
+            self.assertFalse(entry["inside_novels"])
+            self.assertEqual(entry["folder"], "legacyproj")
+            self.assertEqual(entry["root_files"], [])
+            self.assertEqual(client.get(
+                "/api/projects/sinners_world/files",
+                params={"path": ""}).status_code, 400)
+            self.assertEqual(client.get(
+                "/api/projects/sinners_world/file",
+                params={"path": "secret.txt"}).status_code, 400)
+            r = client.get("/api/projects/sinners_world/files",
+                           params={"path": "chapters"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["total"], 1)
 
     def test_project_paths_cannot_escape_novel_folder(self):
         with self.make_client() as client:

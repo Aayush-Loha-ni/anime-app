@@ -683,7 +683,9 @@ def _visual_fingerprint(scene, still_path=None):
     # them. The stills carried NO identity tags for that character.
     _feed("bible:characters", {c: _bible_entry(c) for c in cast})
     _feed("bible:settings", bible.get("settings", {}))
-    _feed("derived:framing", 3)  # bumped: non-anime framing clauses (8d8a90e)
+    # 3 only for non-anime (their framing clauses changed in 8d8a90e);
+    # anime stills keep 2 so no cached anime still is invalidated.
+    _feed("derived:framing", 3 if _is_non_anime_style(scene) else 2)
     _feed("derived:style", _animation_style(scene))
     # A novel's art direction changes the pixels, so it must be in the key.
     # Empty for the legacy novel, so its cached stills keep validating.
@@ -5104,7 +5106,7 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     # Sheet-only character: identity words derived from its 3-view sheet by
     # the VLM (cached once). No image enters the workflow, so no gray panel.
     _sheet_id = _sheet_identity_phrase(scene)
-    if _sheet_id:
+    if _sheet_id and _animation_style(scene) != "stickman":
         prompt_text = f"{prompt_text}, identity reference: {_sheet_id}"
 
     # STAGE LOCKS: outfit/prop/lighting changes live in the text prompt
@@ -6120,7 +6122,11 @@ def _h3_prompt(scene):
     # girl in a white dress while the mill stayed correct. Reuse the same
     # bible tags the still builder injects so the two agree on the face.
     ident = []
-    for char_name in scene.get("characters", []) or []:
+    # Stickman stills skip identity tags (see generate_image) — clips
+    # must not reintroduce the face tags the stills deliberately omit.
+    _ident_chars = [] if _animation_style(scene) == "stickman" \
+        else (scene.get("characters", []) or [])
+    for char_name in _ident_chars:
         key = str(char_name).lower().replace(" ", "_")
         cd = (CHAR_BIBLE or {}).get("characters", {}).get(key, {})
         tags = cd.get("danbooru_tags") or cd.get("prompt_tags") or ""
@@ -6130,7 +6136,8 @@ def _h3_prompt(scene):
             tags = ", ".join(b for b in bits if b)
         if tags:
             ident.append(str(tags).strip())
-    _sheet_id = _sheet_identity_phrase(scene)
+    _sheet_id = _sheet_identity_phrase(scene) \
+        if _animation_style(scene) != "stickman" else ""
     if _sheet_id:
         ident.append(_sheet_id)
     cine = _cine_phrase(scene)

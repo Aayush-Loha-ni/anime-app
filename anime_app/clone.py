@@ -651,7 +651,7 @@ def _run_or_raise(runner, cmd, step):
     if getattr(result, "returncode", 1) != 0:
         _tail = _stderr_tail(result)
         _hint = ""
-        if re.search(r"ip blocked|too many requests|rate.?limit|429", _tail, re.I):
+        if re.search(r"ip blocked|too many requests|rate.?limit|\b429\b", _tail, re.I):
             _hint = (" — the host appears to be rate-limiting or IP-blocking "
                      "this network; retry later or try a different link")
         raise RuntimeError(
@@ -907,7 +907,16 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                     # Return the text profile on a daemon thread so the
                     # 180s restore poll never eats the caller's budget;
                     # without this the VLM squats :8080 until next render.
-                    threading.Thread(target=_ep.ensure_llm, daemon=True,
+                    # Guarded: a second clone may be classifying right now
+                    # (or a render started) — never kill a busy VLM.
+                    def _restore_text(_ep=_ep):
+                        try:
+                            if _ep._sibling_render_live() or not _ep.vlm_available():
+                                return
+                            _ep.ensure_llm()
+                        except Exception:  # noqa: BLE001 - best-effort restore
+                            pass
+                    threading.Thread(target=_restore_text, daemon=True,
                                        name="clone-restore-llm").start()
                 for fp, desc in zip(frame_paths,
                                     frame_style.get("descriptions") or []):

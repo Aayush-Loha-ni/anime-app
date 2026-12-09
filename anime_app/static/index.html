@@ -1378,7 +1378,7 @@ async function loadProjects() {
           <div class="proj-icon">${PROJ_FOLDER_SVG}</div>
           <div class="proj-meta">
             <h3 class="proj-title">${esc(p.title)}</h3>
-            <div class="proj-path mono">novels/${esc(p.folder)}/</div>
+            <div class="proj-path mono">${p.inside_novels === false ? esc(p.folder) + "/ (project root)" : "novels/" + esc(p.folder) + "/"}</div>
           </div>
           <div class="proj-stats">
             <div class="proj-stat"><span class="proj-stat-num">${totalFiles.toLocaleString()}</span><span class="proj-stat-label">Files</span></div>
@@ -1404,15 +1404,18 @@ async function loadProjects() {
 async function loadProjectFiles(novelId, dir, offset) {
   const host = $("proj-files-" + novelId);
   if (!host) return;
+  const reqToken = (host._req = (host._req || 0) + 1);
   const card = host.closest(".proj-card");
   if (!offset && card) {
     card.querySelectorAll(".proj-dir").forEach(b =>
       b.classList.toggle("active", b.dataset.dir === dir));
   }
   const moreBtn = host.querySelector("[data-more]");
+  if (moreBtn) moreBtn.disabled = true;
   try {
     const qs = new URLSearchParams({ path: dir, offset: String(offset), limit: "200" });
     const data = await (await api(`/api/projects/${encodeURIComponent(novelId)}/files?${qs}`)).json();
+    if (host._req !== reqToken) return;  // a newer click superseded this load
     const rows = (data.files || []).map(f => `
       <a class="proj-file" target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(novelId)}/file?path=${encodeURIComponent(f.path)}">
         ${projFileIcon(f.path)}

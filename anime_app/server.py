@@ -314,14 +314,21 @@ def _project_resolve(novel, root, rel):
 
 def _dir_stats(path):
     files = size = 0
+    base = path.resolve()
     try:
         for p in path.rglob("*"):
-            if p.is_file() and not (_SKIP_DIR_NAMES & set(p.parts)):
-                files += 1
-                try:
-                    size += p.stat().st_size
-                except OSError:
-                    pass
+            if not p.is_file() or (_SKIP_DIR_NAMES & set(p.parts)):
+                continue
+            # A junction planted inside would leak the target's stats
+            # (and its files are refused at open time): count only files
+            # that truly live under this folder.
+            try:
+                if not p.resolve().is_relative_to(base):
+                    continue
+                size += p.stat().st_size
+            except OSError:
+                continue
+            files += 1
     except OSError:
         pass
     return files, size
@@ -332,7 +339,8 @@ def _project_entry(novel, root):
     inside = allowed == [nroot] and nroot.is_dir()
     if inside:
         dirs = sorted((p for p in nroot.iterdir()
-                       if p.is_dir() and p.name not in _SKIP_DIR_NAMES),
+                       if p.is_dir() and p.name not in _SKIP_DIR_NAMES
+                       and p.resolve().is_relative_to(nroot)),
                       key=lambda p: p.name)
         root_files = sorted(p.name for p in nroot.iterdir() if p.is_file())
     else:
@@ -341,6 +349,7 @@ def _project_entry(novel, root):
     art = novel.art_direction if isinstance(
         getattr(novel, "art_direction", None), dict) else {}
     return {"id": novel.id, "title": novel.title, "legacy": bool(novel.legacy),
+            "inside_novels": inside,
             "style": str(art.get("style") or ""), "folder": nroot.name,
             "chapters": len(chapter_numbers(novel)), "root_files": root_files,
             "dirs": [{"name": d.name, "files": c, "size_bytes": s}
@@ -763,6 +772,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 continue
             rel = p.relative_to(nroot)
             if _SKIP_DIR_NAMES & set(rel.parts):
+                continue
+            try:
+                if not p.resolve().is_relative_to(nroot):
+                    continue  # planted junction escaping the novel folder
+            except OSError:
                 continue
             try:
                 size = p.stat().st_size
