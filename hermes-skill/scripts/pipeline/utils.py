@@ -1,7 +1,7 @@
 """File/image helpers — ported from blndev/AI-Anime-Maker src/utils.py.
 
 SHA1-content filenames (= dedup for free), timestamped saves,
-local model discovery, lazy downloads.
+local model discovery.
 """
 from __future__ import annotations
 
@@ -25,20 +25,6 @@ def get_all_local_models(model_folder: str, extension: str = ".safetensors") -> 
     except Exception as e:
         logger.error("Error listing model files: %s", e)
     return out
-
-
-def download_file_if_not_existing(url: str, local_path: str) -> None:
-    """Download url → local_path unless the file already exists."""
-    if os.path.exists(local_path):
-        return
-    import requests  # lazy: pipeline servers often lack it until needed
-
-    logger.info("Downloading %s ...", local_path)
-    r = requests.get(url, timeout=120)
-    r.raise_for_status()
-    os.makedirs(os.path.dirname(os.path.abspath(local_path)), exist_ok=True)
-    with open(local_path, "wb") as f:
-        f.write(r.content)
 
 
 def image_sha1(image) -> str:
@@ -88,16 +74,3 @@ def _safe_name(value: str, limit: int = 40) -> str:
     import re as _re
     cleaned = _re.sub(r"[^\w.-]", "_", str(value or "")).strip("._")
     return (cleaned or "image")[:limit]
-
-
-def file_hash(path: str | Path) -> str:
-    """SHA-256 hex digest of a file. Returns empty string on error."""
-    import hashlib
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as f:
-            for block in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(block)
-        return h.hexdigest()
-    except OSError:
-        return ""

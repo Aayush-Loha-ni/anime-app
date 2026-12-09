@@ -26,15 +26,6 @@ def _vtt_ts(total_ms):
     return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
 
 
-def _parse_ass_ts(ts):
-    """Parse ASS timestamp (H:MM:SS.cc) to seconds."""
-    try:
-        h, m, s = str(ts).split(":")
-        return int(h) * 3600 + int(m) * 60 + float(s)
-    except Exception:
-        return 0.0
-
-
 def _scene_timing(scene, cursor, default_dur=5.0):
     """Resolve (start_ms, end_ms, next_cursor) without overlaps.
 

@@ -4,23 +4,6 @@ Inspired by Open Higgsfield AI's Cinema Studio controls.
 Each preset maps to prompt modifier strings for image/video generation.
 """
 from __future__ import annotations
-from dataclasses import dataclass
-
-
-@dataclass
-class CameraPreset:
-    key: str
-    label: str
-    lens: str
-    focal_mm: str
-    aperture: str
-    prompt_mod: str  # appended to image_prompt for generation
-
-    def to_dict(self) -> dict:
-        return {"key": self.key, "label": self.label, "lens": self.lens,
-                "focal_mm": self.focal_mm, "aperture": self.aperture,
-                "prompt_mod": self.prompt_mod}
-
 
 LENSES = [
     ("classic-anamorphic", "Classic Anamorphic", "anamorphic lens, oval bokeh, horizontal flares"),
@@ -60,16 +43,6 @@ def build_camera_modifiers(lens: str = "", focal: str = "", aperture: str = "") 
         if match:
             parts.append(match)
     return ", ".join(parts)
-
-
-def get_camera_preset(key: str) -> CameraPreset | None:
-    """Look up a preset by its key (lens, focal, or aperture key)."""
-    for table, cat in [(LENSES, "lens"), (FOCAL_LENGTHS, "focal"), (APERTURES, "aperture")]:
-        for k, label, mod in table:
-            if k == key:
-                return CameraPreset(key=k, label=label, lens=cat, focal_mm="", aperture="",
-                                    prompt_mod=mod)
-    return None
 
 
 def all_presets() -> dict:

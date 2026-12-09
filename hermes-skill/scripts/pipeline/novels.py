@@ -104,9 +104,6 @@ class Novel:
     def videos_dir(self) -> Path:
         return self.root / "videos"
 
-    def characters_dir(self) -> Path:
-        return self.root / "characters"
-
     def characters_file(self) -> Path:
         return self.root / "characters" / "characters.json"
 

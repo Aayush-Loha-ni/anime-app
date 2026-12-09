@@ -5,7 +5,6 @@ Groups results into BLOCKER, REVIEW, WARNING, and PASS with
 representative timestamps for efficient owner review.
 """
 
-import json
 import time
 from pathlib import Path
 
@@ -268,14 +267,3 @@ def save_release_report(report, output_dir, chapter_num):
     path = output_dir / f"ch{chapter_num:03d}_release_report.json"
     dump_json_atomic(path, report, indent=2, ensure_ascii=False)
     return path
-
-
-def load_release_report(output_dir, chapter_num):
-    """Load release report for a chapter. Returns dict or None."""
-    path = Path(output_dir) / f"ch{chapter_num:03d}_release_report.json"
-    if not path.exists():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return None

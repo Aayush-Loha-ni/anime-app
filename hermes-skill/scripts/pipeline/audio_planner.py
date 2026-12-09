@@ -143,21 +143,3 @@ def load_audio_plan(chapter_num, scenes_dir):
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
-
-
-def audio_plan_to_rights(plan, rights_manifest):
-    """Ensure every audio asset in the plan has a rights entry.
-
-    Returns list of missing asset IDs.
-    """
-    existing_ids = set()
-    for category in ("audio_assets", "music", "sfx"):
-        for e in rights_manifest.get(category, []):
-            existing_ids.add(e.get("asset_id", ""))
-
-    missing = []
-    for entry in plan:
-        aid = entry.get("asset_id", "")
-        if aid and aid not in existing_ids:
-            missing.append(aid)
-    return missing

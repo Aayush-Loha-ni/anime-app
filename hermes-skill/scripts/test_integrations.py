@@ -1,7 +1,6 @@
 import ast
 import asyncio
 import inspect
-import base64
 import copy
 import json
 from pathlib import Path
@@ -16,7 +15,6 @@ from pipeline import script_reviewer
 from pipeline.storyboard import generate_storyboard
 from pipeline.beat_planner import beats_summary, plan_beats
 from reference_selector import ReferenceImageSelector
-from best_image_selector import BestImageSelector
 
 
 class IntegrationTests(unittest.TestCase):
@@ -282,16 +280,6 @@ class IntegrationTests(unittest.TestCase):
                                if p["type"] == "image_url")
                 self.assertEqual(n_images, cap + 1)
 
-    def test_best_image_single_candidate_skips_io_and_vlm(self):
-        selector = BestImageSelector("http://127.0.0.1:8080", "test")
-        with patch.object(selector, "_b64") as encode:
-            self.assertEqual(selector.select("missing", "ref", "frame", ["missing"], []),
-                             (0, "single-candidate", {}))
-            self.assertEqual(selector.select("missing", "ref", "frame", [], []),
-                             (0, "no candidates", {}))
-            encode.assert_not_called()
-            self.urlopen.assert_not_called()
-
     def _server_ns(self, **extra):
         import episode_producer as ep
         path = Path(__file__).with_name("pipeline_server.py")
@@ -524,31 +512,6 @@ class IntegrationTests(unittest.TestCase):
             _echo_node_cache={})
         r5 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
         self.assertFalse(any("lip-sync" in h for h in r5["hints"]), r5["hints"])
-
-    def test_best_image_attaches_and_labels_every_candidate_in_order(self):
-        paths = []
-        for name in ("reference", "candidate0", "candidate1"):
-            path = self.root / name
-            path.write_bytes(name.encode())
-            paths.append(str(path))
-        selector = BestImageSelector("http://127.0.0.1:8080", "test")
-        self.urlopen.side_effect = None
-        self.urlopen.return_value = self.response('{"best_image_index": 1, "reason": "matched", "composition": 90}')
-        result = selector.select(paths[0], "reference", "frame", paths[1:], ["first"])
-        self.assertEqual(result, (1, "matched", {"composition": 90}))
-        payload = json.loads(self.urlopen.call_args.args[0].data)
-        message = payload["messages"][1]
-        parts = message["content"]
-        self.assertEqual(parts[0]["type"], "text")
-        self.assertEqual(
-            [base64.b64decode(p["image_url"]["url"].split(",", 1)[1])
-             for p in parts[1:]],
-            [b"reference", b"candidate0", b"candidate1"])
-        labels = parts[0]["text"]
-        self.assertLess(labels.index("Reference Image:"), labels.index("Candidate Image 0: first"))
-        self.assertLess(labels.index("Candidate Image 0: first"), labels.index("Candidate Image 1: candidate1"))
-        self.assertEqual(self.urlopen.call_count, 1)
-
 
 if __name__ == "__main__":
     unittest.main()

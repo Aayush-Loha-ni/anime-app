@@ -129,15 +129,6 @@ def genai_default_strength(default: float = 0.5) -> float:
     return v if 0 < v < 1 else default
 
 
-def genai_default_steps(default: int = 50) -> int:
-    v = get_int("GenAI", "default_steps", default)
-    return v if 10 <= v <= 100 else default
-
-
-def genai_model_folder(default: str = "./models/") -> str:
-    return get("GenAI", "model_folder", default)
-
-
 def caption_model(default: str = "Salesforce/blip-image-captioning-base") -> str:
     return get("GenAI", "caption_model", default)
 

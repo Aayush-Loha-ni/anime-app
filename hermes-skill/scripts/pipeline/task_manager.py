@@ -78,14 +78,6 @@ class Task:
     def is_cancelled(self) -> bool:
         return self._cancel_event.is_set()
 
-    @property
-    def elapsed_s(self) -> float:
-        if self.started_at is None:
-            return 0.0
-        end = self.finished_at or time.time()
-        return end - self.started_at
-
-
 class TaskManager:
     """Manages concurrent pipeline tasks with lifecycle tracking."""
 
@@ -160,21 +152,6 @@ class TaskManager:
                 del self._tasks[task.id]
             raise
         return task
-
-    def submit_if_idle(self, kind: str, chapter: int, fn: Callable[[Task], Any],
-                       scene: int | None = None,
-                       novel: str | None = None) -> tuple[Task | None, str]:
-        """Atomic check-and-submit. Returns (task, "") on success, (None, reason) on reject."""
-        with self._lock:
-            self._prune()
-            running = sum(t.is_active for t in self._tasks.values())
-            if running >= self.max_concurrent:
-                return None, f"Max concurrent tasks ({self.max_concurrent}) reached"
-        try:
-            t = self.submit(kind, chapter, fn, scene=scene, novel=novel)
-            return t, ""
-        except (RuntimeError, OSError) as e:
-            return None, str(e)
 
     def _prune(self):
         finished = [t for t in self._tasks.values() if not t.is_active]

@@ -82,8 +82,3 @@ def describe_image(image) -> str:
         logger.warning("Captioning failed: %s", e)
         _unload()
         return ""
-
-
-def describe_many(paths: list, max_items: int = 8) -> dict:
-    """Caption up to max_items image paths → {path: caption}. Failures → ""."""
-    return {p: describe_image(p) for p in list(paths)[:max(0, max_items)]}
