@@ -25,6 +25,7 @@ import zipfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -51,6 +52,50 @@ STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
 APP_VERSION = "2.5.0"  # bump at release time; /api/update/check compares against this
+
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
+_CLONE_ANALYZE_LOCK = threading.Lock()  # 1-slot: one yt-dlp analysis at a time
+
+
+class _LocalOnlyMiddleware:
+    """Pure-ASGI guard: mutating requests must be same-site/local --
+    Host (port stripped) and any Origin hostname must be in
+    {127.0.0.1, localhost, testserver}. GETs untouched. A cross-site
+    form/fetch from a malicious page has neither (its Host may still
+    pass via DNS rebinding, but its Origin gives it away)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") in (
+                "POST", "PUT", "PATCH", "DELETE"):
+            headers = {}
+            for k, v in scope.get("headers", []):
+                headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+
+            def _bare(host):
+                host = (host or "").strip().lower()
+                if host.startswith("["):
+                    return host[1:host.find("]")] if "]" in host else host
+                return host.split(":")[0]
+
+            detail = None
+            if _bare(headers.get("host")) not in _ALLOWED_HOSTS:
+                detail = "Host header not allowed (local app only)"
+            elif headers.get("origin") and (
+                    urlparse(headers["origin"]).hostname or "") \
+                    not in _ALLOWED_HOSTS:
+                detail = "Origin not allowed (local app only)"
+            if detail:
+                body = json.dumps({"detail": detail}).encode()
+                await send({"type": "http.response.start", "status": 403,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length",
+                                         str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
 
 # pipeline_server imports pipeline.* + json_util from the scripts dir; put it
 # on sys.path once so by-path pipeline modules (rights, publisher, release
@@ -119,12 +164,19 @@ def validate_overrides(raw):
             raise HTTPException(
                 422, f"overrides.{key} is a job field, not an override -- "
                      f"pass it as the top-level {key} instead")
+        if key == "music_track":
+            if not isinstance(v, str) or len(v) > 200:
+                raise HTTPException(422, "music_track must be a string of at most 200 characters")
+            clean[key] = v
+            continue
         if key == "voice_speeds":
             if not isinstance(v, dict):
                 raise HTTPException(422, "voice_speeds must be an object of {character: speed}")
+            if len(v) > 200:
+                raise HTTPException(422, "voice_speeds holds at most 200 entries")
             sub = {}
             for ch, sp in v.items():
-                if not ch or isinstance(sp, bool):
+                if not ch or len(str(ch)) > 200 or isinstance(sp, bool):
                     raise HTTPException(422, f"Bad voice_speeds entry for {ch!r}")
                 try:
                     f = float(sp)
@@ -400,11 +452,13 @@ def _dir_stats(path):
         for p in path.rglob("*"):
             if not p.is_file() or (_SKIP_DIR_NAMES & set(p.parts)):
                 continue
-            # A junction planted inside would leak the target's stats
-            # (and its files are refused at open time): count only files
-            # that truly live under this folder.
+            # A junction/symlink planted inside would leak the target's
+            # stats (and its files are refused at open time): only
+            # symlink candidates (junctions report is_symlink() True on
+            # Windows) pay a resolve(); plain files count directly.
             try:
-                if not p.resolve().is_relative_to(base):
+                if p.is_symlink() and \
+                        not p.resolve().is_relative_to(base):
                     continue
                 size += p.stat().st_size
             except OSError:
@@ -467,6 +521,13 @@ def _resolved_output(job, root=None):
     return target, novel
 
 
+def _unlink_quiet(path):
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass  # a reader may still hold it open on Windows; sweep later
+
+
 def build_kit(job, root=None, kit_dir=None, refresh=False):
     """ZIP: episode mp4 + cover.jpg + copy.txt + subs.srt? + script.json?.
 
@@ -488,7 +549,18 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
         if extra.is_file():
             newest = max(newest, extra.stat().st_mtime)
     if not refresh and dest.is_file() and dest.stat().st_mtime >= newest:
-        return dest
+        # A kit built while ffmpeg/llama were down records its gaps as
+        # "missing: ..." lines in copy.txt -- such a kit is stale even
+        # when no input changed since, so the next request rebuilds
+        # (recovers the cover/copy once the service is back).
+        try:
+            with zipfile.ZipFile(dest) as z:
+                cached_copy = z.read("copy.txt").decode(
+                    "utf-8", errors="replace")
+            if "missing:" not in cached_copy:
+                return dest
+        except Exception:
+            pass  # unreadable cache: rebuild below
 
     chapter_file = novel.chapter_file(job["chapter"])
     excerpt = ""
@@ -531,7 +603,13 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
             missing.append("script.json (no scenes file)")
         manifest = "".join(f"missing: {m}\n" for m in missing)
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
-            z.write(output, arcname=output.name)
+            # Episode is already-compressed media: storing it avoids a
+            # second full inflate/deflate pass over hundreds of MB.
+            _info = zipfile.ZipInfo(output.name)
+            _info.compress_type = zipfile.ZIP_STORED
+            with z.open(_info, "w", force_zip64=True) as _dst, \
+                    open(output, "rb") as _src:
+                shutil.copyfileobj(_src, _dst, 1024 * 1024)
             if cover:
                 z.write(cover, arcname="cover.jpg")
             if srt.is_file():
@@ -823,6 +901,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         get_store().stop()
 
     app = FastAPI(title="Anime App", lifespan=lifespan)
+    app.add_middleware(_LocalOnlyMiddleware)
     app.state.store = holder["store"]
     app.state.root = root
     app.state.kit_dir = kit_dir
@@ -852,13 +931,23 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         base, nroot = _project_resolve(novel, root, path)
         if not base.is_dir():
             raise HTTPException(404, f"no such folder in {novel_id}: {path!r}")
-        files = []
+        offset = max(0, offset)
+        limit = max(1, min(500, limit))
+        # Stable pagination needs the sorted path list, but resolve()
+        # (canonicalization) and size stat only pay for the returned
+        # page -- a 10k-file images dir must not resolve all of them
+        # to serve 200 rows. Escaping junctions are still refused,
+        # just at page-build time instead of pre-filter time.
+        cands = []
         for p in sorted(base.rglob("*")):
             if not p.is_file():
                 continue
             rel = p.relative_to(nroot)
             if _SKIP_DIR_NAMES & set(rel.parts):
                 continue
+            cands.append((p, rel))
+        files = []
+        for p, rel in cands[offset:offset + limit]:
             try:
                 if not p.resolve().is_relative_to(nroot):
                     continue  # planted junction escaping the novel folder
@@ -869,10 +958,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             except OSError:
                 size = 0
             files.append({"path": rel.as_posix(), "size_bytes": size})
-        offset = max(0, offset)
-        limit = max(1, min(500, limit))
-        return {"total": len(files), "offset": offset, "limit": limit,
-                "files": files[offset:offset + limit]}
+        return {"total": len(cands), "offset": offset, "limit": limit,
+                "files": files}
 
     @app.get("/api/projects/{novel_id}/file")
     def project_file(novel_id: str, path: str):
@@ -928,6 +1015,19 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             names = [p.name for p in idir.iterdir()]
         except OSError:
             names = []
+        name_set = set(names)
+        # Basename -> mtime index, built once for this chapter's stills
+        # (was: a stat per candidate per scene). Selection below keeps
+        # the exact (mtime, name) newest-wins semantics; a candidate
+        # whose stat failed at index time simply has no scored entry,
+        # same as a vanished-mid-scan file before.
+        still_mtime = {}
+        for nm in names:
+            if fnmatch.fnmatch(nm, f"ch{chapter:03d}_s*.png"):
+                try:
+                    still_mtime[nm] = (idir / nm).stat().st_mtime
+                except OSError:
+                    pass
         out = []
         for i, s in enumerate(scenes if isinstance(scenes, list) else []):
             if not isinstance(s, dict):
@@ -948,14 +1048,10 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                            and f"s{num:02d}c_" not in nm]
             still_name = None
             if still_cands:
-                scored = []
-                for nm in still_cands:
-                    try:
-                        # (mtime, name): dashboard workbench tie-break;
-                        # mtime alone left ties to glob order.
-                        scored.append(((idir / nm).stat().st_mtime, nm))
-                    except OSError:
-                        pass  # vanished mid-scan; others still usable
+                # (mtime, name): dashboard workbench tie-break; mtime
+                # alone left ties to glob order.
+                scored = [(still_mtime[nm], nm) for nm in still_cands
+                          if nm in still_mtime]
                 still_name = max(scored)[1] if scored else still_cands[0]
             has_clip = any(
                 fnmatch.fnmatch(nm, pat)
@@ -981,7 +1077,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 "text_field": "narration" if s.get("narration") else "dialogue",
                 "full_text": full_line,
                 "grip": _scene_grip(full_line, num == 1),
-                "no_face": f"ch{chapter:03d}_echofail{num:02d}.flag" in names,
+                "no_face": f"ch{chapter:03d}_echofail{num:02d}.flag" in name_set,
                 "shot": str(s.get("shot_size") or ""),
                 "mood": str(s.get("mood") or ""),
                 "animation_style": str(s.get("animation_style") or ""),
@@ -1072,7 +1168,9 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 except Exception:
                     pass
         return {"job_id": jobs[0]["id"], "job_ids": [j["id"] for j in jobs],
-                "deduplicated": deduped, "kind": kind, "platform": platform,
+                "deduplicated": deduped,
+                "kind": jobs[0].get("kind") or kind,
+                "platform": jobs[0].get("platform") or platform,
                 "overrides": overrides or None,
                 "poll_after_sec": POLL_AFTER_SEC, "job": jobs[0], "jobs": jobs}
 
@@ -1270,8 +1368,13 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                             refresh=refresh)
         except FileNotFoundError as e:
             raise HTTPException(404, str(e))
+        # The kit duplicates the episode (hundreds of MB): serve it
+        # once, then delete the cached zip instead of accumulating
+        # one per job on disk. A rebuild on the next request is cheap
+        # compared to the disk it frees.
         return FileResponse(kit, media_type="application/zip",
-                            filename=f"{job['novel']}_ch{job['chapter']:03d}_kit.zip")
+                            filename=f"{job['novel']}_ch{job['chapter']:03d}_kit.zip",
+                            background=Background(_unlink_quiet, kit))
 
     @app.get("/api/outputs")
     def outputs():
@@ -1368,13 +1471,23 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     @app.delete("/api/novels/{novel_id}")
     def delete_novel(novel_id: str):
         """Permanently delete a novel's folder (chapters, scenes, stills,
-        voice, videos). Refused while an app job for this novel is queued or
-        running, and the resolved folder must sit directly under the novels
-        root -- a wrong path refuses instead of deleting the wrong tree.
-        Job history rows are kept (their video links will 404)."""
+        voice, videos). Refused (409) while an app job for this novel is
+        queued/running OR a foreign render is live for this root, and the
+        resolved folder must sit directly under the novels root -- a
+        wrong path refuses instead of deleting the wrong tree. The folder
+        is first renamed to a trash sibling (same parent/filesystem) and
+        the busy check re-runs: a render that started mid-delete gets its
+        folder restored instead of having the tree pulled out from under
+        it; otherwise the trash sibling is removed. Job history rows are
+        kept (their video links will 404)."""
         novel = _get_novel_or_404(novel_id, root=root)
         store = get_store()
-        if store.has_active_for_novel(novel_id):
+
+        def _busy():
+            return store.has_active_for_novel(novel_id) \
+                or jobs.foreign_render_alive(root=root)
+
+        if _busy():
             raise HTTPException(
                 409, "a render for this novel is queued or running -- "
                      "cancel it before deleting the novel")
@@ -1385,9 +1498,34 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             raise HTTPException(
                 500, f"refusing to delete unexpected path for {novel_id!r}")
         title = novel.title
+        trash = target.with_name(
+            f".{target.name}.trash-{uuid.uuid4().hex[:8]}")
         try:
-            shutil.rmtree(target)
+            target.rename(trash)
         except OSError as e:
+            _unlink_quiet(trash)  # rename is atomic; nothing to clean up
+            raise HTTPException(502, f"could not delete novel folder: {e}")
+        if _busy():  # a render started between the pre-check and here
+            try:
+                trash.rename(target)  # restore: leave no trash behind
+            except OSError:
+                logger.warning("delete_novel: could not restore %s from "
+                               "trash %s after render race", target, trash)
+            raise HTTPException(
+                409, "a render for this novel is queued or running -- "
+                     "cancel it before deleting the novel")
+        try:
+            shutil.rmtree(trash)
+        except OSError as e:
+            # Partial delete: put back whatever remains rather than
+            # stranding a half-deleted trash sibling.
+            if trash.is_dir() and not target.exists():
+                try:
+                    trash.rename(target)
+                except OSError:
+                    logger.warning("delete_novel: could not restore %s "
+                                   "from trash %s after failed rmtree",
+                                   target, trash)
             raise HTTPException(502, f"could not delete novel folder: {e}")
         return {"deleted": novel_id, "title": title}
 
@@ -1766,13 +1904,22 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     # -- Clone (video -> template) endpoints; clone.py imported lazily --
     @app.post("/api/clone/analyze")
     def clone_analyze(req: CloneAnalyzeReq):
-        clone_mod = _clone_module()
+        # 1-slot: a second analysis (YouTube or TikTok) would race the
+        # first for bandwidth/VLM; refuse fast instead of queueing.
+        if not _CLONE_ANALYZE_LOCK.acquire(blocking=False):
+            raise HTTPException(
+                409, "clone analysis already in progress -- wait for it "
+                     "to finish")
         try:
-            return clone_mod.analyze(req.url, req.include_frames)
-        except ValueError as e:
-            raise HTTPException(400, str(e))
-        except RuntimeError as e:
-            raise HTTPException(502, str(e))
+            clone_mod = _clone_module()
+            try:
+                return clone_mod.analyze(req.url, req.include_frames)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            except RuntimeError as e:
+                raise HTTPException(502, str(e))
+        finally:
+            _CLONE_ANALYZE_LOCK.release()
 
     @app.post("/api/clone/save")
     def clone_save(req: CloneSaveReq):

@@ -69,7 +69,8 @@ def novels_module():
 
     Importing the `pipeline` package would run its __init__; novels.py has no
     top-level pipeline imports, so loading the file directly is side-effect
-    free. Falls back to a tiny local shim if the file ever moves.
+    free. A missing/broken staged pipeline fails loud (no local shim):
+    wrong novel lists from a stand-in look like data bugs.
     """
     global _novels_mod
     if _novels_mod is not None:
@@ -80,91 +81,14 @@ def novels_module():
         mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = mod  # dataclasses look the module up here
         spec.loader.exec_module(mod)
-        _novels_mod = mod
     except Exception as e:
-        # Loud, not silent: a broken resolver must not degrade to the
-        # shim unnoticed (wrong novel lists look like data bugs).
-        logger.warning("pipeline/novels.py load failed from %s (%s: %s); "
-                       "falling back to the local shim",
-                       path, type(e).__name__, e)
         sys.modules.pop("anime_novels", None)
-        class _Shim:  # minimal stand-in, same call shapes as pipeline.novels
-            @staticmethod
-            def novels_dir(root=None):
-                return (Path(root) if root else ROOT) / "novels"
-
-            @staticmethod
-            def list_novels(root=None):
-                base = Path(root) if root else ROOT
-                out = []
-                sw = base / "novels" / "Sinner's World"
-                if sw.is_dir():
-                    out.append(_Novel("sinners_world", "Sinner's World", sw))
-                elif (base / "chapters").is_dir() or (base / "novel.json").is_file():
-                    out.append(_Novel("sinners_world", "Sinner's World", base))
-                seen = {n.root.resolve() for n in out}
-                nroot = base / "novels"
-                if nroot.is_dir():
-                    for folder in sorted(p for p in nroot.iterdir() if p.is_dir()):
-                        if folder.resolve() in seen:
-                            continue
-                        if not ((folder / "novel.json").is_file()
-                                or (folder / "chapters").is_dir()):
-                            continue
-                        nid = re.sub(r"[^a-z0-9]+", "_", folder.name.lower()).strip("_") or "novel"
-                        title = folder.name
-                        try:
-                            meta = json.loads((folder / "novel.json").read_text(encoding="utf-8"))
-                            if isinstance(meta, dict) and meta.get("title"):
-                                title = str(meta["title"])
-                        except Exception:
-                            pass
-                        out.append(_Novel(nid, title, folder))
-                return out
-
-            @staticmethod
-            def get_novel(novel_id=None, root=None):
-                for n in _Shim.list_novels(root):
-                    if n.id == (novel_id or "sinners_world"):
-                        return n
-                return None
-        return _Shim()  # not latched: retry the real module on the next call
+        raise RuntimeError(
+            f"pipeline novels module failed to load from {path} "
+            f"({type(e).__name__}: {e}); reinstall or repair the bundled "
+            f"pipeline scripts") from e
+    _novels_mod = mod
     return _novels_mod
-
-
-class _Novel:
-    """Fallback novel shape (only used if pipeline/novels.py is missing)."""
-    def __init__(self, id, title, root):
-        self.id, self.title, self.root = id, title, root
-        self.legacy = True  # server.py reads .legacy on every novel
-
-    def chapter_files(self):
-        d = self.root / "chapters"
-        if not d.is_dir():
-            return []
-        return sorted(list(d.glob("*.txt")) + list(d.glob("*.md")))
-
-    def chapters_dir(self):
-        return self.root / "chapters"
-
-    def images_dir(self):
-        return self.root / "images"
-
-    def voice_dir(self):
-        return self.root / "voice"
-
-    def scenes_dir(self):
-        return self.root / "scenes"
-
-    def chapter_file(self, number):
-        for c in self.chapter_files():
-            m = re.search(r"(\d+)", c.stem)
-            if m and int(m.group(1)) == int(number):
-                return c
-        return None
-
-    def videos_dir(self):
-        return self.root / "videos"
 
 
 def chapter_numbers(novel):
@@ -614,6 +538,7 @@ class JobStore:
     _INSERT_IF_ABSENT = (
         f"INSERT INTO jobs ({_COLS}) SELECT {_MARKS} "
         "WHERE NOT EXISTS (SELECT 1 FROM jobs WHERE novel=? AND chapter=? "
+        "AND platform=? AND kind=? "
         "AND status IN ('queued','running'))")
 
     def create(self, novel, chapter, quality="fast", quality_applied=False,
@@ -641,7 +566,7 @@ class JobStore:
                                     platform=platform, kind=kind,
                                     overrides=overrides)
                 cur = c.execute(self._INSERT_IF_ABSENT,
-                                (*row, novel, int(chapter)))
+                                (*row, novel, int(chapter), row[17], row[18]))
                 if cur.rowcount == 1:
                     jobs.append(row[0])
                 else:
@@ -651,9 +576,14 @@ class JobStore:
                 if job_id is None:
                     jobs[i] = c.execute(
                         "SELECT id FROM jobs WHERE novel=? AND chapter=? "
+                        "AND platform=? AND kind=? "
                         "AND status IN ('queued','running') "
                         "ORDER BY created_at, rowid LIMIT 1",
-                        (items[i][0], int(items[i][1]))).fetchone()["id"]
+                        (items[i][0], int(items[i][1]),
+                         str(items[i][3] if len(items[i]) > 3 else
+                             "youtube").lower(),
+                         str(items[i][4] if len(items[i]) > 4 else
+                             "render"))).fetchone()["id"]
         return [self.get(j) for j in jobs], deduped
 
     def find_active(self, novel, chapter):
@@ -699,10 +629,25 @@ class JobStore:
         return dict(row) if row else None
 
     def list(self, limit=50):
+        # Running first, then queued oldest-first, then terminal
+        # newest-first filling the rest of the window -- a long queue of
+        # fresh jobs must not push the running job out of the page.
+        # Actives may exceed `limit` (all of them are returned).
         with self._lock, self._conn() as c:
-            rows = c.execute("SELECT * FROM jobs "
-                             "ORDER BY created_at DESC, rowid DESC LIMIT ?",
-                             (limit,)).fetchall()
+            rows = []
+            for status in ("running", "queued"):
+                rows += c.execute(
+                    "SELECT * FROM jobs WHERE status=? "
+                    "ORDER BY created_at ASC, rowid ASC", (status,)).fetchall()
+            remaining = None if limit is None else max(0, limit - len(rows))
+            if remaining != 0:
+                sql = ("SELECT * FROM jobs "
+                       "WHERE status NOT IN ('queued','running') "
+                       "ORDER BY created_at DESC, rowid DESC")
+                if remaining is not None:
+                    rows += c.execute(sql + " LIMIT ?", (remaining,)).fetchall()
+                else:
+                    rows += c.execute(sql).fetchall()
         return [dict(r) for r in rows]
 
     def _update(self, job_id, only_status=None, **kw):
@@ -1045,13 +990,14 @@ class JobStore:
                          finished_at=time.time(),
                          only_status=("running",))
             return
-        # Cancel landing during the spend: status is already 'cancelled'
-        # and stop.requested written, but no producer exists yet to honour
+        # Cancel/stop landing during quality-apply or the spend: status
+        # may already be 'cancelled' (stop.requested written), but no
+        # producer exists yet to honour
         # it. Refund like a Popen failure and never launch. (A cancel in
         # the tiny window after this check still launches, but the
         # producer then sees stop.requested at its own first poll.)
         cur = self.get(job_id)
-        if cur is None or cur["status"] == "cancelled":
+        if cur is None or cur["status"] == "cancelled" or self._stop.is_set():
             if bucket is not None:
                 try:
                     bucket.grant(token_cost)

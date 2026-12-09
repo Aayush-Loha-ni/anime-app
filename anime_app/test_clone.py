@@ -485,6 +485,16 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(dl, runner.calls)
         self.assertIn("--impersonate", dl[0])
         self.assertEqual(dl[0][dl[0].index("-f") + 1], "best[height<=1280]/best")
+        self.assertEqual(dl[0][dl[0].index("--max-filesize") + 1], "800M")
+
+    def test_frames_download_is_filesize_bounded(self):
+        runner = make_analyze_runner("ok")
+        with tempfile.TemporaryDirectory() as td:
+            clone.analyze(WATCH, include_frames=True, runner=runner,
+                          workdir=str(Path(td) / "work"))
+        dl = [c for c in runner.calls if "--merge-output-format" in c]
+        self.assertTrue(dl, runner.calls)
+        self.assertEqual(dl[0][dl[0].index("--max-filesize") + 1], "800M")
 
     def test_no_captions_file_is_value_error(self):
         with tempfile.TemporaryDirectory() as td:
@@ -595,6 +605,32 @@ class SaveLoadListTests(unittest.TestCase):
             p.write_text(json.dumps(data), encoding="utf-8")
             listed = clone.list_templates(td)
             self.assertEqual(listed[0]["name"], "file-name")
+
+    def test_long_template_name_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                clone.save_template(td, {"name": "x" * 101, "settings": {}})
+            with self.assertRaises(ValueError):
+                clone.load_template(td, "x" * 101)
+            out = clone.save_template(td, {"name": "x" * 100, "settings": {}})
+            self.assertEqual(out["name"], "x" * 100)  # boundary still saves
+
+    def test_concurrent_saves_same_name_all_succeed(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as td:
+            def save(i):
+                return clone.save_template(td, {
+                    "name": "race", "settings": {"i": i}})
+
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                outs = list(ex.map(save, range(16)))
+            self.assertEqual(len(outs), 16)
+            self.assertTrue(all(o["name"] == "race" for o in outs))
+            final = clone.load_template(td, "race")  # one whole winner
+            self.assertIn(final["settings"]["i"], range(16))
+            leftovers = [p.name for p in (Path(td) / "templates").iterdir()
+                         if p.name.endswith(".tmp")]
+            self.assertEqual(leftovers, [])
 
     def test_save_requires_name_and_settings(self):
         with tempfile.TemporaryDirectory() as td:

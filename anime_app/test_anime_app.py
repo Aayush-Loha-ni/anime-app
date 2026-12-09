@@ -5,6 +5,7 @@ A fake producer stands in for episode_producer.py: it writes the same
 progress_live.json shape and the same chNNN_youtube.mp4 output, so no GPU,
 llama, ComfyUI or TTS server is needed.
 """
+import io
 import json
 import os
 import shutil
@@ -172,8 +173,8 @@ class JobLifecycleTests(AnimeAppCase):
             r = client.get(f"/api/jobs/{job_id}/kit")
             self.assertEqual(r.status_code, 200)
             kit = self.tmp / "kits" / f"{job_id}.zip"
-            self.assertTrue(kit.is_file())
-            with zipfile.ZipFile(kit) as z:
+            self.assertFalse(kit.exists())  # deleted after serve (background)
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 names = z.namelist()
                 copy_txt = z.read("copy.txt").decode("utf-8")
             self.assertIn("ch001_youtube.mp4", names)
@@ -187,6 +188,85 @@ class JobLifecycleTests(AnimeAppCase):
             self.assertEqual(client.post("/api/jobs", json={
                 "novel": "testnovel", "chapter": 99}).status_code, 404)
             self.assertEqual(client.get("/api/jobs/deadbeef").status_code, 404)
+
+    def test_mutating_requests_require_local_host_and_origin(self):
+        with self.make_client() as client:
+            payload = {"novel": "testnovel", "chapter": 1}
+            r = client.post("/api/jobs", json=payload, headers={
+                "Origin": "https://evil.example.com"})
+            self.assertEqual(r.status_code, 403, r.text)
+            r = client.post("/api/jobs", json=payload, headers={
+                "Host": "evil.example.com"})
+            self.assertEqual(r.status_code, 403, r.text)
+            r = client.delete("/api/novels/testnovel", headers={
+                "Origin": "https://evil.example.com"})
+            self.assertEqual(r.status_code, 403, r.text)
+            self.assertTrue(self.novel.is_dir())  # blocked before the route
+            # GETs are untouched by the guard.
+            r = client.get("/api/novels", headers={
+                "Origin": "https://evil.example.com",
+                "Host": "evil.example.com"})
+            self.assertEqual(r.status_code, 200, r.text)
+
+    def test_override_caps_reject_oversized_music_and_voice_speeds(self):
+        with self.make_client() as client:
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1,
+                "overrides": {"music_track": "x" * 40000}})
+            self.assertEqual(r.status_code, 422, r.text)
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1,
+                "overrides": {"voice_speeds": {
+                    f"char{i}": 1.0 for i in range(201)}}})
+            self.assertEqual(r.status_code, 422, r.text)
+            r = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1,
+                "overrides": {"music_track": "x" * 200}})
+            self.assertEqual(r.status_code, 202, r.text)
+            self.poll_job(self.store, r.json()["job_id"])
+
+    def test_stop_during_quality_apply_refunds_and_never_launches(self):
+        marker = self.tmp / "launched.txt"
+        grants, spends = [], []
+
+        class Bucket:
+            def status(self):
+                return {"enabled": True, "render_cost": 3}
+
+            def spend(self, cost):
+                spends.append(cost)
+                return (True, 10)
+
+            def grant(self, cost):
+                grants.append(cost)
+
+        holder = {}
+
+        def applier(_q):
+            holder["store"]._stop.set()  # stop() lands mid-apply
+            return True
+
+        def cmd(_n, _c, _p="youtube"):
+            return [sys.executable, "-c",
+                    f"open({str(marker)!r}, 'w').write('ran')"]
+
+        self.store = JobStore(
+            db_path=self.tmp / "j.db", command_fn=cmd,
+            quality_applier=applier, token_bucket_loader=lambda _r: Bucket(),
+            progress_file=self.progress, stop_file=self.stop_file,
+            root=self.root, log_dir=self.tmp / "logs")
+        holder["store"] = self.store
+        job = self.store.create("testnovel", 1)
+        self.store.start()
+        deadline = time.time() + 15
+        while time.time() < deadline and (
+                self.store._thread.is_alive() or not grants):
+            time.sleep(0.1)
+        self.assertFalse(self.store._thread.is_alive())
+        self.assertFalse(marker.exists())  # producer never launched
+        self.assertEqual(spends, [3])
+        self.assertEqual(grants, [3])  # spent tokens refunded
+        self.assertNotEqual(self.store.get(job["id"])["status"], "completed")
 
     def test_cancel_running_job(self):
         with mock.patch.object(jobs_mod, "CANCEL_GRACE_S", 5), \
@@ -965,7 +1045,7 @@ class SettingsRedactionTests(AnimeAppCase):
 
 class HostedProducerTests(AnimeAppCase):
     """Hosted-API branches in the producer, exercised with the
-    transport patched at the module seams (http_post_json / requests.post)
+    transport patched at the module seams (http_post_json / httpx.post)
     and real files asserted on disk."""
 
     _ep_mod = None
@@ -1029,7 +1109,7 @@ class HostedProducerTests(AnimeAppCase):
         with mock.patch.object(ep, "CONFIG",
                                {"tts_provider": "elevenlabs",
                                 "tts_api_key": "EK", "tts_voice": "VOICE1"}), \
-                mock.patch("requests.post", fake_post):
+                mock.patch("httpx.post", fake_post):
             self.assertEqual(ep._tts_post("hello", 1.0), b"WAV")
         self.assertIn("/v1/text-to-speech/VOICE1", seen["url"])
         self.assertEqual(seen["headers"], {"xi-api-key": "EK"})
@@ -1039,7 +1119,7 @@ class HostedProducerTests(AnimeAppCase):
                                 "tts_api_url": "https://api.together.ai/v1",
                                 "tts_api_key": "TK", "tts_api_model": "m",
                                 "tts_voice": "v"}), \
-                mock.patch("requests.post", fake_post):
+                mock.patch("httpx.post", fake_post):
             ep._tts_post("hello", 1.25)
         self.assertEqual(seen["url"], "https://api.together.ai/v1/audio/speech")
         self.assertEqual(seen["headers"], {"Authorization": "Bearer TK"})
@@ -1048,7 +1128,7 @@ class HostedProducerTests(AnimeAppCase):
         with mock.patch.object(ep, "CONFIG",
                                {"tts_provider": "openai-compatible",
                                 "tts_api_url": ""}), \
-                mock.patch("requests.post", side_effect=fake_post) as mp:
+                mock.patch("httpx.post", side_effect=fake_post) as mp:
             with self.assertRaises(RuntimeError):
                 ep._tts_post("hello", 1.0)
             mp.assert_not_called()
@@ -1254,8 +1334,19 @@ class HardeningTests(AnimeAppCase):
             r = client.get(f"/api/jobs/{job['id']}/kit")
             self.assertEqual(r.status_code, 200)  # scenes_dir etc. resolve
 
+    def _ffmpeg_ok(self, cmd, **_kw):
+        out = Path(cmd[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"cover-bytes")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
     def test_concurrent_kit_builds_and_cache(self):
+        # Complete kit (cover+srt+script, no "missing:") is cacheable;
+        # an incomplete one rebuilds instead (see missing-cover test).
+        (self.novel / "scenes" / "ch001.json").write_text("[]", encoding="utf-8")
         with mock.patch.object(clients, "llm_publish_copy", return_value=None), \
+             mock.patch.object(server_mod.subprocess, "run",
+                               side_effect=self._ffmpeg_ok), \
              self.make_client() as client:
             job = self.run_completed_via_api(client)
             fresh = self.store.get(job["id"])
@@ -1270,10 +1361,40 @@ class HardeningTests(AnimeAppCase):
             with zipfile.ZipFile(dest) as z:  # not corrupted by racing writers
                 self.assertIn("ch001_youtube.mp4", z.namelist())
                 self.assertIn("subs.srt", z.namelist())
+                self.assertNotIn("missing:", z.read("copy.txt").decode())
             mtime = dest.stat().st_mtime_ns
             again = server_mod.build_kit(fresh, root=self.root, kit_dir=kit_dir)
             self.assertEqual(again, dest)
             self.assertEqual(dest.stat().st_mtime_ns, mtime)  # cache hit
+
+    def test_kit_missing_cover_rebuilds_even_without_refresh(self):
+        (self.novel / "scenes" / "ch001.json").write_text("[]", encoding="utf-8")
+        with self.make_client() as client:
+            job = self.run_completed_via_api(client)
+            fresh = self.store.get(job["id"])
+            kit_dir = self.tmp / "kits_missing"
+            llm = mock.MagicMock(side_effect=[
+                {"title": "First Title", "description": "d1", "hashtags": ["a"]},
+                {"title": "Second Title", "description": "d2", "hashtags": ["b"]}])
+            with mock.patch.object(clients, "llm_publish_copy", llm), \
+                 mock.patch.object(
+                     server_mod.subprocess, "run",
+                     side_effect=subprocess.TimeoutExpired("ffmpeg", 120)):
+                dest = server_mod.build_kit(
+                    fresh, root=self.root, kit_dir=kit_dir)
+            with zipfile.ZipFile(dest) as z:
+                self.assertIn("missing: cover.jpg",
+                              z.read("copy.txt").decode())
+            # ffmpeg is back; no input changed, but the cached kit's
+            # "missing:" makes it stale -> rebuild picks up the cover.
+            with mock.patch.object(clients, "llm_publish_copy", llm), \
+                 mock.patch.object(server_mod.subprocess, "run",
+                                   side_effect=self._ffmpeg_ok):
+                dest = server_mod.build_kit(
+                    fresh, root=self.root, kit_dir=kit_dir)
+            with zipfile.ZipFile(dest) as z:
+                self.assertIn("Second Title", z.read("copy.txt").decode())
+                self.assertIn("cover.jpg", z.namelist())
 
     def test_kit_survives_ffmpeg_timeout(self):
         with mock.patch.object(clients, "llm_publish_copy", return_value=None), \
@@ -1558,6 +1679,27 @@ class ComparisonTests(AnimeAppCase):
             self.assertEqual(client.get("/api/novels/testnovel/chapters").status_code, 404)
             self.assertEqual(client.delete("/api/novels/testnovel").status_code, 404)
 
+    def test_delete_novel_refused_while_foreign_render_alive(self):
+        with mock.patch.object(jobs_mod, "foreign_render_alive",
+                               return_value=True), \
+             self.make_client() as client:
+            r = client.delete("/api/novels/testnovel")
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertTrue(self.novel.is_dir())  # untouched
+
+    def test_delete_novel_restores_folder_if_render_starts_mid_delete(self):
+        # Pre-check clear, re-check after the trash rename sees a live
+        # foreign render -> folder restored, no trash sibling left.
+        with mock.patch.object(jobs_mod, "foreign_render_alive",
+                               side_effect=[False, True]), \
+             self.make_client() as client:
+            r = client.delete("/api/novels/testnovel")
+            self.assertEqual(r.status_code, 409, r.text)
+            self.assertTrue((self.novel / "novel.json").is_file())
+            leftovers = [p.name for p in self.novel.parent.iterdir()
+                         if "trash" in p.name]
+            self.assertEqual(leftovers, [])
+
     def test_rename_novel_changes_title_keeps_id(self):
         with self.make_client() as client:
             r = client.post("/api/novels/testnovel/rename",
@@ -1629,14 +1771,17 @@ class ComparisonTests(AnimeAppCase):
                     break
                 time.sleep(0.3)
             kit = self.tmp / "kits" / f"{job_id}.zip"
-            client.get(f"/api/jobs/{job_id}/kit")
-            with zipfile.ZipFile(kit) as z:
+            r = client.get(f"/api/jobs/{job_id}/kit")
+            self.assertEqual(r.status_code, 200, r.text)
+            # Served kits are deleted after serve, so parse the body.
+            self.assertFalse(kit.exists())
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 self.assertIn("First Title", z.read("copy.txt").decode())
-            client.get(f"/api/jobs/{job_id}/kit")  # cached: side_effect not consumed
-            with zipfile.ZipFile(kit) as z:
-                self.assertIn("First Title", z.read("copy.txt").decode())
-            client.get(f"/api/jobs/{job_id}/kit?refresh=1")
-            with zipfile.ZipFile(kit) as z:
+                mp4 = z.getinfo("ch001_youtube.mp4")
+                self.assertEqual(mp4.compress_type, zipfile.ZIP_STORED)
+            r = client.get(f"/api/jobs/{job_id}/kit?refresh=1")
+            self.assertEqual(r.status_code, 200, r.text)
+            with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 self.assertIn("Second Title", z.read("copy.txt").decode())
 
     def test_batch_skips_missing_requires_start_and_validates_first(self):
@@ -1954,6 +2099,44 @@ class DedupeTests(AnimeAppCase):
         self.assertEqual(jobs[1]["id"], jobs[2]["id"])
         self.assertEqual(store.find_active("testnovel", 1)["id"], first["id"])
         self.assertEqual(len(store.list(limit=10)), 2)
+
+    def test_create_many_dedupes_only_same_platform_and_kind(self):
+        store = JobStore(db_path=self.tmp / "j.db", root=self.root,
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
+        jobs, deduped = store.create_many([
+            ("testnovel", 1, "fast", "youtube", "render"),
+            ("testnovel", 1, "fast", "tiktok", "render"),
+            ("testnovel", 1, "fast", "youtube", "continue"),
+            ("testnovel", 1, "fast", "youtube", "render")])
+        self.assertEqual(deduped, [1])  # only the exact repeat dedupes
+        self.assertEqual(len({j["id"] for j in jobs}), 3)
+        self.assertEqual(jobs[3]["id"], jobs[0]["id"])
+        self.assertEqual(jobs[3]["platform"], "youtube")
+        self.assertEqual(jobs[1]["platform"], "tiktok")
+        self.assertEqual(jobs[2]["kind"], "continue")
+
+    def test_list_running_first_then_queued_then_terminal(self):
+        store = JobStore(db_path=self.tmp / "j.db", root=self.root,
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
+        running = store.create("testnovel", 1)
+        store._update(running["id"], status="running")
+        made = [store.create("testnovel", ch) for ch in range(2, 57)]
+        terminal = made[::2]
+        for j in terminal:
+            store._update(j["id"], status="completed")
+        queued = [j for j in made if j not in terminal]
+        rows = store.list(limit=50)
+        self.assertEqual(rows[0]["id"], running["id"])  # oldest, still first
+        self.assertEqual([r["id"] for r in rows[1:1 + len(queued)]],
+                         [j["id"] for j in queued])  # queued oldest-first
+        self.assertEqual(rows[1 + len(queued)]["status"], "completed")
+        self.assertEqual(len(rows), 50)  # terminal fills the window
+        # Actives may exceed the limit: all of them come back anyway.
+        narrow = store.list(limit=2)
+        self.assertEqual(len(narrow), 1 + len(queued))
+        self.assertEqual(narrow[0]["id"], running["id"])
 
     def test_api_double_submit_returns_existing_job(self):
         with self.make_client(mode="sleep") as client:
@@ -2621,6 +2804,7 @@ class ParityTests(AnimeAppCase):
                 "novel": "testnovel", "chapter": 1, "platform": "reels"})
             self.assertEqual(r.status_code, 202)
             self.assertEqual(r.json()["platform"], "reels")
+            reels_job = r.json()["job_id"]
             r = client.post("/api/jobs", json={
                 "novel": "testnovel", "chapter": 1, "platform": "bogus"})
             self.assertEqual(r.status_code, 422)
@@ -2631,9 +2815,17 @@ class ParityTests(AnimeAppCase):
             self.assertEqual(r.json()["platform"], "youtube")
             r = client.post("/api/jobs/continue", json={
                 "novel": "testnovel", "chapter": 1})
-            # deduped against the still-queued reels job above
+            # NOT deduped against the still-queued reels render: dedupe
+            # keys on platform+kind too, so a youtube continue is a
+            # distinct job from a reels render of the same chapter.
             self.assertEqual(r.status_code, 202)
-            self.assertIn(1, r.json()["deduplicated"])
+            self.assertEqual(r.json()["deduplicated"], [])
+            self.assertNotEqual(r.json()["job_id"], reels_job)
+            self.assertEqual(r.json()["kind"], "continue")
+            self.assertEqual(r.json()["platform"], "youtube")
+            r = client.post("/api/jobs/continue", json={
+                "novel": "testnovel", "chapter": 1})
+            self.assertIn(1, r.json()["deduplicated"])  # exact repeat
 
     def test_old_db_rows_survive_migration_with_defaults(self):
         import sqlite3 as _sq
@@ -3092,6 +3284,50 @@ class SnippetCommandSafetyTests(unittest.TestCase):
 class LedgerTests(AnimeAppCase):
     """Plan #5 (partial): resolve_native against a tmp issues.json."""
 
+    # Minimal json_util stand-in staged under the tmp root: ledger no
+    # longer falls back to local lock/writer copies, so a root without
+    # json_util.py is a broken install (see fail-loud test below).
+    _JSON_UTIL_STUB = '''
+import json
+from pathlib import Path
+
+
+class FileLock:
+    def __init__(self, path, blocking=True, timeout=15):
+        self.path = Path(path)
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch(exist_ok=True)
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def dump_json_atomic(path, obj, **kw):
+    p = Path(path)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(obj, **kw), encoding="utf-8")
+    tmp.replace(p)
+'''
+
+    def setUp(self):
+        super().setUp()
+        scripts = self.root / "hermes-skill" / "scripts"
+        scripts.mkdir(parents=True)
+        (scripts / "json_util.py").write_text(
+            self._JSON_UTIL_STUB, encoding="utf-8")
+
+    def tearDown(self):
+        # Loading the stub replaces sys.modules["json_util"] globally;
+        # restore the real module so later suites importing pid_alive
+        # etc. from json_util don't get the stub.
+        try:
+            jobs_mod._load_json_util(jobs_mod.SCRIPTS)
+        finally:
+            super().tearDown()
+
     def _ledger_file(self, entries):
         (self.root / "issues.json").write_text(json.dumps(entries),
                                                 encoding="utf-8")
@@ -3141,6 +3377,25 @@ class LedgerTests(AnimeAppCase):
         # Untouched: a resolve must not quarantine/rewrite a torn file.
         self.assertEqual((self.root / "issues.json").read_text("utf-8"),
                          "{not json")
+
+    def test_missing_pipeline_modules_fail_loud(self):
+        import ledger as ledger_mod
+        prev_ju = sys.modules.pop("json_util", None)
+        shutil.rmtree(self.root / "hermes-skill")  # staged stub gone
+        try:
+            with self.assertRaises(RuntimeError):
+                ledger_mod.resolve_native(self.root)
+        finally:
+            if prev_ju is not None:
+                sys.modules["json_util"] = prev_ju
+        prev_mod, prev_scripts = jobs_mod._novels_mod, jobs_mod.SCRIPTS
+        jobs_mod._novels_mod = None
+        jobs_mod.SCRIPTS = self.tmp / "no_scripts"
+        try:
+            with self.assertRaises(RuntimeError):
+                jobs_mod.novels_module()  # no _Shim stand-in anymore
+        finally:
+            jobs_mod._novels_mod, jobs_mod.SCRIPTS = prev_mod, prev_scripts
 
     def test_concurrent_resolves_leave_valid_json_clear_once(self):
         import ledger as ledger_mod
@@ -3563,6 +3818,23 @@ class CloneTimingsEagerStartTests(AnimeAppCase):
                             json={"url": "https://example/v"})
             self.assertEqual(r.status_code, 200, r.text)
             fake.analyze.assert_called_with("https://example/v", False)
+
+    def test_clone_analyze_second_call_while_in_flight_409(self):
+        fake = self._fake_clone()
+        with mock.patch.dict(sys.modules, {"clone": fake}), \
+                self._client(_FakeStore()) as client:
+            self.assertTrue(
+                server_mod._CLONE_ANALYZE_LOCK.acquire(blocking=False))
+            try:
+                r = client.post("/api/clone/analyze",
+                                json={"url": "https://example/v"})
+                self.assertEqual(r.status_code, 409, r.text)
+                fake.analyze.assert_not_called()
+            finally:
+                server_mod._CLONE_ANALYZE_LOCK.release()
+            r = client.post("/api/clone/analyze",
+                            json={"url": "https://example/v"})
+            self.assertEqual(r.status_code, 200, r.text)  # lock free again
 
     def test_clone_unavailable_503(self):
         with mock.patch.dict(sys.modules, {"clone": None}), \

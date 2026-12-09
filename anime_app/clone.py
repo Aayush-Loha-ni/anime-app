@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -860,7 +861,7 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                     "bv*[height<=480]+ba/b[height<=480]"
                 dl = _run_best_effort(
                     runner,
-                    [*_yt, *_tt_args, "-f", _fmt,
+                    [*_yt, *_tt_args, "-f", _fmt, "--max-filesize", "800M",
                      "--merge-output-format", "mp4", "-o", str(vid), normalized],
                     timeout=max(60, min(600, int(_remain) - 180)))
             if dl is not None and vid.is_file():
@@ -959,6 +960,8 @@ def _safe_template_name(name):
     if not isinstance(name, str) or not name.strip():
         raise ValueError("template name is required")
     cleaned = name.strip()
+    if len(cleaned) > 100:
+        raise ValueError(f"template name is too long (max 100 characters): {name!r}")
     if (cleaned in (".", "..") or ".." in cleaned or "/" in cleaned
             or "\\" in cleaned or "\x00" in cleaned
             or Path(cleaned).name != cleaned):
@@ -986,11 +989,22 @@ def save_template(root, template):
     dest_dir = _root(root) / "templates"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{name}.json"
-    tmp_file = dest_dir / f".{name}.json.tmp"
+    # Unique tmp per write: concurrent saves of the same name must not
+    # share one scratch file (fixed name + Windows replace = clobber).
+    tmp_file = dest_dir / f".{name}.json.{uuid.uuid4().hex}.tmp"
     try:
         tmp_file.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n",
                             encoding="utf-8")
-        tmp_file.replace(dest)
+        # Windows denies replace while a peer save is mid-replace on
+        # the same dest: brief retries let every writer land its tmp.
+        for attempt in range(20):
+            try:
+                tmp_file.replace(dest)
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except OSError:
         try:
             tmp_file.unlink(missing_ok=True)
