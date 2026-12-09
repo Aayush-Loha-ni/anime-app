@@ -3486,5 +3486,195 @@ class SupervisorTests(AnimeAppCase):
             self.assertEqual(events, [])  # explicit param beats env
 
 
+class _FakeStore:
+    """Minimal store double: lifespan start/stop, timings get, eager has_active."""
+
+    def __init__(self, job=None, active=False):
+        self._job = job
+        self._active = active
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def get(self, job_id):
+        if self._job and job_id == self._job.get("id"):
+            return dict(self._job)
+        return None
+
+    def has_active(self):
+        return self._active
+
+
+class CloneTimingsEagerStartTests(AnimeAppCase):
+    def _client(self, store, **kw):
+        from fastapi.testclient import TestClient
+        app = server_mod.create_app(store=store, root=self.root,
+                                    kit_dir=self.tmp / "kits", **kw)
+        return TestClient(app)
+
+    def _fake_clone(self):
+        fake = mock.MagicMock(name="clone")
+        fake.analyze.return_value = {"title": "X", "duration": 12}
+        fake.save_template.return_value = {
+            "name": "x", "path": str(self.root / "templates" / "x.json")}
+        fake.list_templates.return_value = [{"name": "x"}]
+        fake.load_template.return_value = {"name": "x", "style": {}}
+        return fake
+
+    def test_clone_analyze_success_value_and_runtime_errors(self):
+        fake = self._fake_clone()
+        with mock.patch.dict(sys.modules, {"clone": fake}), \
+                self._client(_FakeStore()) as client:
+            r = client.post("/api/clone/analyze", json={
+                "url": "https://example/v", "include_frames": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json(), {"title": "X", "duration": 12})
+            fake.analyze.assert_called_with("https://example/v", True)
+            fake.analyze.side_effect = ValueError("bad url")
+            r = client.post("/api/clone/analyze",
+                            json={"url": "https://example/v"})
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertEqual(r.json()["detail"], "bad url")
+            fake.analyze.side_effect = RuntimeError("downloader down")
+            r = client.post("/api/clone/analyze",
+                            json={"url": "https://example/v"})
+            self.assertEqual(r.status_code, 502, r.text)
+            self.assertEqual(r.json()["detail"], "downloader down")
+            fake.analyze.side_effect = None
+            r = client.post("/api/clone/analyze",
+                            json={"url": "https://example/v"})
+            self.assertEqual(r.status_code, 200, r.text)
+            fake.analyze.assert_called_with("https://example/v", False)
+
+    def test_clone_unavailable_503(self):
+        with mock.patch.dict(sys.modules, {"clone": None}), \
+                self._client(_FakeStore()) as client:
+            r = client.post("/api/clone/analyze",
+                            json={"url": "https://example/v"})
+            self.assertEqual(r.status_code, 503, r.text)
+            self.assertIn("clone", r.json()["detail"])
+
+    def test_clone_save_list_get_and_missing(self):
+        fake = self._fake_clone()
+        with mock.patch.dict(sys.modules, {"clone": fake}), \
+                self._client(_FakeStore()) as client:
+            r = client.post("/api/clone/save",
+                            json={"template": {"name": "x"}})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["name"], "x")
+            self.assertTrue(r.json()["path"].endswith("x.json"), r.json())
+            fake.save_template.assert_called_with(self.root, {"name": "x"})
+
+            r = client.get("/api/clone/templates")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json(), [{"name": "x"}])
+            fake.list_templates.assert_called_with(self.root)
+
+            r = client.get("/api/clone/templates/x")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json(), {"name": "x", "style": {}})
+            fake.load_template.assert_called_with(self.root, "x")
+
+            fake.load_template.return_value = None
+            self.assertEqual(
+                client.get("/api/clone/templates/missing").status_code, 404)
+            fake.load_template.side_effect = FileNotFoundError("nope")
+            self.assertEqual(
+                client.get("/api/clone/templates/missing").status_code, 404)
+
+    def test_clone_template_traversal_rejected(self):
+        fake = self._fake_clone()
+        with mock.patch.dict(sys.modules, {"clone": fake}), \
+                self._client(_FakeStore()) as client:
+            for url in ("/api/clone/templates/..%5Csecret",
+                        "/api/clone/templates/%2e%2e%2fsecret"):
+                r = client.get(url)
+                self.assertEqual(r.status_code, 404, (url, r.text))
+            fake.load_template.assert_not_called()
+
+    def test_job_timings_running_phases_and_current(self):
+        started = time.time() - 600
+
+        def at(epoch):
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+
+        job = {"id": "job-timings", "status": "running",
+               "started_at": started, "finished_at": None}
+        (self.root / "perf_log.json").write_text(json.dumps([
+            {"phase": "0", "seconds": 999, "at": at(started - 300)},
+            {"phase": "1", "seconds": 12, "at": at(started - 60)},
+            {"phase": "3", "seconds": 45, "at": at(started + 120)},
+            {"phase": "9x", "seconds": 3, "at": at(started + 240)},
+        ]), encoding="utf-8")
+        (self.root / "progress_live.json").write_text(json.dumps({
+            "phase": "images", "phase_elapsed_s": 33.5,
+            "heartbeat": time.time()}), encoding="utf-8")
+        with self._client(_FakeStore(job=job)) as client:
+            r = client.get("/api/jobs/job-timings/timings")
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+        self.assertEqual(body["job_id"], "job-timings")
+        self.assertEqual(body["status"], "running")
+        self.assertEqual(body["started_at"], started)
+        self.assertIsNone(body["finished_at"])
+        self.assertAlmostEqual(body["elapsed_s"], 600, delta=30)
+        self.assertEqual(body["phases"], [
+            {"phase": "1", "label": "Script", "seconds": 12},
+            {"phase": "3", "label": "Stills", "seconds": 45},
+            {"phase": "9x", "label": "9x", "seconds": 3},
+        ])
+        self.assertEqual(body["current"], {
+            "phase": "images", "label": "Stills", "seconds": 33.5})
+
+    def test_job_timings_unknown_and_unreadable_perf(self):
+        started = time.time() - 3600
+        job = {"id": "job-done", "status": "completed",
+               "started_at": started, "finished_at": started + 1800}
+        (self.root / "perf_log.json").write_text("{not json",
+                                                  encoding="utf-8")
+        (self.root / "progress_live.json").write_text(json.dumps({
+            "phase": "images", "phase_elapsed_s": 10,
+            "heartbeat": started}), encoding="utf-8")
+        with self._client(_FakeStore(job=job)) as client:
+            self.assertEqual(
+                client.get("/api/jobs/nope/timings").status_code, 404)
+            r = client.get("/api/jobs/job-done/timings")
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+        self.assertEqual(body["phases"], [])
+        self.assertIsNone(body["current"])
+        self.assertEqual(body["elapsed_s"], 1800.0)
+
+    def test_eager_start_on_lifespan_when_idle(self):
+        ok = {k: {"ok": True} for k in ("llm", "tts", "comfyui", "dashboard")}
+        with mock.patch.object(server_mod.setup_mod, "start_services",
+                               return_value={}) as start_mock, \
+                mock.patch.object(clients, "health", return_value=ok):
+            with self._client(_FakeStore(active=False),
+                              supervisor_enabled=True) as client:
+                deadline = time.time() + 5
+                while time.time() < deadline and start_mock.call_count == 0:
+                    time.sleep(0.05)
+                self.assertEqual(client.get("/api/health").status_code, 200)
+        start_mock.assert_called_once_with(
+            root=self.root,
+            want={"llama": True, "tts": True,
+                  "comfyui": True, "dashboard": True})
+
+    def test_eager_start_skipped_when_render_active(self):
+        ok = {k: {"ok": True} for k in ("llm", "tts", "comfyui", "dashboard")}
+        with mock.patch.object(server_mod.setup_mod, "start_services",
+                               return_value={}) as start_mock, \
+                mock.patch.object(clients, "health", return_value=ok):
+            with self._client(_FakeStore(active=True),
+                              supervisor_enabled=True) as client:
+                self.assertEqual(client.get("/api/health").status_code, 200)
+                time.sleep(0.5)
+        start_mock.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

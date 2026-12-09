@@ -1687,6 +1687,7 @@ def set_progress(phase, current=0, total=0, detail=""):
             _atomic_write_json(LIVE_PROGRESS,
                                {"phase": phase, "current": current, "total": total,
                                 "percent": pct, "detail": detail,
+                                "phase_elapsed_s": phase_elapsed,
                                 "elapsed_s": elapsed, "eta": eta,
                                 "updated": time.strftime("%H:%M:%S"),
                                 "heartbeat": now,

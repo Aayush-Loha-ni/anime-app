@@ -10,6 +10,7 @@ Run:  python -m uvicorn server:app --host 127.0.0.1 --port 8010
 """
 import fnmatch
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,7 @@ import time
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 
 import httpx
@@ -43,6 +45,7 @@ from jobs import (SCRIPTS, JobStore, chapter_numbers, find_output,
                   novels_module)
 from supervisor import Supervisor
 
+logger = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
@@ -182,6 +185,18 @@ def validate_overrides(raw):
 PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
                     "reels", "shorts"}
 
+# Timings labels: perf_log keys are note_phase numbers ("3", "2b", ...);
+# progress_live phases are set_progress names ("images", "talking", ...).
+_PERF_LABELS = {"0": "Preflight", "1": "Script", "1.5": "Director",
+                "2": "Voice", "2b": "Timing", "3": "Stills", "4": "Clips",
+                "5": "Talking heads", "6": "Subtitles", "7": "Assembly",
+                "8": "Rating", "9": "Release"}
+_PROGRESS_LABELS = {"script": "Script", "voice": "Voice", "images": "Stills",
+                    "clips": "Clips", "talking": "Talking heads",
+                    "assembly": "Assembly", "characters": "Characters",
+                    "cooling": "Cooling", "starting": "Starting",
+                    "done": "Done", "stopped": "Stopped", "error": "Error"}
+
 
 class CreateNovelReq(BaseModel):
     title: str = Field(min_length=1, max_length=200)
@@ -241,6 +256,25 @@ class DownloadReq(BaseModel):
 
 class KeepAwakeReq(BaseModel):
     enabled: bool
+
+
+class CloneAnalyzeReq(BaseModel):
+    url: str
+    include_frames: bool = False
+
+
+class CloneSaveReq(BaseModel):
+    template: dict
+
+
+def _clone_module():
+    """Lazy clone import (anime_app/clone.py may land separately); a
+    missing/broken module is a clear 503, never an import-time crash."""
+    try:
+        import clone as clone_mod
+    except Exception as e:
+        raise HTTPException(503, f"clone module unavailable: {e}")
+    return clone_mod
 
 
 def _get_novel_or_404(novel_id, root=None):
@@ -590,7 +624,30 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     async def lifespan(app):
         get_store().start()
         if supervisor_on():
-            get_supervisor().start()
+            sup = get_supervisor()
+            sup.start()
+            # Eager start: the supervisor's first tick waits on the slow
+            # health probe, so kick services now -- idle only, a live
+            # render owns llama/TTS VRAM. Delegates to the supervisor's
+            # starter seam (default setup.start_services); test doubles
+            # without one (FakeSup wiring tests) stay inert.
+            try:
+                starter = service_starter or getattr(sup, "starter_fn", None)
+                if starter is not None and not get_store().has_active() \
+                        and not jobs.foreign_render_alive(root=root):
+                    want = {"llama": True, "tts": True,
+                            "comfyui": True, "dashboard": True}
+
+                    def _eager():
+                        try:
+                            starter(want)
+                        except Exception:
+                            logger.exception("eager service start failed")
+
+                    threading.Thread(target=_eager, daemon=True,
+                                       name="anime-eager-start").start()
+            except Exception:
+                logger.exception("eager service start skipped")
         yield
         if sup_holder["sup"] is not None:
             sup_holder["sup"].stop()
@@ -816,6 +873,85 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if job is None:
             raise HTTPException(404, f"unknown job: {job_id}")
         return job
+
+    @app.get("/api/jobs/{job_id}/timings")
+    def job_timings(job_id: str):
+        job = get_store().get(job_id)
+        if job is None:
+            raise HTTPException(404, f"unknown job: {job_id}")
+        base = Path(root) if root else HERE.parent
+        try:
+            started_f = float(job.get("started_at"))
+        except (TypeError, ValueError):
+            started_f = None
+        try:
+            finished_f = float(job.get("finished_at"))
+        except (TypeError, ValueError):
+            finished_f = None
+        elapsed_s = 0
+        if started_f is not None:
+            elapsed_s = round((finished_f or time.time()) - started_f, 1)
+        # Finished phases from perf_log.json (note_phase writes minute-
+        # resolution "at", hence the 120s look-back from started_at).
+        phases = []
+        if started_f is not None:
+            try:
+                entries = json.loads(
+                    (base / "perf_log.json").read_text(encoding="utf-8"))
+                if isinstance(entries, dict):
+                    entries = entries.get("entries", [])
+                if isinstance(entries, list):
+                    for e in entries:
+                        if not isinstance(e, dict):
+                            continue
+                        try:
+                            at = datetime.strptime(
+                                str(e.get("at") or ""),
+                                "%Y-%m-%d %H:%M").timestamp()
+                        except (TypeError, ValueError):
+                            continue
+                        if at < started_f - 120:
+                            continue
+                        sec = e.get("seconds")
+                        if isinstance(sec, bool) \
+                                or not isinstance(sec, (int, float)):
+                            try:
+                                sec = float(sec)
+                            except (TypeError, ValueError):
+                                continue
+                        phase = str(e.get("phase") or "")
+                        phases.append({"phase": phase,
+                                       "label": _PERF_LABELS.get(phase, phase),
+                                       "seconds": sec})
+                    phases = phases[-20:]
+            except Exception:
+                phases = []
+        # Live current phase from progress_live.json (fresh heartbeat only).
+        current = None
+        if job.get("status") in ("running", "queued"):
+            try:
+                prog_path = base / "progress_live.json"
+                if not prog_path.is_file():
+                    alt = getattr(get_store(), "progress_file", None)
+                    if alt:
+                        prog_path = Path(alt)
+                prog = json.loads(prog_path.read_text(encoding="utf-8"))
+                if isinstance(prog, dict):
+                    hb = float(prog.get("heartbeat") or 0)
+                    phase = str(prog.get("phase") or "")
+                    if phase and hb and time.time() - hb <= 120:
+                        current = {
+                            "phase": phase,
+                            "label": _PROGRESS_LABELS.get(phase, phase),
+                            "seconds": prog.get("phase_elapsed_s") or 0}
+            except Exception:
+                current = None
+        return {"job_id": job.get("id") or job_id,
+                "status": job.get("status"),
+                "started_at": job.get("started_at"),
+                "finished_at": job.get("finished_at"),
+                "elapsed_s": elapsed_s, "phases": phases,
+                "current": current}
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str):
@@ -1389,6 +1525,46 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                    and (not chapter or e.get("chapter") == chapter)
                    and (not novel or e.get("novel", "sinners_world") == novel)]
         return {"entries": list(reversed(matched))[:5], "count": len(matched)}
+
+    # -- Clone (video -> template) endpoints; clone.py imported lazily --
+    @app.post("/api/clone/analyze")
+    def clone_analyze(req: CloneAnalyzeReq):
+        clone_mod = _clone_module()
+        try:
+            return clone_mod.analyze(req.url, req.include_frames)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except RuntimeError as e:
+            raise HTTPException(502, str(e))
+
+    @app.post("/api/clone/save")
+    def clone_save(req: CloneSaveReq):
+        clone_mod = _clone_module()
+        try:
+            result = clone_mod.save_template(root, req.template)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        if isinstance(result, (tuple, list)) and len(result) == 2:
+            return {"name": str(result[0]), "path": str(result[1])}
+        return result
+
+    @app.get("/api/clone/templates")
+    def clone_templates():
+        return _clone_module().list_templates(root)
+
+    @app.get("/api/clone/templates/{name}")
+    def clone_template(name: str):
+        if not name.strip() or "/" in name or "\\" in name \
+                or ".." in name or "\x00" in name:
+            raise HTTPException(404, f"unknown template: {name}")
+        clone_mod = _clone_module()
+        try:
+            tpl = clone_mod.load_template(root, name)
+        except (FileNotFoundError, KeyError, ValueError):
+            raise HTTPException(404, f"unknown template: {name}")
+        if tpl is None:
+            raise HTTPException(404, f"unknown template: {name}")
+        return tpl
 
     # Voice-change endpoints (prep/install/status) live in voice.py.
     voice_mod.register(app, root=root if root else str(HERE.parent))
