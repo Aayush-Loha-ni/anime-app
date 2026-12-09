@@ -292,9 +292,12 @@ def load_director_package(scenes_dir, chapter_num):
     if not json_path.exists():
         return None
     try:
-        return json.loads(json_path.read_text(encoding="utf-8"))
+        pkg = json.loads(json_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+    # Non-dict JSON (list/str/...) is invalid, not a package: callers do
+    # dp.get(...) and would crash instead of regenerating.
+    return pkg if isinstance(pkg, dict) else None
 
 
 def _director_to_markdown(pkg, chapter_num):

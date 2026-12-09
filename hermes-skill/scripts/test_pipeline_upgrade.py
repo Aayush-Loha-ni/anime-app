@@ -178,6 +178,12 @@ class DirectorPackageTests(unittest.TestCase):
             save_director_package(VALID_DP, td, 1, force=True)
             self.assertEqual([p.name for p in Path(td).glob("*.tmp")], [])
 
+    def test_load_non_dict_json_returns_none(self):
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "ch001_director.json").write_text(
+                json.dumps(["not", "a", "package"]), encoding="utf-8")
+            self.assertIsNone(load_director_package(td, 1))
+
 
 class RightsManifestTests(unittest.TestCase):
     def _confirmed(self):

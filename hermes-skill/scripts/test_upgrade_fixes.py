@@ -1737,7 +1737,7 @@ class TtsSegmentationTests(unittest.TestCase):
                 r.content = buf.read_bytes()
                 return r
 
-            with mock.patch("requests.post", fake_post), \
+            with mock.patch("httpx.post", fake_post), \
                  mock.patch.object(ep, "check_tts_server", lambda: True), \
                  mock.patch.object(ep, "CONFIG", dict(ep.CONFIG, voice_speed=1.0)):
                 ok = ep.generate_tts(

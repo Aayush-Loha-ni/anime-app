@@ -67,7 +67,7 @@ class ProducerStateTests(unittest.TestCase):
     def test_tts_speed_and_reference_content_invalidate_cache(self):
         output = self.root / "voice" / "ch001_s01.wav"
         response = Mock(status_code=200, content=self.mock_wav)
-        with patch("requests.post", return_value=response) as post, \
+        with patch("httpx.post", return_value=response) as post, \
                 patch.object(ep, "check_tts_server", return_value=True), \
                 patch.object(ep.subprocess, "run", return_value=Mock(returncode=1)):
             self.assertTrue(ep.generate_tts("Spoken words", output))
@@ -282,10 +282,27 @@ class ProducerStateTests(unittest.TestCase):
         self.assertIn("trim", fp)
         self.assertTrue(fp["x_vector_only"])
 
+    def test_stop_tts_server_refuses_unverified_port_owner(self):
+        with patch.object(ep, "_tts_owner_cmd",
+                          return_value=(4321, "python other_server.py")), \
+                patch.object(ep.subprocess, "run") as run, \
+                patch.object(ep, "check_tts_server", return_value=False):
+            self.assertFalse(ep._stop_tts_server())
+        run.assert_not_called()
+
+    def test_stop_tts_server_kills_verified_cosy_owner(self):
+        with patch.object(ep, "_tts_owner_cmd",
+                          return_value=(4321, r'python cosy-server\server.py')), \
+                patch.object(ep.subprocess, "run",
+                             return_value=Mock(returncode=0)) as run, \
+                patch.object(ep, "check_tts_server", return_value=False):
+            self.assertTrue(ep._stop_tts_server())
+        run.assert_called_once()
+
     def test_fresh_run_invalidates_tts_cache_on_config_change(self):
         output = self.root / "voice" / "ch001_s01.wav"
         response = Mock(status_code=200, content=self.mock_wav)
-        with patch("requests.post", return_value=response) as post, \
+        with patch("httpx.post", return_value=response) as post, \
                 patch.object(ep, "check_tts_server", return_value=True), \
                 patch.object(ep.subprocess, "run", return_value=Mock(returncode=1)):
             ep.generate_tts("Spoken words", output)
@@ -1322,6 +1339,33 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
             ep._scenes_meta_path(scenes_file).write_text(
                 json.dumps(meta), encoding="utf-8")
             self.assertTrue(ep._scenes_cache_stale(scenes_file, text))
+
+    def test_scenes_cache_stale_on_viral_block_change(self):
+        with tempfile.TemporaryDirectory() as td:
+            scenes_file = Path(td) / "ch001.json"
+            scenes_file.write_text("[]", encoding="utf-8")
+            text = "Once upon a time in the mill."
+            ep._write_scenes_cache_meta(scenes_file, text)
+            meta = json.loads(ep._scenes_meta_path(scenes_file).read_text(encoding="utf-8"))
+            self.assertEqual(meta["_viral_sha256"], ep._viral_prompt_hash())
+            meta["_viral_sha256"] = "bogus"
+            ep._scenes_meta_path(scenes_file).write_text(
+                json.dumps(meta), encoding="utf-8")
+            self.assertTrue(ep._scenes_cache_stale(scenes_file, text))
+
+    def test_director_package_stale_on_chapter_or_scenes_change(self):
+        scenes = [{"scene_number": 1, "narration": "x"}]
+        text = "chapter one"
+        dp = {"version": "1.0",
+              "_chapter_sha256": ep._chapter_content_hash(text),
+              "_scenes_sha256": ep._scenes_content_hash(scenes)}
+        self.assertFalse(ep._director_package_stale(dp, text, scenes))
+        self.assertTrue(ep._director_package_stale(dp, "chapter two", scenes))
+        self.assertTrue(ep._director_package_stale(
+            dp, text, scenes + [{"scene_number": 2}]))
+        self.assertTrue(ep._director_package_stale({}, text, scenes))
+        self.assertTrue(ep._director_package_stale(["x"], text, scenes))
+        self.assertTrue(ep._director_package_stale(None, text, scenes))
 
     def test_unknown_cast_names_against_bible(self):
         bible = {"characters": {"edvyn_crael": {"danbooru_tags": "1boy"}}}

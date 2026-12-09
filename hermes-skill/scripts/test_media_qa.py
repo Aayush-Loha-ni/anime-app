@@ -299,6 +299,39 @@ class MediaQATests(unittest.TestCase):
                                  [self.audio], 1, None)
         self.assertIsNone(ep._LAST_ASSEMBLY["captions_burned"])
 
+    def test_read_wav_ffmpeg_failure_raises_naming_file(self):
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"clip")
+
+        def fail_read(cmd, **kwargs):
+            if cmd and cmd[-1] == "-":
+                return Mock(returncode=1, stdout=b"", stderr=b"boom")
+            return self.fake_encode(cmd, **kwargs)
+
+        with patch.object(ep.subprocess, "run", side_effect=fail_read), \
+                patch.object(ep, "qa_av_sync", return_value={"passed": True, "checked": [1]}), \
+                patch.object(ep, "qa_auto_editor", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "ch001_s01"):
+                ep.assemble_video_v2([clip], [{"_dur": 3, "_lead": 0.35}],
+                                     [self.audio], 1, None)
+
+    def test_master_wav_convert_failure_raises_naming_file(self):
+        clip = self.root / "clip.mp4"
+        clip.write_bytes(b"clip")
+
+        def fail_master(cmd, **kwargs):
+            if any("master_voice" in str(a) for a in cmd) \
+                    and str(cmd[-1]).endswith(".pcm.wav"):
+                return Mock(returncode=1, stdout=b"", stderr=b"boom")
+            return self.fake_encode(cmd, **kwargs)
+
+        with patch.object(ep.subprocess, "run", side_effect=fail_master), \
+                patch.object(ep, "qa_av_sync", return_value={"passed": True, "checked": [1]}), \
+                patch.object(ep, "qa_auto_editor", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "master_voice"):
+                ep.assemble_video_v2([clip], [{"_dur": 3, "_lead": 0.35}],
+                                     [self.audio], 1, None)
+
 
 if __name__ == "__main__":
     unittest.main()

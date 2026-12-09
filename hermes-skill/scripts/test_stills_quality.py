@@ -485,5 +485,85 @@ class ClipUniquenessTests(unittest.TestCase):
                       "the clip must act out the narration, not just a mood")
 
 
+class StillFingerprintDirectorFieldsTests(unittest.TestCase):
+    def test_director_fields_move_fingerprint_only_when_nonempty(self):
+        from unittest.mock import patch
+        base = dict(BASE)
+        fp0 = ep._visual_fingerprint(base)["hash"]
+        for key in ("effects", "lens", "lighting", "time_of_day",
+                    "focal_character"):
+            with self.subTest(empty=key):
+                self.assertEqual(
+                    fp0, ep._visual_fingerprint(dict(base, **{key: ""}))["hash"],
+                    "empty director field must not invalidate caches")
+        for key, val in (("effects", "rim light"), ("lens", "85mm portrait"),
+                         ("lighting", "hard key"), ("time_of_day", "dawn"),
+                         ("focal_character", "other_person")):
+            with self.subTest(field=key):
+                self.assertNotEqual(
+                    fp0, ep._visual_fingerprint(dict(base, **{key: val}))["hash"],
+                    f"{key} reaches the prompt but not the fingerprint")
+        with patch.object(ep, "_sheet_identity_phrase", return_value=""):
+            fp_no_sheet = ep._visual_fingerprint(base)["hash"]
+        with patch.object(ep, "_sheet_identity_phrase",
+                          return_value="pale sheet person"):
+            self.assertNotEqual(
+                fp_no_sheet, ep._visual_fingerprint(base)["hash"],
+                "sheet identity words must move the fingerprint")
+        self.assertEqual(fp0, ep._visual_fingerprint(dict(base))["hash"])
+
+
+class H3CacheSidecarTests(unittest.TestCase):
+    def test_sidecar_written_on_fresh_clip_and_validates(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            still = Path(td) / "still.png"
+            still.write_bytes(b"png-bytes")
+            clip = Path(td) / "ch001_h301.mp4"
+            clip.write_bytes(b"fake-mp4")
+            scene = dict(BASE, scene_number=1)
+            self.assertFalse(ep._h3_cache_valid(clip, scene, still_path=still),
+                             "missing sidecar must not be adopted")
+            self.assertTrue(ep._write_h3_cache_sidecar(
+                clip, scene, still_path=still, relay=False))
+            data = json.loads(ep._h3_cache_sidecar_path(clip).read_text(encoding="utf-8"))
+            self.assertTrue(data["prompt"].strip())
+            self.assertIn("steps", data["cfg"])
+            self.assertIs(data["relay"], False)
+            self.assertTrue(ep._h3_cache_valid(clip, scene, still_path=still))
+
+    def test_tampered_or_mismatched_sidecar_not_adopted(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            still = Path(td) / "still.png"
+            still.write_bytes(b"png-bytes")
+            clip = Path(td) / "ch001_h301.mp4"
+            clip.write_bytes(b"fake-mp4")
+            scene = dict(BASE, scene_number=1, effects="rim light")
+            ep._write_h3_cache_sidecar(clip, scene, still_path=still)
+            self.assertTrue(ep._h3_cache_valid(clip, scene, still_path=still))
+            # tampered sidecar
+            sc = ep._h3_cache_sidecar_path(clip)
+            data = json.loads(sc.read_text(encoding="utf-8"))
+            data["prompt"] = "tampered"
+            sc.write_text(json.dumps(data), encoding="utf-8")
+            self.assertFalse(ep._h3_cache_valid(clip, scene, still_path=still))
+            # rewritten, then scene changes underneath it
+            ep._write_h3_cache_sidecar(clip, scene, still_path=still)
+            self.assertFalse(ep._h3_cache_valid(
+                clip, dict(scene, effects="cold blue rim"), still_path=still))
+            # still bytes change -> not adopted
+            still.write_bytes(b"different-png")
+            self.assertFalse(ep._h3_cache_valid(clip, scene, still_path=still))
+
+    def test_produce_inner_wires_sidecar_check_write_and_fallback(self):
+        src = inspect.getsource(ep._produce_inner)
+        self.assertIn("_h3_cache_valid", src)
+        self.assertIn("_write_h3_cache_sidecar", src)
+        self.assertIn("_h3_fallback", src)
+
+
 if __name__ == "__main__":
     unittest.main()

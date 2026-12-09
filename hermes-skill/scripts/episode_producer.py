@@ -698,6 +698,17 @@ def _visual_fingerprint(scene, still_path=None):
         _feed("derived:style_lora", _style_lora)
     _feed("derived:shot", [_shot_norm(scene), str(scene.get("angle", "")),
                            str(scene.get("mood", ""))])
+    # Director-plan fields reach the prompt (effects/lens/lighting via
+    # _cine_phrase + fx, time_of_day via mood phrases, focal via LoRA/identity)
+    # but were absent from the key. Conditional feed (like derived:art above):
+    # empty/absent adds nothing, so existing caches keep validating.
+    for _dk in ("effects", "lens", "lighting", "time_of_day", "focal_character"):
+        _dv = scene.get(_dk)
+        if _dv and (not isinstance(_dv, str) or _dv.strip()):
+            _feed(f"scene:{_dk}", _dv)
+    _sheet = _sheet_identity_phrase(scene)
+    if _sheet:
+        _feed("derived:sheet_identity", _sheet)
     if still_path is not None:
         try:
             _feed("still", _file_fingerprint(still_path))
@@ -3670,12 +3681,33 @@ def _scenes_meta_path(scenes_file):
     return p.with_name(p.stem + ".meta.json")
 
 
+def _viral_prompt_hash():
+    try:
+        return hashlib.sha256(viral_prompt_block().encode("utf-8")).hexdigest()
+    except Exception:
+        return "missing"
+
+
+def _scenes_content_hash(scenes):
+    return hashlib.sha256(json.dumps(scenes or [], sort_keys=True,
+                                     default=str, ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()
+
+
+def _director_package_stale(dp, chapter_text, scenes):
+    """True when dp was not stamped from THIS chapter text + scenes."""
+    if not isinstance(dp, dict):
+        return True
+    return (dp.get("_chapter_sha256") != _chapter_content_hash(chapter_text)
+            or dp.get("_scenes_sha256") != _scenes_content_hash(scenes))
+
+
 def _write_scenes_cache_meta(scenes_file, chapter_text):
     meta = {"_chapter_sha256": _chapter_content_hash(chapter_text),
-            "_prompt_version": SCENES_PROMPT_VERSION}
+            "_prompt_version": SCENES_PROMPT_VERSION,
+            "_viral_sha256": _viral_prompt_hash()}
     try:
-        _scenes_meta_path(scenes_file).write_text(
-            json.dumps(meta, indent=2), encoding="utf-8")
+        dump_json_atomic(_scenes_meta_path(scenes_file), meta, indent=2)
     except OSError as e:
         log(f"  [WARN] scene cache stamp not written ({e}) - the cached "
             "script will regenerate next run", 1)
@@ -3693,7 +3725,8 @@ def _scenes_cache_stale(scenes_file, chapter_text):
     if not isinstance(meta, dict):
         return True
     return (meta.get("_chapter_sha256") != _chapter_content_hash(chapter_text)
-            or meta.get("_prompt_version") != SCENES_PROMPT_VERSION)
+            or meta.get("_prompt_version") != SCENES_PROMPT_VERSION
+            or meta.get("_viral_sha256") != _viral_prompt_hash())
 
 
 def _load_cached_scenes(scenes_file):
@@ -4339,8 +4372,7 @@ CHAPTER:
     # Cache for consistency across runs
     scenes_file = Path(CONFIG["scenes_dir"]) / f"ch{chapter_num:03d}.json"
     scenes_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(scenes_file, "w", encoding="utf-8") as f:
-        json.dump(scenes, f, indent=2, ensure_ascii=False)
+    dump_json_atomic(scenes_file, scenes, indent=2, ensure_ascii=False)
     _write_scenes_cache_meta(scenes_file, chapter_text)
     return scenes
 
@@ -6157,6 +6189,56 @@ def _h3_prompt(scene):
     return extend_motion_prompt(prompt, scene)
 
 
+def _h3_cache_sidecar_path(clip_path):
+    p = Path(clip_path)
+    return p.with_name(p.stem + ".h3cache.json")
+
+
+def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
+    """What an H3 cache adoption must prove (modelled on _echo_fingerprint).
+
+    Stable subset of _h3_cfg: tier + steps/fps/dims + model/sampler/scheduler
+    names that determine the pixels. Excluded on purpose: frames/length (the
+    adoption length check already covers the slot) and seed_offset (a retry
+    seed must not invalidate a good take). Turbo LoRA rides its cfg name.
+    shortcut: records the REQUESTED tier, not the executed tier when
+    generate_h3_clip OOM-falls back final->fast internally; upgrade when
+    _try_h3_clip reports the tier it actually ran.
+    """
+    _q = str(quality or CONFIG.get("quality", "fast") or "fast")
+    _cfg = _h3_cfg(_q)
+    return {"v": 1,
+            "still": _visual_fingerprint(scene, still_path=still_path),
+            "prompt": _h3_prompt(scene),
+            "tier": _q,
+            "provider": str(CONFIG.get("video_provider", "comfyui") or "comfyui"),
+            "relay": bool(relay),
+            "cfg": {k: _cfg.get(k) for k in (
+                "checkpoint", "text_encoder", "vae", "steps", "fps",
+                "width", "height", "sampler", "scheduler",
+                "encoder_device", "turbo_lora")}}
+
+
+def _write_h3_cache_sidecar(clip_path, scene, still_path=None, quality=None,
+                            relay=False):
+    try:
+        dump_json_atomic(_h3_cache_sidecar_path(clip_path),
+                         _h3_cache_fingerprint(scene, still_path, quality, relay))
+        return True
+    except Exception as e:
+        log(f"  [WARN] H3 cache sidecar not written for {Path(clip_path).name} ({e})", 2)
+        return False
+
+
+def _h3_cache_valid(clip_path, scene, still_path=None, quality=None, relay=False):
+    """Adoption requires a present, matching sidecar — missing means regenerate."""
+    try:
+        got = json.loads(_h3_cache_sidecar_path(clip_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return got == _h3_cache_fingerprint(scene, still_path, quality, relay)
+
+
 def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=None,
                           length=None, seed_offset=0, relay_frame=None):
     """Hosted fal clip. Bare mp4 filename in the ComfyUI output dir.
@@ -6961,7 +7043,7 @@ def _tts_post(text, speed, character_name=None, timeout=300, url=None):
     is already resolved by the caller into `speed`) and intentionally
     unused: no provider here takes a per-character voice in this contract.
     """
-    import requests
+    import httpx
     provider = _tts_provider()
     if provider == "openai-compatible":
         base = str(CONFIG.get("tts_api_url") or "").rstrip("/")
@@ -6978,13 +7060,13 @@ def _tts_post(text, speed, character_name=None, timeout=300, url=None):
             payload["speed"] = float(speed)
         key = CONFIG.get("tts_api_key") or ""
         headers = {"Authorization": f"Bearer {key}"} if key else {}
-        r = requests.post(f"{base}/audio/speech", json=payload,
-                          headers=headers, timeout=timeout)
+        r = httpx.post(f"{base}/audio/speech", json=payload,
+                       headers=headers, timeout=timeout)
     elif provider == "elevenlabs":
         voice = str(CONFIG.get("tts_voice") or "").strip()
         key = CONFIG.get("tts_api_key") or ""
         headers = {"xi-api-key": key} if key else {}
-        r = requests.post(
+        r = httpx.post(
             f"https://api.elevenlabs.io/v1/text-to-speech/{voice}?output_format=wav_24000",
             json={"text": text,
                   "model_id": str(CONFIG.get("tts_api_model") or "eleven_multilingual_v2"),
@@ -6992,10 +7074,15 @@ def _tts_post(text, speed, character_name=None, timeout=300, url=None):
             headers=headers, timeout=timeout)
     else:
         base = str(url or CONFIG.get("tts_url", "http://localhost:5003")).rstrip("/")
-        r = requests.post(f"{base}/cosy", json={"text": text, "speed": float(speed)},
-                          timeout=timeout)
+        r = httpx.post(f"{base}/cosy", json={"text": text, "speed": float(speed)},
+                       timeout=timeout)
     if getattr(r, "status_code", 200) != 200:
-        raise requests.HTTPError(f"TTS HTTP {r.status_code}", response=r)
+        # .response attached for the 502/503 retry check in generate_tts;
+        # httpx.HTTPStatusError needs a real Request (a bare Response's
+        # .request raises), so RuntimeError+response keeps the old contract.
+        _err = RuntimeError(f"TTS HTTP {r.status_code}")
+        _err.response = r
+        raise _err
     return r.content
 
 
@@ -7032,6 +7119,42 @@ def check_tts_server():
         return False
 
 
+def _tts_owner_cmd():
+    """(pid, argv) for the process listening on the TTS port, or (None, None).
+
+    Mirrors _comfy_owner_cmd (CIM/WMI lookup); the caller verifies identity.
+    """
+    url = str(CONFIG.get("tts_url", "http://localhost:5003")).strip()
+    port = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else "5003"
+    if not port.isdigit():
+        return None, None
+    ps = (
+        "$p = %d; "
+        "$hit = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue "
+        "| Where-Object { $_.LocalPort -eq $p }); "
+        "if (!$hit) { Write-Output 'NONE'; exit 0 }; "
+        "$proc = Get-CimInstance Win32_Process -Filter "
+        "\"ProcessId=$($hit[0].OwningProcess)\" -ErrorAction SilentlyContinue; "
+        "if (!$proc) { Write-Output 'NONE'; exit 0 }; "
+        "Write-Output ($proc.ProcessId.ToString() + '|' + $proc.CommandLine)"
+        % int(port))
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+                            "-Command", ps],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        log(f"  [WARN] TTS owner lookup failed: {e}")
+        return None, None
+    out = (r.stdout or "").strip()
+    if not out or "|" not in out:
+        return None, None
+    pid, _, cmd = out.partition("|")
+    try:
+        return int(pid.strip()), cmd.strip()
+    except ValueError:
+        return None, None
+
+
 def _stop_tts_server():
     """Stop the TTS clone server to release its VRAM. Returns True if it is
     down afterwards.
@@ -7040,20 +7163,23 @@ def _stop_tts_server():
     holds ~3GB for the whole render while being needed only in Phase 5. With
     both resident, comfy-aimdo aborts on the failed allocation and the whole
     clip phase degrades to still-pans. Only the process that owns the
-    configured TTS port is touched — never a bare "kill python".
+    configured TTS port is touched — and only when its cmdline proves it is
+    cosy-server/server.py (verified-owner kills only, never by port alone).
     """
     if _tts_provider() != "local":
         return True  # hosted TTS: nothing local to stop
-    url = str(CONFIG.get("tts_url", "http://localhost:5003")).strip()
-    port = url.rsplit(":", 1)[-1].split("/")[0] if ":" in url else "5003"
-    if not port.isdigit():
-        return True
+    pid, cmd = _tts_owner_cmd()
+    if pid is None:
+        return not check_tts_server()
+    _low = (cmd or "").lower()
+    if "cosy-server" not in _low or "server.py" not in _low:
+        log(f"  [WARN] TTS port owner pid={pid} is not cosy-server/server.py "
+            "— refusing to kill unverified process", 1)
+        return False
     try:
         subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                     f"$c=Get-NetTCPConnection -State Listen -LocalPort "
-                     f"{int(port)} -ErrorAction SilentlyContinue; if($c){{"
-                     f" Stop-Process -Id $c.OwningProcess -Force -ErrorAction "
-                     f"SilentlyContinue }}"],
+                     f"Stop-Process -Id {int(pid)} -Force -ErrorAction "
+                     f"SilentlyContinue"],
                     capture_output=True, timeout=60)
     except Exception as e:
         log(f"  [MEM] TTS stop failed: {str(e)[:60]}", 2)
@@ -7285,7 +7411,7 @@ def generate_tts(text, output_path, is_narration=True, character_name=None):
     log("  Generating TTS with user-voice clone...")
 
     # ponytail: `prior` is read by the except handler, so bind it BEFORE
-    # the try. Inside, a missing `requests` made the handler itself raise
+    # the try. Inside, a missing `httpx` made the handler itself raise
     # UnboundLocalError and kill the render with the wrong error.
     prior = output_path.read_bytes() if output_path.is_file() else None
     try:
@@ -8739,11 +8865,17 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
         hook_on = bool(create_hook_clip(scenes, chapter_num, hook_clip))
 
     def _read_wav(path):
-        p = subprocess.run(
+        _pr = subprocess.run(
             [CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(path),
              "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
-            capture_output=True, timeout=120).stdout
-        return _np.frombuffer(p, dtype=_np.float32)
+            capture_output=True, timeout=120)
+        if _pr.returncode != 0 or not _pr.stdout:
+            _err = (_pr.stderr or b"").decode("utf-8", "replace")[:200] \
+                if isinstance(_pr.stderr, (bytes, bytearray)) else str(_pr.stderr or "")[:200]
+            raise RuntimeError(
+                f"_read_wav: ffmpeg failed for {path} "
+                f"(rc={_pr.returncode}, empty={not _pr.stdout}): {_err}")
+        return _np.frombuffer(_pr.stdout, dtype=_np.float32)
 
     # 1. Master narration: lead + voice + tail per scene, sample-exact.
     # ponytail: STEREO master. The old mono master collapsed stereo beds
@@ -8790,11 +8922,19 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
     master_wav = temp / "master_voice.wav"
     _np.concatenate(master).astype(_np.float32).tofile(str(master_wav))
     # wav header via ffmpeg (raw -> wav), then loudnorm once (still lossless)
-    subprocess.run([CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "f32le",
+    _master_pcm = master_wav.with_suffix(".pcm.wav")
+    _mpr = subprocess.run([CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "f32le",
                     "-ar", str(sr), "-ac", "2", "-i", str(master_wav),
-                    "-c:a", "pcm_s16le", str(master_wav.with_suffix(".pcm.wav"))],
+                    "-c:a", "pcm_s16le", str(_master_pcm)],
                    capture_output=True, timeout=120)
-    master_wav = master_wav.with_suffix(".pcm.wav")
+    if _mpr.returncode != 0 or not _master_pcm.is_file() \
+            or _master_pcm.stat().st_size <= 0:
+        _err = (_mpr.stderr or b"").decode("utf-8", "replace")[:200] \
+            if isinstance(_mpr.stderr, (bytes, bytearray)) else str(_mpr.stderr or "")[:200]
+        raise RuntimeError(
+            f"master wav convert failed for {master_wav} -> {_master_pcm} "
+            f"(rc={_mpr.returncode}): {_err}")
+    master_wav = _master_pcm
     norm_wav = temp / "master_norm.wav"
     lufs = float(CONFIG.get("lufs_target", -14))
     _norm_ok = _loudnorm_dual(master_wav, norm_wav, lufs, sr)
@@ -9762,9 +9902,19 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         note_phase("1.5")
         log("\nPhase 1.5: Director's package...")
         dp = load_director_package(Path(CONFIG["scenes_dir"]), chapter_num)
-        if dp and dp.get("version") != "placeholder":
+        _dp_text = ""
+        if chapter_path:
+            try:
+                _dp_text = Path(chapter_path).read_text(encoding="utf-8")
+            except OSError:
+                _dp_text = ""
+        if dp and dp.get("version") != "placeholder" \
+                and not _director_package_stale(dp, _dp_text, scenes):
             log(f"  Using existing director's package (version {dp.get('version', '?')})", 1)
         else:
+            if dp and dp.get("version") != "placeholder":
+                log("  Director's package does not match this chapter/scenes - regenerating", 1)
+                dp = None
             try:
                 chapter_text_for_dp = ""
                 if chapter_path:
@@ -9775,6 +9925,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 if dp_errors:
                     log(f"  [WARN] Director package validation issues: {dp_errors}", 1)
                 if dp:
+                    if isinstance(dp, dict):
+                        dp["_chapter_sha256"] = _chapter_content_hash(chapter_text_for_dp)
+                        dp["_scenes_sha256"] = _scenes_content_hash(scenes)
                     save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
                     log("  Director's package generated", 1)
                 else:
@@ -10454,6 +10607,17 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # provider would never actually run (provider switch must regenerate).
         existing_video = ([] if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal"
                           else list(images_dir.glob(f"ch{chapter_num:03d}_{_eng}{scene_num:02d}.mp4")))
+        _h3_fallback = None  # kept (not deleted) if regen is needed but fails
+        if existing_video:
+            _ev0 = _newest(existing_video)
+            _still_i = scene_images[i] if i < len(scene_images) else None
+            if not _h3_cache_valid(_ev0, scene, still_path=_still_i,
+                                   relay=bool(_relay_for(i))):
+                log(f"  Scene {scene_num}: cached clip has no matching H3 "
+                    "sidecar (still/prompt/tier changed) - regenerating; "
+                    "kept as fallback if regeneration fails", 2)
+                _h3_fallback = _ev0
+                existing_video = []
         _want_sec = scene_clip_seconds(scene)
         if existing_video:
             _ev = _newest(existing_video)
@@ -10748,9 +10912,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         f"decode, discarding", 2)
                     clip_path.unlink(missing_ok=True)
                 if clip_path.exists():
+                    _cached_h3 = images_dir / f"ch{chapter_num:03d}_h3{scene_num:02d}.mp4"
                     try:
-                        shutil.copy2(clip_path, images_dir /
-                                     f"ch{chapter_num:03d}_h3{scene_num:02d}.mp4")
+                        shutil.copy2(clip_path, _cached_h3)
+                        _write_h3_cache_sidecar(
+                            _cached_h3, scene, still_path=scene_images[i],
+                            relay=bool(relay))
                     except Exception:
                         pass
                     scene_clips[i] = clip_path
@@ -10759,6 +10926,17 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     _tier_used.add(str(CONFIG.get("quality", "fast")))
                     log(f"  Scene {scene_num}: done (H3 video)", 2)
                     continue
+            # Best-available: a sidecar-mismatched cache kept above is still a
+            # real H3 clip (not a still-pan) — use it if regen failed, loudly.
+            if _h3_fallback is not None and Path(_h3_fallback).exists() \
+                    and _decode_ok(_h3_fallback):
+                log(f"  Scene {scene_num}: regeneration failed — using kept "
+                    f"cached clip {_h3_fallback.name} (sidecar mismatch)", 1)
+                shutil.copy2(_h3_fallback, clip_path)
+                scene_clips[i] = clip_path
+                video_count += 1
+                _remember(clip_path)
+                continue
             # No still-with-a-camera-move fallback, ever: a frame with a slow
             # push on it is not video. The render fails loudly instead; every
             # clip either breathes or the episode does not ship. The cached
@@ -11445,8 +11623,7 @@ def _export_edl(chapter_num, scenes, output_path):
            "total_duration": round(t, 2), "events": events,
            "assembly": dict(_LAST_ASSEMBLY)}
     edl_path = Path(CONFIG["output_dir"]) / f"ch{chapter_num:03d}_edl.json"
-    with open(edl_path, "w", encoding="utf-8") as f:
-        json.dump(edl, f, indent=2, ensure_ascii=False)
+    dump_json_atomic(edl_path, edl, indent=2, ensure_ascii=False)
     # Cost ledger: wall time + render counts (local GPU-time accounting)
     # Cost ledger: wall time + render counts (local GPU-time accounting).
     # GLOBAL file (like quality_log) because the auto-tuner reads one shared
@@ -11472,8 +11649,7 @@ def _export_edl(chapter_num, scenes, output_path):
                   "output_mb": round(output_path.stat().st_size / 1048576, 1)
                   if output_path.exists() else 0})
     costs = costs[-200:]  # qa.md: logger caps at 200 rows
-    with open(cost_path, "w", encoding="utf-8") as f:
-        json.dump(costs, f, indent=2)
+    dump_json_atomic(cost_path, costs, indent=2)
     log(f"  EDL + cost logged: {edl_path.name}")
 
 

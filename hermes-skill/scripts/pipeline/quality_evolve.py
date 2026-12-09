@@ -135,11 +135,13 @@ def _audio_metrics(wav_path):
     alias: this is the one helper that can be reached without an entry
     point having called _sync() first, and the placeholder CONFIG is {}.
 
-    On ANY volumedetect failure (missing ffmpeg, unreadable wav, no
-    max_volume in the output) return a NEUTRAL peak and warn once, mirroring
+    On a volumedetect MEASUREMENT failure (missing ffmpeg, unreadable wav,
+    no max_volume) return a NEUTRAL peak and warn once, mirroring
     _image_metrics: -10.0 dB is the median narration peak in quality_log
     (2972 scenes), comfortably above rate_episode's -35 dB audibility
     threshold, so a measurement failure no longer drags the audio sub-score.
+    A silent wav is NOT a failure: ffmpeg reports max_volume -inf, mapped
+    to -80 dB here so rate_episode scores it 0 instead of neutral.
     """
     global _AUDIO_METRICS_WARNED
     dur = _ep_get().audio_duration(wav_path)
@@ -151,9 +153,9 @@ def _audio_metrics(wav_path):
             [ffmpeg, "-i", str(wav_path), "-af", "volumedetect",
              "-f", "null", "NUL" if os.name == "nt" else "/dev/null"],
             capture_output=True, text=True, timeout=60)
-        m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", out.stderr or "")
+        m = re.search(r"max_volume:\s*(-inf|-?[\d.]+)\s*dB", out.stderr or "")
         if m:
-            peak = float(m.group(1))
+            peak = -80.0 if m.group(1) == "-inf" else float(m.group(1))
         else:
             err = "no max_volume in ffmpeg output"
     except Exception as e:
@@ -242,22 +244,31 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
         # scene A-still, never a close-up companion.
         refs = [p for p in images_dir.glob(f"ch{chapter_num:03d}_s{num:02d}_*.png")
                 if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
+        # Missing still: zeros + image subscore 0, excluded from avg_*
+        # tuner aggregates below (coverage recorded) — neutrals would
+        # fabricate a passing still that never existed.
+        _has_img = bool(refs)
         im = _image_metrics(_newest(refs)) if refs else \
-            {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}  # neutral, not zero-poison
+            {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}
         aud = dialogue_audios[i] if i < len(dialogue_audios) else None
         au = _audio_metrics(aud) if aud and Path(aud).exists() else \
-            {"duration": 0.0, "peak_db": -10.0}  # neutral peak; duration 0 still scores 0
+            {"duration": 0.0, "peak_db": -10.0}  # no audio; duration 0 scores 0
         # Image sub-score: penalize dark / flat / blurry (+10% text alignment trend)
-        b_ok = 100 - min(100, abs(im["brightness"] - 50) * 1.5)
-        c_ok = min(100, im["contrast"] * 1.4)
-        s_ok = min(100, im["sharpness"] * 1.2)
         align = text_prompt_alignment(scene)
-        img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
-        aud_score = 100.0 if (au["duration"] > 0 and au["peak_db"] > -35) else \
-            (50.0 if au["duration"] > 0 else 0.0)
+        if _has_img:
+            b_ok = 100 - min(100, abs(im["brightness"] - 50) * 1.5)
+            c_ok = min(100, im["contrast"] * 1.4)
+            s_ok = min(100, im["sharpness"] * 1.2)
+            img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
+        else:
+            img_score = 0.0
+        # Silent (peak <= -80 dB) scores 0, not the old half-credit 50.
+        aud_score = 0.0 if (au["duration"] <= 0 or au["peak_db"] <= -80) else \
+            (100.0 if au["peak_db"] > -35 else 50.0)
         img_scores.append(img_score)
         aud_scores.append(aud_score)
         per_scene.append({"scene": num, "image": im, "audio": au,
+                          "image_measured": _has_img,
                           "image_score": img_score, "audio_score": aud_score,
                           "align": align,
                           # q1: face-gate observability lands in quality_log.
@@ -311,10 +322,17 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
         "clip_rate": round(clip_rate, 1),
         "vlm_score": vlm_score,
         "vlm_grades": vlm_grades,
-        "avg_sharpness": round(sum(s["image"]["sharpness"] for s in per_scene) /
-                               max(1, len(per_scene)), 1),
-        "avg_brightness": round(sum(s["image"]["brightness"] for s in per_scene) /
-                                max(1, len(per_scene)), 1),
+        "avg_sharpness": round(sum(s["image"]["sharpness"] for s in per_scene
+                                   if s.get("image_measured", True)) /
+                              max(1, sum(1 for s in per_scene
+                                         if s.get("image_measured", True))), 1),
+        "avg_brightness": round(sum(s["image"]["brightness"] for s in per_scene
+                                    if s.get("image_measured", True)) /
+                               max(1, sum(1 for s in per_scene
+                                          if s.get("image_measured", True))), 1),
+        "image_coverage": round(sum(1 for s in per_scene
+                                    if s.get("image_measured", True)) /
+                                max(1, len(per_scene)), 3),
         "config_snapshot": {"image_steps": int(CONFIG.get("auto_tune", {}).get("image_steps", 30)), "cfg": float(CONFIG.get("image_cfg", 6.0)),
                             "platform": CONFIG.get("platform"),
                             "video_engine": CONFIG.get("video_engine")},
@@ -361,9 +379,14 @@ def _evolve_signals(history, window=5):
                 "reframe_rate": 0.0, "reframes_used": 0, "face_rate": 0.0,
                 "clip_rate": 100.0, "score_now": None, "score_prev": None,
                 "face_coverage": 0.0}
-    n = max(1, len(recent))
-    avg_sharp = sum(_num(e.get("avg_sharpness", 50), 50) for e in recent) / n
-    avg_bright = sum(_num(e.get("avg_brightness", 50), 50) for e in recent) / n
+    # Entries with no measured still (image_coverage 0) carry avg_* 0.0 —
+    # exclude them rather than dragging the tuner aggregates to zero.
+    _measured = [e for e in recent if _num(e.get("image_coverage", 1), 1) > 0]
+    _n = max(1, len(_measured))
+    avg_sharp = sum(_num(e.get("avg_sharpness", 50), 50) for e in _measured) / _n \
+        if _measured else 50.0
+    avg_bright = sum(_num(e.get("avg_brightness", 50), 50) for e in _measured) / _n \
+        if _measured else 50.0
     alg, refr, flag, clip, tot, covered = [], 0, 0, [], 0, 0
     for e in recent:
         if not isinstance(e, dict):
@@ -593,8 +616,9 @@ def evolve_quality():
     if _cov >= 0.5 and sig["face_rate"] > 0.25:
         _propose("faces", f"{sig['face_rate'] * 100:.0f}% scenes face-flagged — "
                  "review sheet hair/fringe, pose presets, or headroom weight")
-    if sig["clip_rate"] < 100:
-        _propose("clips", f"clip_rate {sig['clip_rate']:.0f}% — inspect failed scenes before next render")
+    # No "clips" proposal: clip_rate is structurally 100 at rating time
+    # (_produce_inner requires every scene clip before assembly), so the
+    # old <100 arm could never fire. clip_rate stays in the log for compat.
     if (sig["score_now"] is not None and sig["score_prev"] is not None
             and sig["score_now"] < sig["score_prev"] - 10):
         _propose("regression", f"score {sig['score_prev']:.0f}->{sig['score_now']:.0f} — "

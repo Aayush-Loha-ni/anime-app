@@ -103,6 +103,66 @@ class RateEpisodeTests(unittest.TestCase):
         self.assertIsInstance(entry["score"], (int, float))
 
 
+class RatingNeutralTests(unittest.TestCase):
+    def _cfg(self, td, imgdir):
+        return {"images_dir": str(imgdir), "output_dir": td, "scenes_dir": td,
+                "ffmpeg": "ffmpeg", "auto_tune": {"image_steps": 25},
+                "image_cfg": 1.0, "platform": "youtube", "video_engine": "h3"}
+
+    def test_missing_still_scores_zero_and_excluded_from_tuner_avgs(self):
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            imgdir = Path(td) / "images"
+            imgdir.mkdir()
+            Image.new("L", (256, 256), 128).save(imgdir / "ch900_s02_x.png")
+            scenes = [{"scene_number": 1, "narration": "a", "image_prompt": "a"},
+                      {"scene_number": 2, "narration": "b", "image_prompt": "b"}]
+            with patch.object(ep, "CONFIG", self._cfg(td, imgdir)), \
+                 patch.object(ep, "ROOT", Path(td)), \
+                 patch.object(ep, "log", lambda m, i=0: None), \
+                 patch.object(qe, "_ep_get", return_value=ep):
+                entry = qe.rate_episode(900, scenes, [None, None], [None, None])
+            s1, s2 = entry["scenes"]
+            self.assertEqual(s1["image"],
+                             {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0})
+            self.assertEqual(s1["image_score"], 0.0)
+            self.assertFalse(s1["image_measured"])
+            self.assertTrue(s2["image_measured"])
+            self.assertEqual(entry["image_coverage"], 0.5)
+            self.assertEqual(entry["avg_sharpness"], s2["image"]["sharpness"])
+            self.assertEqual(entry["avg_brightness"], s2["image"]["brightness"])
+            self.assertEqual(entry["avg_image"], round(s2["image_score"] / 2, 1))
+
+    def test_silent_audio_scores_zero_not_half(self):
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            imgdir = Path(td) / "images"
+            imgdir.mkdir()
+            Image.new("L", (256, 256), 128).save(imgdir / "ch900_s01_x.png")
+            wav = Path(td) / "s01.wav"
+            wav.write_bytes(b"x")
+            scenes = [{"scene_number": 1, "narration": "a", "image_prompt": "a"}]
+            with patch.object(ep, "CONFIG", self._cfg(td, imgdir)), \
+                 patch.object(ep, "ROOT", Path(td)), \
+                 patch.object(ep, "log", lambda m, i=0: None), \
+                 patch.object(qe, "_ep_get", return_value=ep), \
+                 patch.object(qe, "_audio_metrics",
+                              return_value={"duration": 2.0, "peak_db": -80.0}):
+                entry = qe.rate_episode(900, scenes, [None], [wav])
+            self.assertEqual(entry["scenes"][0]["audio_score"], 0.0)
+
+    def test_evolve_signals_exclude_zero_coverage_entries(self):
+        hist = [{"avg_sharpness": 0, "avg_brightness": 0, "image_coverage": 0,
+                 "clip_rate": 100, "score": 10, "scenes": []},
+                {"avg_sharpness": 90, "avg_brightness": 70, "image_coverage": 1,
+                 "clip_rate": 100, "score": 90, "scenes": []}]
+        sig = qe._evolve_signals(hist)
+        self.assertEqual(sig["avg_sharp"], 90.0)
+        self.assertEqual(sig["avg_bright"], 70.0)
+
+
 class AudioMetricsTests(unittest.TestCase):
     def test_audio_metrics_fail_soft_to_neutral_peak(self):
         """ffmpeg pointing nowhere must yield the neutral -10.0 dB peak
@@ -121,6 +181,19 @@ class AudioMetricsTests(unittest.TestCase):
         self.assertEqual(again["peak_db"], -10.0)
         warns = [m for m in logs if "[WARN] audio metrics failed" in m]
         self.assertEqual(len(warns), 1, f"expected one warn-once, got {logs}")
+
+    def test_silent_wav_minus_inf_maps_to_minus80_not_neutral(self):
+        from unittest.mock import Mock
+        with patch.object(ep, "CONFIG", {"ffmpeg": "ffmpeg"}), \
+             patch.object(ep, "log", lambda m, i=0: None), \
+             patch.object(ep, "audio_duration", return_value=2.0), \
+             patch.object(qe, "_ep_get", return_value=ep), \
+             patch.object(qe.subprocess, "run",
+                          return_value=Mock(stderr="max_volume: -inf dB")), \
+             patch.object(qe, "_AUDIO_METRICS_WARNED", False):
+            got = qe._audio_metrics("silent.wav")
+        self.assertEqual(got["peak_db"], -80.0)
+        self.assertEqual(got["duration"], 2.0)
 
 
 class EvolveGuardTests(unittest.TestCase):
@@ -170,6 +243,34 @@ class EvolveGuardTests(unittest.TestCase):
         self.assertEqual(tune["auto_tune"]["image_steps"], 35,
                          "the step-down did not apply — the test input does "
                          "not reach apply(), so it proves nothing")
+
+    def test_no_clips_proposal_when_clip_rate_below_100(self):
+        """clip_rate is structurally 100 at rating time, so the dead
+        "clips" proposal arm was removed (field kept for compat)."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "quality_log.json").write_text(json.dumps([{
+                "chapter": 900, "timestamp": "x", "score": 50,
+                "avg_image": 50, "avg_audio": 50, "clip_rate": 50,
+                "vlm_score": None, "avg_sharpness": 50,
+                "avg_brightness": 50, "scenes": []}]), encoding="utf-8")
+            (root / "tuning_ledger.json").write_text("[]", encoding="utf-8")
+            cfgfile = root / "config.json"
+            cfgfile.write_text(json.dumps(
+                {"auto_tune": {"image_steps": 25}}), encoding="utf-8")
+            cfg = json.loads(cfgfile.read_text(encoding="utf-8"))
+            props = []
+            with patch.object(ep, "ROOT", root), \
+                 patch.object(ep, "CONFIG_FILE", cfgfile), \
+                 patch.object(ep, "CONFIG", cfg), \
+                 patch.object(ep, "AUTO_ALLOWLIST", ()), \
+                 patch.object(qe, "_log", lambda *a, **k: None), \
+                 patch.object(qe, "_propose",
+                              lambda key, detail: props.append(key)):
+                qe.evolve_quality()
+            self.assertNotIn("clips", props)
 
     def test_guard_rejects_non_allowlisted_param(self):
         """Emptying the allowlist must make the SAME input raise, proving the
