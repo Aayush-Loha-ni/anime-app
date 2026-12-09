@@ -1,0 +1,575 @@
+"""Clone-a-YouTube-video template backend.
+
+Analyzes a video link into a reusable template (pacing + style + suggested
+render settings) via yt-dlp captions/metadata and, optionally, ffmpeg
+frames. No video generation happens here.
+
+Errors: ValueError for a bad URL or missing captions, RuntimeError when
+yt-dlp is missing/fails. Frame description is best-effort and never fails
+an analysis. Host wiring (routes) lives elsewhere; this is the pure-ish
+core with an injectable subprocess runner for tests.
+"""
+import html
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+__all__ = [
+    "validate_youtube_url", "parse_vtt", "segment_scenes", "build_template",
+    "analyze", "save_template", "load_template", "list_templates", "slugify",
+]
+
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
+          "music.youtube.com", "youtu.be", "www.youtu.be"}
+# Style keyword map, priority order for tie-breaks (earlier wins).
+# "dark fantasy" is gothic-phrase: it also hits noir's "dark", so gothic
+# is listed first (and usually scores higher via the extra "gothic" hit).
+_STYLE_KEYWORDS = [
+    ("gothic", ("dark fantasy", "gothic")),
+    ("noir", ("noir", "dark", "night")),
+    ("chibi", ("cute", "kawaii", "chibi")),
+    ("retro-cel", ("retro", "90s", "90's")),
+    ("soft", ("watercolor", "soft")),
+    ("painterly", ("painterly", "paint")),
+]
+_TS_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?$")
+_TAG_RE = re.compile(r"<[^>]+>")
+_TS_IN_TEXT_RE = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?[.,]\d{1,3}\b")
+
+
+def slugify(title):
+    slug = re.sub(r"[^a-z0-9]+", "-", str(title or "").lower()).strip("-")
+    return slug or "untitled"
+
+
+def validate_youtube_url(url):
+    """Return normalized https://www.youtube.com/watch?v=<id> or raise ValueError."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("invalid YouTube URL: a URL is required")
+    raw = url.strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif "://" not in raw:
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"invalid YouTube URL: unsupported scheme in {url!r}")
+    host = (parsed.hostname or "").lower()
+    if host not in _HOSTS:
+        raise ValueError(
+            f"invalid YouTube URL: unsupported host {host!r}; "
+            "expected youtube.com, music.youtube.com, or youtu.be")
+    segments = [s for s in parsed.path.split("/") if s]
+    video_id = ""
+    if host in ("youtu.be", "www.youtu.be"):
+        video_id = segments[0] if segments else ""
+    elif parsed.path.rstrip("/") == "/watch":
+        video_id = parse_qs(parsed.query).get("v", [""])[0]
+    elif len(segments) >= 2 and segments[0] in ("shorts", "live"):
+        video_id = segments[1]
+    if not _VIDEO_ID_RE.match(video_id or ""):
+        raise ValueError(
+            f"invalid YouTube URL: missing or invalid video id in {url!r}")
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _parse_ts(token):
+    m = _TS_RE.match(token.strip())
+    if not m:
+        return None
+    hours, minutes, seconds, frac = m.groups()
+    ms = int((frac or "0").ljust(3, "0")[:3])
+    total = ((int(hours or 0) * 3600) + (int(minutes) * 60)
+             + int(seconds) + ms / 1000.0)
+    return round(total, 3)
+
+
+def _clean_vtt_line(line):
+    line = _TAG_RE.sub(" ", line)
+    line = html.unescape(line)
+    line = _TS_IN_TEXT_RE.sub(" ", line)
+    return re.sub(r"\s+", " ", line).strip()
+
+
+def parse_vtt(text):
+    """Parse WebVTT into [{start,end,text}] (seconds, 3dp).
+
+    Strips tags/inline timestamps, drops empty cues and rolling auto-caption
+    duplicates (identical consecutive cues, shorter repeats, a cue extending
+    the previous one keeps only the new suffix, and a leading line repeated
+    from the previous cue). Consecutive cues with gap <0.4s merge into one.
+    """
+    raw_cues = []
+    times = None
+    lines = []
+
+    def flush():
+        nonlocal times, lines
+        if times is not None:
+            raw_cues.append((times[0], times[1], lines))
+        times, lines = None, []
+
+    for line in str(text or "").lstrip("\ufeff").splitlines():
+        stripped = line.strip()
+        if "-->" in stripped:
+            start_s, _, end_s = stripped.partition("-->")
+            end_tok = end_s.strip().split()[0] if end_s.strip() else ""
+            start, end = _parse_ts(start_s), _parse_ts(end_tok)
+            if start is None or end is None:
+                continue
+            flush()
+            times = (start, end)
+        elif not stripped:
+            flush()
+        elif times is not None:
+            lines.append(stripped)
+    flush()
+
+    kept = []
+    prev_raw_text, prev_raw_lines = "", []
+    for start, end, cue_lines in raw_cues:
+        cleaned = [c for c in (_clean_vtt_line(ln) for ln in cue_lines) if c]
+        deduped = []
+        for ln in cleaned:
+            if not deduped or deduped[-1] != ln:
+                deduped.append(ln)
+        while deduped and prev_raw_lines and deduped[0] == prev_raw_lines[-1]:
+            deduped.pop(0)
+        raw_text = " ".join(deduped).strip()
+        if not raw_text or raw_text == prev_raw_text:
+            continue
+        if prev_raw_text and prev_raw_text.startswith(raw_text + " "):
+            continue
+        if prev_raw_text and raw_text.startswith(prev_raw_text + " "):
+            effective = raw_text[len(prev_raw_text) + 1:].strip()
+        else:
+            effective = raw_text
+        if not effective:
+            continue
+        kept.append({"start": start, "end": end, "text": effective})
+        prev_raw_text, prev_raw_lines = raw_text, deduped
+
+    merged = []
+    for cue in kept:
+        if merged and cue["start"] - merged[-1]["end"] < 0.4:
+            merged[-1]["end"] = max(merged[-1]["end"], cue["end"])
+            merged[-1]["text"] = (merged[-1]["text"] + " " + cue["text"]).strip()
+        else:
+            merged.append(dict(cue))
+    return merged
+
+
+def segment_scenes(cues):
+    """Group cues into scenes [{start,end,text}].
+
+    Break BEFORE a cue when any rule fires (checked against the scene so
+    far and the previous cue):
+      - gap >= 1.2s, or
+      - scene length so far >= 6.0s, or
+      - previous cue text ends with . ! ? and gap >= 0.6s.
+    """
+    scenes, cur = [], None
+    prev_end, prev_text = None, ""
+    for cue in cues or []:
+        start = float(cue.get("start") or 0.0)
+        end = float(cue.get("end") or start)
+        text = str(cue.get("text") or "").strip()
+        if cur is not None:
+            gap = start - prev_end
+            terminal = prev_text.rstrip("\"'”’")[-1:] in (".", "!", "?")
+            if gap >= 1.2 or (prev_end - cur["start"]) >= 6.0 or (terminal and gap >= 0.6):
+                scenes.append(cur)
+                cur = None
+        if cur is None:
+            cur = {"start": start, "end": end, "text": text}
+        else:
+            cur["end"] = max(cur["end"], end)
+            cur["text"] = (cur["text"] + " " + text).strip()
+        prev_end, prev_text = end, text
+    if cur is not None:
+        scenes.append(cur)
+    return scenes
+
+
+def _frame_parts(frames):
+    colors, descriptions = [], []
+    for frame in frames or []:
+        color, desc = None, ""
+        if isinstance(frame, dict):
+            color = frame.get("avg_color") or frame.get("color") or frame.get("rgb")
+            desc = frame.get("description") or frame.get("desc") or frame.get("text") or ""
+        elif isinstance(frame, (list, tuple)) and len(frame) >= 3 and all(
+                isinstance(x, (int, float)) for x in frame[:3]):
+            color = frame
+        elif isinstance(frame, str):
+            desc = frame
+        if color:
+            try:
+                colors.append([int(round(float(c))) for c in list(color)[:3]])
+            except (TypeError, ValueError):
+                pass
+        if desc and str(desc).strip():
+            descriptions.append(str(desc).strip())
+    return colors, descriptions
+
+
+def build_template(meta, scenes, frames=None):
+    """Build the exact template dict from meta + scenes (+ optional frames).
+
+    frames: iterable of [r,g,b] or {"avg_color":[r,g,b],"description":str}.
+    Settings heuristic (deterministic): beat_min_sec =
+    clamp(avg_scene_sec*0.5, 1.0, 8.0) rounded 1dp; animation_style by
+    keyword hits in title+hook+sample_descriptions using _STYLE_KEYWORDS
+    (dark/night/noir->noir, cute/kawaii->chibi, retro/90s->retro-cel,
+    watercolor/soft->soft, gothic/dark fantasy->gothic,
+    paint/painterly->painterly, else cinematic); caption_outline by
+    avg_color luminance (0.2126R+0.7152G+0.0722B): <64->8, <128->6,
+    <192->4, else 2; 5 when no frames/colors.
+    """
+    meta = meta if isinstance(meta, dict) else {}
+    norm_scenes = []
+    for s in scenes or []:
+        if not isinstance(s, dict):
+            continue
+        start = float(s.get("start") or 0.0)
+        norm_scenes.append({"start": start,
+                            "end": float(s.get("end") or start),
+                            "text": str(s.get("text") or "")})
+    title = str(meta.get("title") or "Untitled")
+    hook = norm_scenes[0]["text"][:120] if norm_scenes else ""
+    total_scene_sec = sum(max(0.0, s["end"] - s["start"]) for s in norm_scenes)
+    avg_scene_sec = total_scene_sec / len(norm_scenes) if norm_scenes else 0.0
+    raw_duration = meta.get("duration_s", meta.get("duration"))
+    try:
+        duration_s = float(raw_duration) if raw_duration else 0.0
+    except (TypeError, ValueError):
+        duration_s = 0.0
+    if duration_s <= 0:
+        duration_s = max((s["end"] for s in norm_scenes), default=0.0)
+    words = sum(len(s["text"].split()) for s in norm_scenes)
+    words_per_sec = words / duration_s if duration_s > 0 else 0.0
+
+    colors, descriptions = _frame_parts(frames)
+    if not descriptions:
+        meta_descs = meta.get("sample_descriptions")
+        if isinstance(meta_descs, list):
+            descriptions = [str(d) for d in meta_descs if str(d).strip()]
+    avg_color = None
+    if colors:
+        avg_color = [max(0, min(255, int(round(sum(c[i] for c in colors) / len(colors)))))
+                     for i in range(3)]
+
+    haystack = " ".join([title, hook] + descriptions).lower()
+    animation_style, best = "cinematic", 0
+    for style, keywords in _STYLE_KEYWORDS:
+        score = sum(haystack.count(kw) for kw in keywords)
+        if score > best:
+            animation_style, best = style, score
+    if avg_color is None:
+        caption_outline = 5
+    else:
+        luminance = 0.2126 * avg_color[0] + 0.7152 * avg_color[1] + 0.0722 * avg_color[2]
+        caption_outline = 8 if luminance < 64 else 6 if luminance < 128 else 4 if luminance < 192 else 2
+
+    duration_out = int(duration_s) if float(duration_s).is_integer() else round(duration_s, 3)
+    name = slugify(title)[:40].rstrip("-") or "untitled"
+    return {
+        "name": name,
+        "source": {
+            "title": title,
+            "url": str(meta.get("url") or meta.get("webpage_url") or ""),
+            "author": str(meta.get("author") or meta.get("uploader")
+                          or meta.get("channel") or ""),
+            "duration_s": duration_out,
+        },
+        "pacing": {
+            "scenes": len(norm_scenes),
+            "avg_scene_sec": round(avg_scene_sec, 2),
+            "words_per_sec": round(words_per_sec, 3),
+            "hook": hook,
+        },
+        "style": {
+            "avg_color": avg_color,
+            "sample_descriptions": descriptions,
+        },
+        "settings": {
+            "beat_min_sec": round(max(1.0, min(8.0, avg_scene_sec * 0.5)), 1),
+            "animation_style": animation_style,
+            "caption_outline": caption_outline,
+        },
+    }
+
+
+def _default_runner(cmd, **kwargs):
+    kwargs.setdefault("capture_output", True)
+    kwargs.setdefault("text", True)
+    return subprocess.run(cmd, **kwargs)
+
+
+def _stderr_tail(result, limit=500):
+    text = (getattr(result, "stderr", "") or "") or (getattr(result, "stdout", "") or "")
+    return str(text).strip()[-limit:]
+
+
+def _run_or_raise(runner, cmd, step):
+    try:
+        result = runner(cmd, capture_output=True, text=True)
+    except FileNotFoundError as e:
+        raise RuntimeError(f"yt-dlp failed during {step}: yt-dlp not found ({e})") from e
+    except OSError as e:
+        raise RuntimeError(f"yt-dlp failed during {step}: {e}") from e
+    if getattr(result, "returncode", 1) != 0:
+        raise RuntimeError(
+            f"yt-dlp failed during {step} (exit {result.returncode}): "
+            f"{_stderr_tail(result)}")
+    return result
+
+
+def _run_best_effort(runner, cmd):
+    try:
+        result = runner(cmd, capture_output=True, text=True)
+    except Exception:  # noqa: BLE001 - frames are optional by design
+        return None
+    return result if getattr(result, "returncode", 1) == 0 else None
+
+
+def _desc_text(out):
+    if out is None:
+        return ""
+    if isinstance(out, dict):
+        parts = []
+        if out.get("grade"):
+            parts.append(f"grade {out['grade']}")
+        issues = out.get("issues") or []
+        if isinstance(issues, (list, tuple)) and issues:
+            parts.append("; ".join(str(i) for i in issues))
+        return "; ".join(parts)
+    if isinstance(out, (list, tuple)):
+        return " ".join(str(x) for x in out).strip()
+    return str(out).strip()
+
+
+def _describe_frames(paths):
+    """Best-effort per-frame descriptions; [""]*len(paths) on any failure.
+
+    Producer grep: episode_producer has no _vlm_describe_image; it has
+    vlm_grade_image(img_path, context) -> dict|None, and
+    pipeline.captioner.describe_image(image) -> str. Try the requested
+    producer names first, then captioner, then vlm_grade_image.
+    """
+    results = [""] * len(paths)
+    if not paths:
+        return results
+    ep = None
+    try:
+        import episode_producer as ep  # lazy: heavy producer import
+    except Exception:  # noqa: BLE001 - description is optional
+        ep = None
+    fn = None
+    if ep is not None:
+        for attr in ("_vlm_describe_image", "describe_image", "_describe_image"):
+            cand = getattr(ep, attr, None)
+            if callable(cand):
+                fn = cand
+                break
+    if fn is not None:
+        for i, path in enumerate(paths):
+            try:
+                results[i] = _desc_text(fn(str(path)))
+            except Exception:  # noqa: BLE001
+                results[i] = ""
+        return results
+    try:
+        from pipeline.captioner import describe_image as cap_fn
+    except Exception:  # noqa: BLE001
+        cap_fn = None
+    if callable(cap_fn):
+        for i, path in enumerate(paths):
+            try:
+                results[i] = _desc_text(cap_fn(str(path)))
+            except Exception:  # noqa: BLE001
+                results[i] = ""
+        return results
+    grade_fn = getattr(ep, "vlm_grade_image", None) if ep is not None else None
+    if callable(grade_fn):
+        for i, path in enumerate(paths):
+            try:
+                results[i] = _desc_text(
+                    grade_fn(str(path), "scene frame: describe this image briefly"))
+            except Exception:  # noqa: BLE001
+                results[i] = ""
+    return results
+
+
+def _frame_avg_color(path):
+    try:
+        from PIL import Image  # lazy: optional dependency
+    except ImportError:
+        return None
+    try:
+        with Image.open(path) as img:
+            px = img.convert("RGB").resize((1, 1)).getpixel((0, 0))
+        return [int(round(float(c))) for c in px[:3]]
+    except Exception:  # noqa: BLE001 - corrupt frame shouldn't fail analyze
+        return None
+
+
+def analyze(url, include_frames=False, runner=None, workdir=None):
+    """Analyze a YouTube URL into a template dict (see build_template)."""
+    normalized = validate_youtube_url(url)
+    runner = runner or _default_runner
+    own_tmp = workdir is None
+    tmp = Path(tempfile.mkdtemp(prefix="clone_")) if own_tmp else Path(workdir)
+    if not own_tmp:
+        tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        meta_res = _run_or_raise(
+            runner,
+            ["yt-dlp", "--dump-json", "--no-playlist", "--no-warnings", normalized],
+            "metadata")
+        try:
+            raw_meta = json.loads(getattr(meta_res, "stdout", "") or "")
+        except (TypeError, ValueError) as e:
+            raise RuntimeError(
+                f"yt-dlp failed during metadata: invalid --dump-json output: {e}") from e
+        if not isinstance(raw_meta, dict):
+            raise RuntimeError("yt-dlp failed during metadata: expected a JSON object")
+
+        _run_or_raise(
+            runner,
+            ["yt-dlp", "--skip-download", "--write-auto-subs", "--write-subs",
+             "--sub-format", "vtt/best", "--sub-langs", "en.*",
+             "-o", str(tmp / "%(id)s.%(ext)s"), normalized],
+            "captions")
+        # Prefer an en-named track for this video id; yt-dlp was asked for
+        # en.* only, so any other .vtt it produced is still an en track.
+        video_id = normalized.rsplit("v=", 1)[-1]
+        all_vtts = sorted(tmp.glob("*.vtt"))
+        en_vtts = [p for p in all_vtts
+                   if ".en." in p.name.lower() or ".en-" in p.name.lower()
+                   or p.name.lower().startswith("en.")]
+        candidates = en_vtts or all_vtts
+        preferred = [p for p in candidates if p.name.startswith(video_id)]
+        if not candidates:
+            raise ValueError(f"no captions found for {normalized}")
+        cues = parse_vtt((preferred or candidates)[0].read_text(
+            encoding="utf-8-sig", errors="replace"))
+        if not cues:
+            raise ValueError(f"no captions found for {normalized} (empty subtitle track)")
+        scenes = segment_scenes(cues)
+
+        meta = {
+            "title": str(raw_meta.get("title") or "Untitled"),
+            "url": normalized,
+            "author": str(raw_meta.get("author") or raw_meta.get("uploader")
+                          or raw_meta.get("channel") or ""),
+            "duration_s": raw_meta.get("duration") or 0,
+        }
+
+        frame_infos = None
+        if include_frames:
+            frame_infos = []  # best effort: any failure still returns a template
+            vid = tmp / "vid.mp4"
+            dl = _run_best_effort(
+                runner,
+                ["yt-dlp", "-f", "bv*[height<=480]+ba/b[height<=480]",
+                 "--merge-output-format", "mp4", "-o", str(vid), normalized])
+            if dl is not None and vid.is_file():
+                if len(scenes) <= 12:
+                    picked = list(range(len(scenes)))
+                else:
+                    picked = sorted({round(i * (len(scenes) - 1) / 11) for i in range(12)})
+                frame_paths = []
+                for idx in picked:
+                    fp = tmp / f"frame_{idx:03d}.jpg"
+                    mid = (scenes[idx]["start"] + scenes[idx]["end"]) / 2
+                    res = _run_best_effort(
+                        runner,
+                        ["ffmpeg", "-y", "-ss", f"{mid:.3f}", "-i", str(vid),
+                         "-frames:v", "1", str(fp)])
+                    if res is not None and fp.is_file():
+                        frame_paths.append(fp)
+                descriptions = _describe_frames(frame_paths)
+                for fp, desc in zip(frame_paths, descriptions):
+                    info = {}
+                    color = _frame_avg_color(fp)
+                    if color is not None:
+                        info["avg_color"] = color
+                    if desc:
+                        info["description"] = desc
+                    frame_infos.append(info)
+        return build_template(meta, scenes, frames=frame_infos)
+    finally:
+        if own_tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _safe_template_name(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("template name is required")
+    cleaned = name.strip()
+    if (cleaned in (".", "..") or ".." in cleaned or "/" in cleaned
+            or "\\" in cleaned or "\x00" in cleaned
+            or Path(cleaned).name != cleaned):
+        raise ValueError(f"invalid template name: {name!r}")
+    return cleaned
+
+
+def save_template(root, template):
+    """Write <root>/templates/<name>.json atomically; return {name,path}."""
+    if not isinstance(template, dict) or not template.get("name") or "settings" not in template:
+        raise ValueError("template must be a dict with name and settings")
+    name = _safe_template_name(template["name"])
+    dest_dir = Path(root) / "templates"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / f"{name}.json"
+    tmp_file = dest_dir / f".{name}.json.tmp"
+    try:
+        tmp_file.write_text(json.dumps(template, indent=2, ensure_ascii=False) + "\n",
+                            encoding="utf-8")
+        tmp_file.replace(dest)
+    except OSError:
+        try:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return {"name": name, "path": f"templates/{name}.json"}
+
+
+def load_template(root, name):
+    cleaned = _safe_template_name(name)
+    path = Path(root) / "templates" / f"{cleaned}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"template not found: {cleaned}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise ValueError(f"invalid template json for {cleaned!r}: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid template for {cleaned!r}: expected a JSON object")
+    return data
+
+
+def list_templates(root):
+    dest_dir = Path(root) / "templates"
+    if not dest_dir.is_dir():
+        return []
+    out = []
+    for path in sorted(dest_dir.glob("*.json"), key=lambda p: p.name):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = str(data.get("name") or path.stem)
+        source = data.get("source") if isinstance(data.get("source"), dict) else {}
+        title = str(source.get("title") or data.get("title") or name)
+        out.append({"name": name, "title": title, "path": f"templates/{path.name}"})
+    return out

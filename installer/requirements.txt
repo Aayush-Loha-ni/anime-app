@@ -33,3 +33,6 @@ opencv-python-headless>=4.8,<6
 safetensors>=0.4,<1
 psutil>=5.9,<8
 python-dotenv>=1.0,<2
+# Clone-a-video feature (anime_app/clone.py): date-versioned upstream
+# (2026.12.6 latest when capped; 2026.8.19 verified on the dev machine).
+yt-dlp>=2024.10,<2027
