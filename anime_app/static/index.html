@@ -102,6 +102,52 @@
   .render-card { position:sticky; top:76px; }
   .view-narrow { max-width:1180px; margin:0 auto; }
   .connect-grid { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(300px,1fr); gap:var(--sp-4); align-items:start; max-width:1180px; margin:0 auto; }
+  /* Projects tab: novel project cards, folder tiles, typed file rows. */
+  .proj-card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:22px 24px; margin:0 0 var(--sp-4); }
+  .proj-head { display:flex; align-items:center; gap:var(--sp-4); flex-wrap:wrap; }
+  .proj-icon { width:48px; height:48px; flex:none; border-radius:12px; display:grid; place-items:center;
+    background:var(--acc-wash); color:var(--acc-hi); }
+  .proj-icon svg { width:24px; height:24px; }
+  .proj-meta { flex:1; min-width:200px; }
+  .proj-title { font-size:17px; font-weight:650; letter-spacing:-.015em; margin:0; line-height:1.25; }
+  .proj-path { color:var(--muted); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .proj-stats { display:flex; gap:var(--sp-5); margin-left:auto; }
+  .proj-stat { text-align:right; }
+  .proj-stat-num { display:block; font-size:16px; font-weight:650; line-height:1.2; font-variant-numeric:tabular-nums; }
+  .proj-stat-label { display:block; font-size:11px; color:var(--faint); text-transform:uppercase; letter-spacing:.06em; }
+  .proj-chips { display:flex; gap:var(--sp-2); flex-wrap:wrap; align-items:center; margin-top:var(--sp-3); }
+  .proj-chip { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:550; color:var(--dim);
+    background:var(--panel2); border:1px solid var(--line); border-radius:999px; padding:3px 10px; }
+  .proj-chip svg { width:13px; height:13px; color:var(--acc-hi); flex:none; }
+  .proj-chip a { color:inherit; text-decoration:none; }
+  .proj-chip a:hover { color:var(--txt); text-decoration:underline; }
+  .proj-section-label { font-size:11px; font-weight:650; color:var(--faint); text-transform:uppercase; letter-spacing:.08em; margin:var(--sp-5) 0 var(--sp-2); }
+  .proj-dirs { display:grid; grid-template-columns:repeat(auto-fill,minmax(158px,1fr)); gap:var(--sp-2); }
+  .proj-dir { display:flex; flex-direction:column; gap:2px; align-items:flex-start; text-align:left; cursor:pointer;
+    background:var(--inset); border:1px solid var(--line); border-radius:10px; padding:12px 14px; font-family:inherit;
+    transition:border-color .12s ease, transform .12s ease, background .12s ease; }
+  .proj-dir:hover { border-color:var(--line2); transform:translateY(-1px); }
+  .proj-dir:focus-visible, .proj-file:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  .proj-dir.active { border-color:var(--acc); background:var(--acc-wash); }
+  .proj-dir svg { width:18px; height:18px; color:var(--acc-hi); margin-bottom:4px; }
+  .proj-dir-name { font-size:13.5px; font-weight:600; color:var(--txt); }
+  .proj-dir-sub { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  .proj-dir.empty { opacity:.55; }
+  .proj-files { margin-top:var(--sp-4); }
+  .proj-files:empty { margin-top:0; }
+  .proj-files-head { display:flex; align-items:baseline; gap:var(--sp-3); padding-bottom:var(--sp-2); border-bottom:1px solid var(--line); }
+  .proj-files-title { font-size:13px; font-weight:650; }
+  .proj-files-count { font-size:12px; color:var(--muted); }
+  .proj-file { display:flex; align-items:center; gap:10px; padding:7px 8px; border-radius:8px; text-decoration:none; color:var(--dim); }
+  .proj-file:hover { background:var(--panel2); color:var(--txt); }
+  .proj-file svg { width:16px; height:16px; flex:none; }
+  .proj-file .fi-img { color:var(--acc2); } .proj-file .fi-vid { color:var(--acc-hi); }
+  .proj-file .fi-aud { color:var(--ok); } .proj-file .fi-txt { color:var(--muted); }
+  .proj-file-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:inherit; }
+  .proj-file-size { font-size:12px; color:var(--faint); font-variant-numeric:tabular-nums; flex:none; }
+  .proj-more { margin-top:var(--sp-3); }
+  .proj-empty { text-align:center; padding:var(--sp-7) var(--sp-4); color:var(--muted); border:1px dashed var(--line2); border-radius:14px; }
+  @media (max-width:640px) { .proj-card { padding:18px; } .proj-stats { margin-left:0; } .proj-stat { text-align:left; } }
   @media (min-width:1700px) { main { max-width:1440px; margin:0 auto; } }
   @media (max-width: 900px) {
     .app { flex-direction:column; }
@@ -598,7 +644,11 @@
   </div></section>
   <section class="view" data-view="projects" tabindex="-1"><div class="view-narrow">
     <section class="panel" id="panel-projects">
-      <h2>Projects</h2>
+      <div class="row" style="align-items:center">
+        <h2 style="margin:0">Projects</h2>
+        <span style="flex:1"></span>
+        <button type="button" class="small" onclick="loadProjects()">Refresh</button>
+      </div>
       <p class="hint">Each novel is a project whose folder lives under <code>novels/</code>. Pick a subfolder to browse the files inside it; click a file to open it.</p>
       <div id="projects-list"><p class="dim">Loading…</p></div>
     </section>
@@ -1289,27 +1339,61 @@ function fmtBytes(n) {
 // Projects tab: novels (from /api/novels' source of truth) mapped to their
 // folders under novels/, then subfolders, then files. All paths come from
 // the server, which confines them to the novel's own folder.
+const PROJ_FOLDER_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+function projFileIcon(path) {
+  const ext = (String(path).split(".").pop() || "").toLowerCase();
+  const doc = '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>';
+  const wrap = (cls, inner) => `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">${inner}</svg>`;
+  if (["png", "jpg", "jpeg", "webp", "gif", "bmp", "avif"].includes(ext))
+    return wrap("fi-img", '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m4 18 5-5 3 3 4-4 4 4"/>');
+  if (["mp4", "mov", "webm", "mkv"].includes(ext))
+    return wrap("fi-vid", '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9.5 5 2.5-5 2.5z"/>');
+  if (["wav", "mp3", "flac", "ogg", "m4a"].includes(ext))
+    return wrap("fi-aud", '<path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>');
+  return wrap("fi-txt", doc);
+}
 async function loadProjects() {
   const box = $("projects-list");
   if (!box) return;
   try {
     const projects = await (await api("/api/projects")).json();
-    if (!projects.length) { box.innerHTML = '<p class="dim">No novels yet — import a chapter in Create to start one.</p>'; return; }
-    box.innerHTML = projects.map(p => `
-      <div class="panel" style="margin:12px 0">
-        <div class="row" style="align-items:center">
-          <strong>${esc(p.title)}</strong>
-          <span class="dim">novels/${esc(p.folder)}/</span>
-          ${p.style ? `<span class="dim">· ${esc(p.style)}</span>` : ""}
-          <span class="dim">· ${p.chapters} chapter${p.chapters === 1 ? "" : "s"}</span>
-          ${p.legacy ? '<span class="dim">· legacy</span>' : ""}
+    if (!projects.length) {
+      box.innerHTML = '<div class="proj-empty">No novels yet — import a chapter in Create to start your first project.</div>';
+      return;
+    }
+    const styleLabel = k => (ANIM_STYLES.find(s => s.k === k) || {}).label || k;
+    box.innerHTML = projects.map(p => {
+      const dirs = p.dirs || [];
+      const totalFiles = dirs.reduce((a, d) => a + d.files, 0) + (p.root_files || []).length;
+      const totalSize = dirs.reduce((a, d) => a + d.size_bytes, 0);
+      const chips = [
+        p.style ? `<span class="proj-chip">${esc(styleLabel(p.style))}</span>` : "",
+        `<span class="proj-chip">${p.chapters} chapter${p.chapters === 1 ? "" : "s"}</span>`,
+        p.legacy ? '<span class="proj-chip">Legacy novel</span>' : "",
+        ...(p.root_files || []).map(f => `<span class="proj-chip">${projFileIcon(f)}<a target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(p.id)}/file?path=${encodeURIComponent(f)}">${esc(f)}</a></span>`),
+      ].join("");
+      return `
+      <article class="proj-card">
+        <header class="proj-head">
+          <div class="proj-icon">${PROJ_FOLDER_SVG}</div>
+          <div class="proj-meta">
+            <h3 class="proj-title">${esc(p.title)}</h3>
+            <div class="proj-path mono">novels/${esc(p.folder)}/</div>
+          </div>
+          <div class="proj-stats">
+            <div class="proj-stat"><span class="proj-stat-num">${totalFiles.toLocaleString()}</span><span class="proj-stat-label">Files</span></div>
+            <div class="proj-stat"><span class="proj-stat-num">${dirs.length}</span><span class="proj-stat-label">Folders</span></div>
+            <div class="proj-stat"><span class="proj-stat-num">${fmtBytes(totalSize)}</span><span class="proj-stat-label">On disk</span></div>
+          </div>
+        </header>
+        ${chips ? `<div class="proj-chips">${chips}</div>` : ""}
+        <div class="proj-section-label">Folders</div>
+        <div class="proj-dirs">
+          ${dirs.map(d => `<button type="button" class="proj-dir${d.files ? "" : " empty"}" data-proj="${esc(p.id)}" data-dir="${esc(d.name)}">${PROJ_FOLDER_SVG}<span class="proj-dir-name">${esc(d.name)}</span><span class="proj-dir-sub">${d.files.toLocaleString()} file${d.files === 1 ? "" : "s"} · ${fmtBytes(d.size_bytes)}</span></button>`).join("") || '<span class="dim">No subfolders yet</span>'}
         </div>
-        ${p.root_files && p.root_files.length ? `<div class="row" style="margin-top:6px">${p.root_files.map(f => `<a class="dim" target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(p.id)}/file?path=${encodeURIComponent(f)}">${esc(f)}</a>`).join("")}</div>` : ""}
-        <div class="row" style="margin-top:8px;flex-wrap:wrap">
-          ${(p.dirs || []).map(d => `<button type="button" class="small" data-proj="${esc(p.id)}" data-dir="${esc(d.name)}">${esc(d.name)} <span class="dim">${d.files} files · ${fmtBytes(d.size_bytes)}</span></button>`).join("") || '<span class="dim">No subfolders yet</span>'}
-        </div>
-        <div class="proj-files" id="proj-files-${esc(p.id)}" style="margin-top:8px"></div>
-      </div>`).join("");
+        <div class="proj-files" id="proj-files-${esc(p.id)}"></div>
+      </article>`;
+    }).join("");
     box.querySelectorAll("[data-proj][data-dir]").forEach(btn => {
       btn.onclick = () => loadProjectFiles(btn.dataset.proj, btn.dataset.dir, 0);
     });
@@ -1320,23 +1404,30 @@ async function loadProjects() {
 async function loadProjectFiles(novelId, dir, offset) {
   const host = $("proj-files-" + novelId);
   if (!host) return;
+  const card = host.closest(".proj-card");
+  if (!offset && card) {
+    card.querySelectorAll(".proj-dir").forEach(b =>
+      b.classList.toggle("active", b.dataset.dir === dir));
+  }
   const moreBtn = host.querySelector("[data-more]");
   try {
     const qs = new URLSearchParams({ path: dir, offset: String(offset), limit: "200" });
     const data = await (await api(`/api/projects/${encodeURIComponent(novelId)}/files?${qs}`)).json();
     const rows = (data.files || []).map(f => `
-      <div class="row" style="justify-content:space-between;padding:2px 0">
-        <a target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(novelId)}/file?path=${encodeURIComponent(f.path)}">${esc(f.path)}</a>
-        <span class="dim">${fmtBytes(f.size_bytes)}</span>
-      </div>`).join("");
+      <a class="proj-file" target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(novelId)}/file?path=${encodeURIComponent(f.path)}">
+        ${projFileIcon(f.path)}
+        <span class="proj-file-name mono">${esc(f.path)}</span>
+        <span class="proj-file-size">${fmtBytes(f.size_bytes)}</span>
+      </a>`).join("");
     const shown = offset + (data.files || []).length;
     const more = shown < data.total
-      ? `<button type="button" class="small" data-more style="margin-top:6px">Show more (${shown} of ${data.total})</button>` : "";
+      ? `<button type="button" class="small proj-more" data-more>Show more (${shown.toLocaleString()} of ${data.total.toLocaleString()})</button>` : "";
     if (offset && moreBtn) {
       moreBtn.insertAdjacentHTML("beforebegin", rows);
       moreBtn.outerHTML = more;
     } else {
-      host.innerHTML = `<p class="dim" style="margin:0">${esc(dir)}/ — ${data.total} file${data.total === 1 ? "" : "s"}</p>${rows}${more}`;
+      const head = `<div class="proj-files-head"><span class="proj-files-title">${esc(dir)}/</span><span class="proj-files-count">${data.total.toLocaleString()} file${data.total === 1 ? "" : "s"}</span></div>`;
+      host.innerHTML = head + (rows || `<p class="dim" style="margin:10px 0 0">No files in ${esc(dir)}/ yet.</p>`) + more;
     }
     const nb = host.querySelector("[data-more]");
     if (nb) nb.onclick = () => loadProjectFiles(novelId, dir, shown);
