@@ -382,6 +382,15 @@ class SaveLoadListTests(unittest.TestCase):
                  "path": "templates/other-one.json"},
             ])
 
+    def test_none_root_resolves_to_install_root(self):
+        # Regression (live smoke, default uvicorn launch): create_app
+        # root=None reached Path(None) -> TypeError -> 500 on save/list.
+        expect = Path(clone.__file__).resolve().parent.parent
+        self.assertEqual(clone._root(None), expect)
+        self.assertEqual(clone._root(""), expect)
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(clone._root(td), Path(td))
+
     def test_load_missing_template(self):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(FileNotFoundError):

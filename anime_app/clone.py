@@ -520,12 +520,19 @@ def _safe_template_name(name):
     return cleaned
 
 
+def _root(root):
+    """Layout root for templates/. None (the uvicorn default launch passes
+    create_app(root=None)) means this install's root: anime_app's parent.
+    Caught live: Path(None) crashed save/list/load with a 500."""
+    return Path(root) if root else Path(__file__).resolve().parent.parent
+
+
 def save_template(root, template):
     """Write <root>/templates/<name>.json atomically; return {name,path}."""
     if not isinstance(template, dict) or not template.get("name") or "settings" not in template:
         raise ValueError("template must be a dict with name and settings")
     name = _safe_template_name(template["name"])
-    dest_dir = Path(root) / "templates"
+    dest_dir = _root(root) / "templates"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / f"{name}.json"
     tmp_file = dest_dir / f".{name}.json.tmp"
@@ -544,7 +551,7 @@ def save_template(root, template):
 
 def load_template(root, name):
     cleaned = _safe_template_name(name)
-    path = Path(root) / "templates" / f"{cleaned}.json"
+    path = _root(root) / "templates" / f"{cleaned}.json"
     if not path.is_file():
         raise FileNotFoundError(f"template not found: {cleaned}")
     try:
@@ -557,7 +564,7 @@ def load_template(root, name):
 
 
 def list_templates(root):
-    dest_dir = Path(root) / "templates"
+    dest_dir = _root(root) / "templates"
     if not dest_dir.is_dir():
         return []
     out = []
