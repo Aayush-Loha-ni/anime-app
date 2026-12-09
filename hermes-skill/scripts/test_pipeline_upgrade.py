@@ -537,7 +537,9 @@ class AnalyticsLogTests(unittest.TestCase):
 
 class ShippedConfigTests(unittest.TestCase):
     def test_voice_speed_is_one(self):
-        cfg = json.loads((Path(__file__).parent / "config.json").read_text("utf-8"))
+        # Seed defaults live in config.example.json now (config.json is
+        # machine-local/untracked and may legitimately differ).
+        cfg = json.loads((Path(__file__).parent / "config.example.json").read_text("utf-8"))
         self.assertEqual(cfg.get("voice_speed"), 1.0,
                          f"voice_speed should be 1.0, got {cfg.get('voice_speed')}")
 
