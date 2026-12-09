@@ -1,0 +1,157 @@
+{
+  "llm_url": "http://127.0.0.1:8080",
+  "llm_model": "gemma-4-26B-A4B-uncensored-IQ4_XS",
+  "llm_gguf": "C:\\Users\\aayus\\llama-server\\models\\gemma-4-26B-A4B-it-ultra-uncensored-heretic.i1-IQ4_XS.gguf",
+  "llm_temperature": 0.2,
+  "llm_seed": 42,
+  "llm_ctx": 32768,
+  "llm_script_max_tokens": 32768,
+  "llm_script_timeout": 1800,
+  "llm_chapter_chars": 44000,
+  "llm_exe": "C:\\Users\\aayus\\llama-server\\llama-cpp\\llama-server.exe",
+  "llm_vision_enabled": true,
+  "llm_vlm_gguf": "C:\\Users\\aayus\\llama-server\\models\\Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+  "llm_vlm_mmproj": "C:\\Users\\aayus\\llama-server\\models\\mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+  "comfyui_url": "http://localhost:8188",
+  "tts_url": "http://localhost:5003",
+  "tts_model": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+  "subtitles": true,
+  "output_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\videos",
+  "chapters_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\chapters",
+  "images_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\images",
+  "scenes_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\scenes",
+  "characters_file": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\characters\\characters.json",
+  "music_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\music",
+  "sfx_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\novels\\Sinner's World\\sfx",
+  "ffmpeg": "ffmpeg",
+  "width": 1920,
+  "height": 1080,
+  "platform": "youtube",
+  "voice_speed": 1.0,
+  "tts_replacements": {},
+  "music_track": "",
+  "narration_gap": 0.2,
+  "encode_crf": 20,
+  "burn_crf": 18,
+  "still_width": 1344,
+  "still_height": 768,
+  "caption_outline": 5,
+  "caption_safe_margin_v": 320,
+  "kinetic_captions": false,
+  "caption_chunk_words": 3,
+  "music_volume": 0.15,
+  "audio_ducking": true,
+  "lufs_target": -14,
+  "sfx_whoosh": true,
+  "fps": 24,
+  "scene_duration": 5,
+  "image_seed_base": 3000,
+  "video_engine": "h3",
+  "h3_checkpoint": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+  "h3_text_encoder": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+  "h3_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
+  "h3_audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
+  "h3_steps": 4,
+  "h3_frames": 124,
+  "h3_fps": 24,
+  "h3_final_checkpoint": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+  "h3_final_steps": 4,
+  "h3_final_frames": 243,
+  "h3_final_fps": 24,
+  "sheet_anchor_denoise": 0.7,
+  "sheet_anchor_head_frac": 0.06,
+  "sheet_anchor_head_span": 0.3,
+  "qwen_lora_trigger": "ohwx_edvyn",
+  "qwen_lora_trigger_owner": "edvyn_crael",
+  "checkpoint": "qwen_image_2.1_Q6_K.gguf",
+  "qwen_text_encoder": "qwen3vl_8b_int8_convrot.safetensors",
+  "qwen_vae": "qwen_image_2.1_vae_bf16.safetensors",
+  "comfyui_input": "C:\\Users\\aayus\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\input",
+  "comfyui_output": "C:\\Users\\aayus\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Shared\\output",
+  "comfyui_output_fallback": "C:\\Users\\aayus\\AppData\\Local\\Comfy-Desktop\\ComfyUI-Installs\\Sinner's World\\ComfyUI\\output",
+  "auto_tune": {
+    "history": [
+      {
+        "at": "2026-09-04T17:24:10",
+        "changes": [
+          "bright_boost on (dark frames)"
+        ]
+      },
+      {
+        "at": "2026-09-28T17:28:38",
+        "changes": [
+          "bright_boost->True (dark frames 32)"
+        ]
+      },
+      {
+        "at": "2026-09-29T11:22:09",
+        "changes": [
+          "bright_boost reverted to False (avg_bright 32->27)",
+          "face_budget->(3 proposed in ledger; set face_check_max_reframes to apply)"
+        ]
+      },
+      {
+        "at": "2026-09-29T12:25:15",
+        "changes": [
+          "bright_boost->True (dark frames 21)"
+        ]
+      },
+      {
+        "at": "2026-09-29T14:36:20",
+        "changes": [
+          "bright_boost reverted to False (avg_bright 21->15)"
+        ]
+      },
+      {
+        "at": "2026-09-30T19:08:10",
+        "changes": [
+          "face_budget->(3 proposed in ledger; set face_check_max_reframes to apply)"
+        ]
+      }
+    ],
+    "image_steps": 25
+  },
+  "narration_only": true,
+  "image_cfg": 1.0,
+  "voice_speeds": {},
+  "face_check_enabled": true,
+  "face_check_retry_offset": 50000,
+  "face_check_max_reframes": 4,
+  "motion_prompt_extend": false,
+  "lipsync_engine": "echo",
+  "shorts_enabled": false,
+  "vlm_narrative": false,
+  "animation_style": "gothic",
+  "lora_strength": 0.45,
+  "lora_training": {
+    "enabled": true,
+    "python": "C:\\Users\\aayus\\Videos\\Anime Series\\_training\\Scripts\\python.exe",
+    "aitk_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\_training\\ai-toolkit",
+    "config_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\_training\\aitk_configs",
+    "output_dir": "C:\\Users\\aayus\\Videos\\Anime Series\\_training\\output",
+    "model": "C:\\Users\\aayus\\models\\Qwen-Image-2.1\\qwen_image_21_transformer_fused.safetensors",
+    "extras": "C:\\Users\\aayus\\models\\Qwen-Image-2.1",
+    "arch": "qwen_image_2",
+    "steps": 400,
+    "lr": 0.0001,
+    "linear": 16,
+    "linear_alpha": 16,
+    "timeout_s": 14400
+  },
+  "image_sampler": "euler",
+  "image_scheduler": "simple",
+  "h3_turbo_lora": "minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+  "h3_turbo_strength": 1.0,
+  "h3_encoder_device": "default",
+  "h3_sampler": "res_multistep",
+  "h3_scheduler": "simple",
+  "quality": "fast",
+  "publish": {
+    "enabled": false,
+    "platforms": [],
+    "privacy": "private",
+    "instagram": {
+      "video_url": ""
+    }
+  }
+}

@@ -347,16 +347,16 @@ def main():
     # generator the installer uses, so sidecar-only builds keep a
     # working Connect-models wizard instead of the {} fallback.
     root_cfg = repo / "hermes-skill" / "scripts" / "config.json"
+    if not root_cfg.is_file():
+        # Live config is machine-local/untracked; fall back to the seed.
+        root_cfg = repo / "hermes-skill" / "scripts" / "config.example.json"
     if root_cfg.is_file():
         run([sys.executable, str(repo / "hermes-skill" / "stage_pipeline.py"),
              "--template", str(root_cfg),
              str(app_dst / "hermes-skill" / "scripts" / "config.template.json")])
     else:
-        # Fail loud like the installer: a checkout without the tracked
-        # root config.json is broken; silently shipping a template-less
-        # wizard ({} fallback) hides it.
-        raise SystemExit("root config.json missing -- cannot generate "
-                         "config.template.json for the sidecar")
+        raise SystemExit("root config.json/config.example.json missing -- "
+                         "cannot generate config.template.json for the sidecar")
 
     binaries.mkdir(parents=True, exist_ok=True)
     for name in ("anime-server-x86_64-pc-windows-msvc.exe", "anime-server.exe"):

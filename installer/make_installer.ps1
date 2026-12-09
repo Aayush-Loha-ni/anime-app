@@ -20,10 +20,15 @@
 #>
 param(
     [string]$OutDir = "",
-    [string]$Version = "1.0.0",
+    [string]$Version = "",
     [switch]$SetupExe
 )
 $ErrorActionPreference = 'Stop'
+if (-not $Version) {
+    # Default from the app's own stamp so a local build can never
+    # silently ship a stale version (release CI verifies all stamps).
+    $Version = (Select-String -Path (Join-Path $PSScriptRoot '..\anime_app\server.py') -Pattern 'APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+}
 # $Version flows into the iscc /DAppVersion define and (in CI) an artifact
 # name, so it must be a plain dotted version: reject spaces/quotes/path
 # separators instead of letting them break Inno's command-line parsing.
@@ -181,8 +186,10 @@ foreach ($f in 'install.bat', 'run_app.bat', 'run_app_desktop.bat', 'requirement
 # --template; tokenization/secret-stripping verified dict-equal to the
 # old PowerShell block). Python presence is already enforced by the
 # staging step above.
+$cfgSrc = Join-Path $Root 'hermes-skill\scripts\config.json'
+if (-not (Test-Path $cfgSrc)) { $cfgSrc = Join-Path $Root 'hermes-skill\scripts\config.example.json' }
 & python (Join-Path $Root 'hermes-skill\stage_pipeline.py') --template `
-    (Join-Path $Root 'hermes-skill\scripts\config.json') `
+    $cfgSrc `
     (Join-Path $Staging 'anime_app\hermes-skill\scripts\config.template.json')
 if ($LASTEXITCODE -ne 0) { throw "stage_pipeline.py --template failed (rc=$LASTEXITCODE)" }
 

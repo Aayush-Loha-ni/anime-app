@@ -44,8 +44,8 @@ llama.cpp → ComfyUI → Qwen3-TTS → ffmpeg as subprocesses.
 
 ## Guards that exist (don't bypass, don't weaken)
 
-- `python -m unittest discover -s anime_app -t anime_app -p "test_*.py"` — 219 tests.
-- `python -m unittest discover -s hermes-skill/scripts -t hermes-skill/scripts` — 850 tests.
+- `python -m unittest discover -s anime_app -t anime_app -p "test_*.py"` — the anime_app suite (counts drift; don't pin them here).
+- `python -m unittest discover -s hermes-skill/scripts -t hermes-skill/scripts` — the hermes pipeline suite.
 - `python hermes-skill/stage_pipeline.py <tempdir>` + import smoke of the staged copy — staging gate (CI + release, fail-fast first step).
 - Coverage floor in `.coveragerc` (`fail_under = 54`, measured 57% branch production-only 2026-12-08) — ratcheted only upward with the commit that raises it.
 - Version stamps must agree at release: `APP_VERSION` in `anime_app/server.py`,

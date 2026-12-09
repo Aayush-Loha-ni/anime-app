@@ -59,7 +59,9 @@ jobs:
           $code = (Select-String -Path anime_app/server.py -Pattern 'APP_VERSION = "([^"]+)"').Matches[0].Groups[1].Value
           $tauri = (Get-Content desktop-tauri/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           $foot = (Select-String -Path anime_app/static/index.html -Pattern 'Local pipeline . v([0-9.]+)').Matches[0].Groups[1].Value
-          if ($code -ne $want -or $tauri -ne $want -or $foot -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri footer=$foot" }
+          $cargo = (Select-String -Path desktop-tauri/src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $iss = (Select-String -Path installer/AnimeApp.iss -Pattern '#define AppVersion "([^"]+)"').Matches[0].Groups[1].Value
+          if ($code -ne $want -or $tauri -ne $want -or $foot -ne $want -or $cargo -ne $want -or $iss -ne $want) { throw "version drift: release=$want APP_VERSION=$code tauri=$tauri footer=$foot cargo=$cargo iss=$iss" }
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

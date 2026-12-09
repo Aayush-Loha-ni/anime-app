@@ -28,7 +28,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "scripts"
 
-EXCLUDE_NAMES = {"config.json", "config.template.json",
+EXCLUDE_NAMES = {"config.json", "config.template.json", "config.example.json",
                  # per-machine cascade overrides (pipeline/config.py reads
                  # these from the scripts dir) -- staging one would ship
                  # the build machine's local config/secrets. app.config
