@@ -24,16 +24,21 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-from jobs import pipeline_scripts_dir  # no cycle: jobs imports keepawake+stdlib only
+import jobs  # no cycle: jobs imports keepawake+stdlib only
 
-SCRIPTS = pipeline_scripts_dir()
+SCRIPTS = jobs.pipeline_scripts_dir()
+_DEFAULT_SCRIPTS = SCRIPTS
 CONFIG_PATH = SCRIPTS / "config.json"
 DASHBOARD_URL = "http://127.0.0.1:8000"
 
 
 def engine_config():
     try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        # Dynamic at call time, not the import-time CONFIG_PATH: honor a
+        # redirected jobs.SCRIPTS, else re-probe the layout (1-2 stats/call).
+        scripts = (jobs.SCRIPTS if jobs.SCRIPTS != _DEFAULT_SCRIPTS
+                   else jobs.pipeline_scripts_dir())
+        data = json.loads((scripts / "config.json").read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}

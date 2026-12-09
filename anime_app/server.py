@@ -38,6 +38,7 @@ import keepawake
 import ledger as ledger_mod
 import setup as setup_mod
 import voice as voice_mod
+import jobs
 from jobs import (SCRIPTS, JobStore, chapter_numbers, find_output,
                   novels_module)
 from supervisor import Supervisor
@@ -390,7 +391,7 @@ def _scene_grip(line, first):
                 try:
                     import importlib.util
                     import sys as _sys
-                    path = SCRIPTS / "pipeline" / "viral_narration.py"
+                    path = jobs.SCRIPTS / "pipeline" / "viral_narration.py"
                     spec = importlib.util.spec_from_file_location(
                         "anime_viral", path)
                     mod = importlib.util.module_from_spec(spec)
@@ -951,10 +952,10 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             before_ids = {n.id for n in mod.list_novels(root=root)}
         except Exception:
             before_ids = set()
-        cmd = [sys.executable, str(SCRIPTS / "episode_producer.py"),
+        cmd = [sys.executable, str(jobs.SCRIPTS / "episode_producer.py"),
                "--new-novel", title]
         try:
-            r = subprocess.run(cmd, cwd=str(SCRIPTS.parent),
+            r = subprocess.run(cmd, cwd=str(jobs.SCRIPTS.parent),
                                capture_output=True, text=True, timeout=180,
                                encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
@@ -1063,11 +1064,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         if _sheet_fresh(sheet, novel, chapter):
             return FileResponse(sheet, media_type="image/jpeg",
                                 filename=sheet.name)
-        cmd = [sys.executable, str(SCRIPTS / "episode_producer.py"),
+        cmd = [sys.executable, str(jobs.SCRIPTS / "episode_producer.py"),
                "--board", str(chapter), "--novel", novel_id]
         _started = time.time()
         try:
-            r = subprocess.run(cmd, cwd=str(SCRIPTS.parent),
+            r = subprocess.run(cmd, cwd=str(jobs.SCRIPTS.parent),
                                capture_output=True, text=True, timeout=900,
                                encoding="utf-8", errors="replace")
         except subprocess.TimeoutExpired:
