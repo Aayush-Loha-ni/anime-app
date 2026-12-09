@@ -57,9 +57,10 @@ chapters, and press **Generate**.
 - **Settings** — all pipeline settings grouped (Video/Voice/Audio/Look/Advanced/APIs/Publish/Expert)
   with search, one-click presets (Fast draft / Balanced / Best quality), per-character
   voice speeds and pronunciations, and a **visual animation-style picker**.
-- **Animation styles (7)** — Cinematic, Retro 90s cel, Painterly, Dark gothic, Ink noir,
-  Soft watercolor, and **Chibi cute** — each with a reference image rendered by the
-  pipeline itself; hover any thumbnail in Create/Storyboard/Studio/Settings to see it big.
+- **Animation styles (12)** — Cinematic, Retro 90s cel, Painterly, Dark gothic, Ink noir,
+  Soft watercolor, **Chibi cute**, **Pixar-style 3D**, **Stickman**, **Flat vector explainer**,
+  **Claymation**, and **Pixel art 16-bit** — each with a reference thumbnail (the original
+  seven rendered by the pipeline itself); hover any thumbnail in Create/Storyboard/Studio/Settings to see it big.
 - **Connect models** — first-run detection wizard for llama.cpp/ComfyUI/TTS, model
   downloads, voice preview and narrator-voice change, cost tracking, update checks.
 - **Desktop app** — native window (Tauri) with an embedded Python runtime; attaches to a

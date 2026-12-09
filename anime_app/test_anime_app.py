@@ -1518,11 +1518,13 @@ class ComparisonTests(AnimeAppCase):
 
     def test_style_reference_images_route(self):
         with self.make_client() as client:
-            r = client.get("/static/styles/chibi.jpg")
-            self.assertEqual(r.status_code, 200)
-            self.assertTrue(r.headers["content-type"].startswith("image/jpeg"),
-                            r.headers["content-type"])
-            self.assertTrue(len(r.content) > 0)
+            for name in ("chibi", "pixar3d", "stickman", "flat-vector",
+                         "claymation", "pixel"):
+                r = client.get(f"/static/styles/{name}.jpg")
+                self.assertEqual(r.status_code, 200, name)
+                self.assertTrue(r.headers["content-type"].startswith("image/jpeg"),
+                                r.headers["content-type"])
+                self.assertTrue(len(r.content) > 0, name)
             self.assertEqual(client.get("/static/styles/evil.jpg").status_code, 404)
 
     def test_desktop_bad_port_fails_cleanly(self):

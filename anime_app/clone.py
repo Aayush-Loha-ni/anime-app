@@ -15,6 +15,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -295,7 +296,7 @@ def _vlm_classify_frame(path):
                     "Classify this anime/video frame. Reply ONLY valid JSON: "
                     '{"style": "cinematic|retro-cel|painterly|gothic|noir|soft|chibi|pixar3d|stickman|flat-vector|claymation|pixel", '
                     '"shot": "wide|medium|close-up", "note": "max 8 words on look and palette"}. '
-                    "Style guide: cinematic=filmic/photoreal/3D; retro-cel=90s hand-drawn cel; "
+                    "Style guide: cinematic=photoreal/live-action filmic; retro-cel=90s hand-drawn cel; "
                     "painterly=painted/oil; gothic=dark-fantasy ornate; "
                     "noir=high-contrast detective mood; soft=watercolor pastel gentle; "
                     "chibi=cute super-deformed characters; "
@@ -319,7 +320,7 @@ def _vlm_classify_frame(path):
         return None
 
 
-def _classify_frames(paths, describer=None, color_fn=None):
+def _classify_frames(paths, describer=None, color_fn=None, deadline=None):
     """Aggregate frame color + VLM style votes over sampled frame paths.
 
     Returns {animation_style, votes, avg_color, brightness, saturation,
@@ -357,15 +358,20 @@ def _classify_frames(paths, describer=None, color_fn=None):
             sample_idx = sorted({round(i * (len(paths) - 1) / 7) for i in range(8)})
         raw = {}
         for i in sample_idx:
+            if deadline is not None and time.monotonic() > deadline:
+                raw[i] = None  # budget spent: stop starting VLM calls
+                continue
             try:
                 raw[i] = describer(str(paths[i]))
             except Exception:  # noqa: BLE001
                 raw[i] = None
         # Per-frame fallback: sampled frames the VLM missed still get a
         # captioner description (partial VLM coverage must not silently
-        # bias the vote to the frames it happened to answer).
+        # bias the vote to the frames it happened to answer). Skipped
+        # past the deadline — the captioner's first load can download
+        # a model with no timeout of its own.
         _missing = [i for i in sample_idx if raw.get(i) is None]
-        if _missing:
+        if _missing and (deadline is None or time.monotonic() <= deadline):
             for i, desc in zip(_missing,
                                _describe_frames([paths[i] for i in _missing])):
                 if raw.get(i) is None and desc:
@@ -376,11 +382,12 @@ def _classify_frames(paths, describer=None, color_fn=None):
             if isinstance(out, dict):
                 _raw = str(out.get("style") or "").strip().lower()
                 _note = str(out.get("note") or "")
-                style = _style_vote_from_text(_raw) or _style_vote_from_text(_note) \
-                    or (_raw if _raw in ANIMATION_STYLES else None)
+                style = _style_vote_from_text(_raw) or _style_vote_from_text(_note)
                 s = str(out.get("shot") or "").strip().lower().replace("closeup", "close-up")
                 if s in shots:
                     shot = s
+                elif s.startswith("medium"):
+                    shot = "medium"  # "medium close-up" is a medium shot
                 elif "close" in s:
                     shot = "close-up"
                 elif "wide" in s or "full" in s:
@@ -690,8 +697,15 @@ def _frame_avg_color(path):
         return None
 
 
+# Hard budget for one analyze(): the UI aborts at 900s, so the server
+# must stop starting new work well before that and still return the
+# template from whatever it has (frames are best-effort throughout).
+ANALYZE_BUDGET_S = 780
+
+
 def analyze(url, include_frames=False, runner=None, workdir=None):
     """Analyze a YouTube URL into a template dict (see build_template)."""
+    _deadline = time.monotonic() + ANALYZE_BUDGET_S
     normalized = validate_youtube_url(url)
     runner = runner or _default_runner
     own_tmp = workdir is None
@@ -750,11 +764,14 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
         if include_frames:
             frame_infos = []  # best effort: any failure still returns a template
             vid = tmp / "vid.mp4"
-            dl = _run_best_effort(
-                runner,
-                ["yt-dlp", "-f", "bv*[height<=480]+ba/b[height<=480]",
-                 "--merge-output-format", "mp4", "-o", str(vid), normalized],
-                timeout=600)
+            _remain = _deadline - time.monotonic()
+            dl = None
+            if _remain > 240:  # else no budget left to classify anything
+                dl = _run_best_effort(
+                    runner,
+                    ["yt-dlp", "-f", "bv*[height<=480]+ba/b[height<=480]",
+                     "--merge-output-format", "mp4", "-o", str(vid), normalized],
+                    timeout=max(60, min(600, int(_remain) - 180)))
             if dl is not None and vid.is_file():
                 if len(scenes) <= 12:
                     picked = list(range(len(scenes)))
@@ -762,6 +779,8 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                     picked = sorted({round(i * (len(scenes) - 1) / 11) for i in range(12)})
                 frame_paths = []
                 for idx in picked:
+                    if time.monotonic() > _deadline - 120:
+                        break  # keep time to classify what we have
                     fp = tmp / f"frame_{idx:03d}.jpg"
                     mid = (scenes[idx]["start"] + scenes[idx]["end"]) / 2
                     res = _run_best_effort(
@@ -776,14 +795,15 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                 # every vote silently fell back to BLIP captions (caught in
                 # the closing quality pass). ensure_vlm refuses when a
                 # sibling render owns the machine; failure is non-fatal.
-                try:
-                    import episode_producer as _ep
-                    _ep.ensure_vlm()
-                except Exception:  # noqa: BLE001 - classify degrades gracefully
-                    pass
+                if frame_paths and time.monotonic() < _deadline - 200:
+                    try:
+                        import episode_producer as _ep
+                        _ep.ensure_vlm()
+                    except Exception:  # noqa: BLE001 - classify degrades gracefully
+                        pass
                 # Style classification (animation/video/caption look) from
                 # the actual frames; descriptions ride along aligned.
-                frame_style = _classify_frames(frame_paths)
+                frame_style = _classify_frames(frame_paths, deadline=_deadline)
                 for fp, desc in zip(frame_paths,
                                     frame_style.get("descriptions") or []):
                     info = {}

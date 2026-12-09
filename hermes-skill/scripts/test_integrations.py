@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import inspect
 import base64
 import copy
 import json
@@ -334,6 +335,15 @@ class IntegrationTests(unittest.TestCase):
                             and spec["negative"].strip(), name)
         src = Path(__file__).with_name("pipeline_server.py").read_text(encoding="utf-8")
         self.assertIn('"animation_style"', src)
+        # pixar3d must not carry anti-3D tokens; non-anime styles skip
+        # the anime skeleton/face-lock (probe-level source guards).
+        gen_src = inspect.getsource(ep.generate_image)
+        self.assertIn("3d render", gen_src)
+        self.assertIn("flags=re.IGNORECASE", gen_src)
+        self.assertIn('!= "pixar3d"', gen_src)
+        self.assertIn("_is_non_anime_style(scene)", gen_src)
+        self.assertTrue(ep._is_non_anime_style({"animation_style": "stickman"}))
+        self.assertFalse(ep._is_non_anime_style({"animation_style": "cinematic"}))
 
     def test_workbench_combines_cards_and_blocks_live_edit(self):
         import episode_producer as ep

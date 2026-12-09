@@ -48,7 +48,11 @@ def build_still_workflow(scene, prompt_text, negative, gen_w, gen_h, seed, save_
         log(f"  Style LoRA: {_style_lora['name']} @ {_style_lora['strength']}", 2)
     # (LoRA/anchor selection helpers live at module scope — the anchor
     # block above needs the same Qwen-vs-SDXL test)
-    for _ck in _lora_candidate_order(scene):
+    # Anime character LoRAs fight non-anime styles — chain none there
+    # (the style LoRA above still applies; trigger gated likewise in
+    # episode_producer._lora_trigger_suffix).
+    _non_anime = _ep_get()._is_non_anime_style(scene)
+    for _ck in (() if _non_anime else _lora_candidate_order(scene)):
         _hits = sorted(f for _d in _comfy_dirs("models")
                        if (_d / "loras").exists()
                        for f in (_d / "loras").glob(f"{_ck}*.safetensors"))

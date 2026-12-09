@@ -214,8 +214,9 @@ def verify(python_exe, py_dir, app_dst):
 
     run([str(python_exe), "-c",
          "import sys; sys.path.insert(0, r'%s'); import episode_producer; "
-         "assert 'chibi' in episode_producer.ANIMATION_STYLES, sorted(episode_producer.ANIMATION_STYLES); "
-         "print('episode_producer ok: chibi in ANIMATION_STYLES', sorted(episode_producer.ANIMATION_STYLES))"
+         "_want = {'cinematic','retro-cel','painterly','gothic','noir','soft','chibi','pixar3d','stickman','flat-vector','claymation','pixel'}; "
+         "assert _want <= set(episode_producer.ANIMATION_STYLES), sorted(episode_producer.ANIMATION_STYLES); "
+         "print('episode_producer ok: all 12 styles in ANIMATION_STYLES', sorted(episode_producer.ANIMATION_STYLES))"
          % scripts],
         cwd=str(app_dst), env=env, timeout=120)
 

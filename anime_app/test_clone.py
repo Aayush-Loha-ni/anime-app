@@ -220,6 +220,27 @@ class ClassifyFramesTests(unittest.TestCase):
         self.assertEqual(summary["descriptions"],
                          ["dark alley rain", "city night wide", "street scene"])
 
+    def test_note_text_votes_and_medium_close_up_is_medium(self):
+        summary = clone._classify_frames(
+            ["a.jpg"],
+            describer=lambda p: {"style": "", "shot": "medium close-up",
+                                 "note": "stick figure hero pose"},
+            color_fn=lambda p: [10, 20, 30])
+        self.assertEqual(summary["votes"], {"stickman": 1})
+        self.assertEqual(summary["shot_scale"]["medium"], 1)
+
+    def test_deadline_skips_describer_and_fallback(self):
+        import time as _time
+        calls = []
+        summary = clone._classify_frames(
+            ["a.jpg", "b.jpg"],
+            describer=lambda p: calls.append(p),
+            color_fn=lambda p: [10, 20, 30],
+            deadline=_time.monotonic() - 1)
+        self.assertEqual(calls, [])
+        self.assertEqual(summary["votes"], {})
+        self.assertEqual(summary["avg_color"], [10, 20, 30])
+
     def test_frame_style_wins_and_derives_video_caption_style(self):
         tpl = clone.build_template(
             {"title": "Plain Day", "duration_s": 100, "width": 720,

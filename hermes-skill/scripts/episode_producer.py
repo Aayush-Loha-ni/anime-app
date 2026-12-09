@@ -527,6 +527,16 @@ def _animation_style(scene):
     return name if name in ANIMATION_STYLES else "cinematic"
 
 
+# Styles that are NOT 2D anime: the anime prompt skeleton, face-lock
+# framing, face gate and anime character LoRAs must not apply (they
+# fight the style fragment — e.g. stickman bans detailed faces).
+_NON_ANIME_STYLES = ("pixar3d", "stickman", "flat-vector", "claymation", "pixel")
+
+
+def _is_non_anime_style(scene):
+    return _animation_style(scene) in _NON_ANIME_STYLES
+
+
 def _novel_art():
     """The active novel's art direction, as prompt fragments.
 
@@ -4841,7 +4851,11 @@ def _lora_trigger_suffix(scene):
     """
     _is_qwen = "qwen" in str(CONFIG.get("checkpoint", "")).lower()
     _trigger, _ck_found = None, None
-    for _cand in _lora_candidate_order(scene):
+    # Anime character LoRAs fight non-anime styles (pixar3d/stickman/...):
+    # no character trigger there; the novel style LoRA trigger below
+    # still rides (it IS the book's chosen look).
+    _cands = () if _is_non_anime_style(scene) else _lora_candidate_order(scene)
+    for _cand in _cands:
         _hits = sorted(f for _d in _comfy_dirs("models")
                        if (_d / "loras").exists()
                        for f in (_d / "loras").glob(f"{_cand}*.safetensors"))
@@ -5127,7 +5141,7 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # The base negative ends "...no face, 3d render" (+ style extra):
         # drop the 3d-render token so the style fragment can land. The
         # ANTI-CGI tail below is skipped for this style entirely.
-        negative = negative.replace("3d render, ", "").replace("3d render", "")
+        negative = re.sub(r"3d render,?\s*", "", negative, flags=re.IGNORECASE)
 
     scene_num = scene.get("scene_number", index + 1)
 
@@ -5155,7 +5169,9 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     if _loc:
         prompt_text = f"{prompt_text}, {_loc}"
     _vtags = settings.get(_skey, {}).get("visual_tags", "")
-    if _vtags:
+    # Setting-bible scenery contradicts stickman/flat-vector fragments
+    # ("plain white background" / "minimalist shapes"): skip tags there.
+    if _vtags and _animation_style(scene) not in ("stickman", "flat-vector"):
         prompt_text = f"{prompt_text}, {_vtags}"
     # Shot preset direction (storyboard discipline)
     shot = " ".join(x for x in [scene.get("shot_size", ""), scene.get("angle", ""),
@@ -5204,7 +5220,19 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # _enforce_shot_diversity (pick a pool entry matching shot_size), not
         # here. Until then, apply the shot_size clause unconditionally - a
         # consistent clause beats a randomly suppressed one.
-        if _shot == "close-up":
+        if _is_non_anime_style(scene):
+            # Style-neutral framing: no face-lock wording (stickman has
+            # no faces to lock; pixar/pixel framing is shot-size only).
+            if _shot == "close-up":
+                prompt_text = (f"{prompt_text}, close-up portrait, head fully inside frame, "
+                               "generous headroom, subject large in frame")
+            elif _shot == "medium":
+                prompt_text = (f"{prompt_text}, medium shot, complete upper figure, "
+                               "head fully inside frame, generous headroom")
+            else:
+                prompt_text = (f"{prompt_text}, full body, complete figure head to toe, "
+                               "whole figure inside frame, generous headroom")
+        elif _shot == "close-up":
             prompt_text = (f"{prompt_text}, close-up portrait, face fills most of frame, "
                            "head and shoulders, eyes and expression dominant, "
                            "face large and centered, head fully inside frame, "
@@ -5245,8 +5273,7 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
     # Non-anime styles (pixar3d/stickman/flat-vector/claymation/pixel)
     # skip the 2D-anime DNA block below — it would fight the style
     # fragment (cel shading, ink lines, "2d anime" prefix).
-    if _animation_style(scene) in ("pixar3d", "stickman", "flat-vector",
-                                    "claymation", "pixel"):
+    if _is_non_anime_style(scene):
         prompt_text = (
             f"{_style['still']}, masterpiece, best quality, highres, "
             f"{prompt_text}, sharp focus, crisp details, readable silhouette"
@@ -10081,7 +10108,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 _still_cache_valid(scene_images[si], scene, adopt=True)
             # M1: cached stills skip the reframe retry (no GPU spend on hits),
             # but still get a warn-only face flag for QA visibility.
-            if scene.get("characters"):
+            if scene.get("characters") and not _is_non_anime_style(scene):
                 _cok, _cwhy = _face_flag_for(scene_images[si], scene_num)
                 if not _cok:
                     scene["_face_flag"] = f"cached: {_cwhy}"
@@ -10110,7 +10137,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     # lands. Whole retry is guarded; errors keep the original.
                     # M6: episode-wide reframe budget (default 4), then warn-only.
                     _fok, _why = (face_visibility_check(dst, scene_num)
-                                  if scene.get("characters") else (True, "no-cast"))
+                                  if scene.get("characters") and not _is_non_anime_style(scene)
+                                  else (True, "no-cast"))
                     _framed_dst = dst
                     try:
                         _roff = int(CONFIG.get("face_check_retry_offset", 50000))
