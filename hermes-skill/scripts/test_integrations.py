@@ -321,11 +321,17 @@ class IntegrationTests(unittest.TestCase):
     def test_animation_style_presets_wired(self):
         import episode_producer as ep
         self.assertEqual(sorted(ep.ANIMATION_STYLES),
-                         ["chibi", "cinematic", "gothic", "noir", "painterly", "retro-cel", "soft"])
+                         ["chibi", "cinematic", "claymation", "flat-vector", "gothic", "noir",
+                          "painterly", "pixar3d", "pixel", "retro-cel", "soft", "stickman"])
         with patch.dict(ep.CONFIG, {"animation_style": "cinematic"}):
             self.assertEqual(ep._animation_style({}), "cinematic")
         self.assertEqual(ep._animation_style({"animation_style": "noir"}), "noir")
         self.assertEqual(ep._animation_style({"animation_style": "bogus"}), "cinematic")
+        for name in ("pixar3d", "stickman", "flat-vector", "claymation", "pixel"):
+            self.assertEqual(ep._animation_style({"animation_style": name}), name)
+            spec = ep.ANIMATION_STYLES[name]
+            self.assertTrue(spec["still"].strip() and spec["motion"].strip()
+                            and spec["negative"].strip(), name)
         src = Path(__file__).with_name("pipeline_server.py").read_text(encoding="utf-8")
         self.assertIn('"animation_style"', src)
 

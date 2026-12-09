@@ -372,7 +372,7 @@ class QwenIdentitySourceTests(unittest.TestCase):
         reuse branch `continue`d before video_count was touched."""
         import inspect
         src = inspect.getsource(ep._produce_inner)
-        reuse = src.index('log(f"  Scene {scene_num}: video exists"')
+        reuse = src.index('log(f"  Scene {scene_num}: video exists')
         self.assertIn("video_count += 1", src[:reuse][-400:],
                       "the video-exists branch must count the clip as video")
 

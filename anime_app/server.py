@@ -190,7 +190,7 @@ PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
 _PERF_LABELS = {"0": "Preflight", "1": "Script", "1.5": "Director",
                 "2": "Voice", "2b": "Timing", "3": "Stills", "4": "Clips",
                 "5": "Talking heads", "6": "Subtitles", "7": "Assembly",
-                "8": "Rating", "9": "Release"}
+                "8": "Rating", "9": "Release", "done": "Finish"}
 _PROGRESS_LABELS = {"script": "Script", "voice": "Voice", "images": "Stills",
                     "clips": "Clips", "talking": "Talking heads",
                     "assembly": "Assembly", "characters": "Characters",
@@ -523,7 +523,9 @@ def _register_static_setup_routes(app, root, service_starter):
                             media_type="font/woff2", filename=name)
 
     _STYLES = {"cinematic.jpg", "retro-cel.jpg", "painterly.jpg", "gothic.jpg",
-               "noir.jpg", "soft.jpg", "chibi.jpg"}
+               "noir.jpg", "soft.jpg", "chibi.jpg", "pixar3d.jpg",
+               "stickman.jpg", "flat-vector.jpg", "claymation.jpg",
+               "pixel.jpg"}
 
     @app.get("/static/styles/{name}")
     def style_image(name: str):
@@ -955,7 +957,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                     # Long silent phases (clip waits poll ComfyUI for
                     # minutes with no beats): accept a 1200s-old heartbeat
                     # (render_alive's window) and extrapolate seconds.
-                    if phase and hb and _age <= 1200:
+                    if phase and hb and -60 <= _age <= 1200:
                         _base = prog.get("phase_elapsed_s")
                         _secs = (float(_base) + max(0.0, _age)) \
                             if isinstance(_base, (int, float)) and not isinstance(_base, bool) else 0

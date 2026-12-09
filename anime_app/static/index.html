@@ -363,7 +363,7 @@
       <label for="ov-voice-speed">Voice speed</label>
       <select id="ov-voice-speed"><option value="">Settings default</option><option value="0.9">0.9×</option><option value="1">1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select>
       <label for="ov-animation-style">Animation style (this render)</label>
-      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option><option value="chibi">Chibi</option></select>
+      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option><option value="chibi">Chibi</option><option value="pixar3d">Pixar-style 3D</option><option value="stickman">Stickman</option><option value="flat-vector">Flat vector</option><option value="claymation">Claymation</option><option value="pixel">Pixel art</option></select>
       <img id="style-preview-create" class="hidden" alt="" style="width:100%;max-width:320px;border-radius:8px;margin-top:8px">
       <div id="style-gallery" class="style-gallery"></div>
       <label for="ov-music-track">Music track</label>
@@ -393,7 +393,7 @@
     </section>
     <section class="panel" id="panel-clone">
       <h2>Clone a style</h2>
-      <p class="hint">Analyze a YouTube video to copy its animation style, video style (aspect, fps, color, shots) and caption style as a reusable template. Frames are sampled — this can take a minute or two.</p>
+      <p class="hint">Analyze a YouTube video to copy its animation style, video style (aspect, fps, color, shots) and caption style as a reusable template. Frames are sampled and classified — this can take several minutes.</p>
       <label for="clone-template-select">Saved template</label>
       <select id="clone-template-select"><option value="">— none —</option></select>
       <label for="clone-url">YouTube video</label>
@@ -609,7 +609,7 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const ANIM_STYLES = [{k:"cinematic",label:"Cinematic anime"},{k:"retro-cel",label:"Retro 90s cel"},{k:"painterly",label:"Painterly light"},{k:"gothic",label:"Dark gothic"},{k:"noir",label:"Ink noir"},{k:"soft",label:"Soft watercolor"},{k:"chibi",label:"Chibi cute"}];
+const ANIM_STYLES = [{k:"cinematic",label:"Cinematic anime"},{k:"retro-cel",label:"Retro 90s cel"},{k:"painterly",label:"Painterly light"},{k:"gothic",label:"Dark gothic"},{k:"noir",label:"Ink noir"},{k:"soft",label:"Soft watercolor"},{k:"chibi",label:"Chibi cute"},{k:"pixar3d",label:"Pixar-style 3D"},{k:"stickman",label:"Stickman"},{k:"flat-vector",label:"Flat vector explainer"},{k:"claymation",label:"Claymation"},{k:"pixel",label:"Pixel art 16-bit"}];
 const styleImgSrc = key => `/static/styles/${key}.jpg`;
 function syncCreateStylePreview() {
   const v = $("ov-animation-style")?.value || "";
@@ -1629,7 +1629,7 @@ const EXPERT_KEYS = new Set(["still_width", "still_height", "encode_crf", "burn_
   "image_cfg", "image_seed_base", "face_check_enabled", "face_check_max_reframes",
   "caption_safe_margin_v", "lufs_target"]);
 const SETTING_LABELS = {
-  animation_style: {cinematic: "Cinematic anime", "retro-cel": "Retro 90s cel", painterly: "Painterly light", gothic: "Dark gothic", noir: "Ink noir", soft: "Soft watercolor"},
+  animation_style: {cinematic: "Cinematic anime", "retro-cel": "Retro 90s cel", painterly: "Painterly light", gothic: "Dark gothic", noir: "Ink noir", soft: "Soft watercolor", chibi: "Chibi cute", pixar3d: "Pixar-style 3D", stickman: "Stickman", "flat-vector": "Flat vector explainer", claymation: "Claymation", pixel: "Pixel art 16-bit"},
   platform: {youtube: "YouTube (wide)", landscape: "Wide screen (16:9)", tiktok: "TikTok (tall)", reels: "Reels (tall)", shorts: "Shorts (tall)", vertical: "Tall phone video"},
   lipsync_engine: {echo: "Animate a still picture so it talks", latentsync: "Adjust the lips in an existing clip", s2v: "Speech-to-video fallback"},
   quality: {fast: "Fast draft", final: "Final (best quality)"},
@@ -2460,7 +2460,7 @@ if ($("clone-analyze")) $("clone-analyze").onclick = async () => {
   try {
     const r = await api("/api/clone/analyze", { method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(300000) : undefined,
+      signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(900000) : undefined,
       body: JSON.stringify({ url, include_frames: true }) });  // frames drive animation/video/caption style
     const t = await r.json();
     applyCloneTemplate(t, t.name);  // active immediately; Save persists it

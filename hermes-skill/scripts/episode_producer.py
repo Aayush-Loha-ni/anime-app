@@ -486,6 +486,39 @@ ANIMATION_STYLES = {
         "motion": "super-deformed chibi anime animation, cute bouncy motion, soft cel shading",
         "negative": "realistic proportions, tall body, gritty dark mood",
     },
+    # Added 2026-12-09 from 2026 popularity research (AI Pixar-style shorts
+    # dominance on TikTok/YT, stickman channels' views, flat-vector
+    # explainer (Kurzgesagt), claymation craft shorts, pixel-art gaming).
+    "pixar3d": {
+        "label": "Pixar-style 3D",
+        "still": "3D animated movie still, Pixar-style characters, soft volumetric lighting, expressive stylized faces, detailed skin subsurface scattering, cinematic depth",
+        "motion": "smooth 3D character animation, Pixar-style squash and stretch, cinematic camera moves",
+        "negative": "2d anime cel, flat illustration, photorealistic live action, uncanny valley horror",
+    },
+    "stickman": {
+        "label": "Stickman",
+        "still": "minimalist stick figure animation, simple black stick figures on plain white background, hand-drawn marker lines, expressive body poses, clean uncluttered scene",
+        "motion": "bouncy stick figure animation, fluid stickman movements, simple squash timing",
+        "negative": "detailed faces, realistic proportions, shaded rendering, busy background, color gradients",
+    },
+    "flat-vector": {
+        "label": "Flat vector explainer",
+        "still": "flat vector illustration, minimalist geometric shapes, limited color palette, clean bold outlines, subtle paper grain, educational explainer style",
+        "motion": "flat vector motion graphics, smooth eased transitions, subtle parallax layer movement",
+        "negative": "photorealistic, 3d render, gradient shading, noisy texture, anime cel shading",
+    },
+    "claymation": {
+        "label": "Claymation",
+        "still": "claymation stop-motion, plasticine clay models, tactile fingerprint texture in the clay, soft studio lighting, handcrafted miniature set",
+        "motion": "choppy claymation stop-motion, tactile clay wobble, handcrafted miniature movement",
+        "negative": "smooth digital render, clean vector lines, glossy cgi plastic, photorealistic",
+    },
+    "pixel": {
+        "label": "Pixel art 16-bit",
+        "still": "16-bit pixel art, crisp visible pixels, limited color palette, retro video game sprite art, chunky pixels, dithered shading",
+        "motion": "retro pixel art animation, sprite-style stepped motion, 16-bit game animation",
+        "negative": "smooth gradients, anti-aliased high resolution, photorealistic, blurry, smeared pixels",
+    },
 }
 
 
@@ -5090,6 +5123,11 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # the style fragment can actually land (other styles unaffected).
         for _tok in ("childish, ", "flat colors, ", "bright colors, "):
             negative = negative.replace(_tok, "")
+    elif _animation_style(scene) == "pixar3d":
+        # The base negative ends "...no face, 3d render" (+ style extra):
+        # drop the 3d-render token so the style fragment can land. The
+        # ANTI-CGI tail below is skipped for this style entirely.
+        negative = negative.replace("3d render, ", "").replace("3d render", "")
 
     scene_num = scene.get("scene_number", index + 1)
 
@@ -5204,38 +5242,50 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
             if _is_wide else
             "detailed face, detailed eyes, sharp pronounced facial structure, "
             "defined jawline and cheekbones, crisp facial detail, ")
-    prompt_text = (
-        "2d anime, masterpiece, best quality, absurdres, highres, "
-        f"{_dna}"
-        f"{prompt_text}, "
-        "character standing in detailed painted environment, "
-        "figure and background in same scene, environmental storytelling, "
-        f"{_style['still']}, "
-        "hand-drawn linework with natural weight variation, crisp ink contours, clean line art, "
-        "2d animation, key visual, flat color palette, sakuga motion, "
-        "two-tone cel shading, hard-edged shadow shapes, flat restrained local colors, "
-        "limited harmonious palette, jewel tones, "
-        "motivated key light with rim lighting, cinematic composition, "
-        "studio quality, broadcast quality, professional anime, "
-        # ponytail: "selective focus" + "film grain" read as blur/soft-focus
-        # requests and were in the positive block (VLM: soft, 1.5% face).
-        # Sharpness is asked for explicitly instead.
-        "sharp focus, crisp edges, high micro-contrast, "
-        "clean neutral colour grade, even exposure, no colour cast, "
-        "readable silhouette, clear face and costume boundaries, "
-        "8k resolution, ultra detailed"
-    )
+    # Non-anime styles (pixar3d/stickman/flat-vector/claymation/pixel)
+    # skip the 2D-anime DNA block below — it would fight the style
+    # fragment (cel shading, ink lines, "2d anime" prefix).
+    if _animation_style(scene) in ("pixar3d", "stickman", "flat-vector",
+                                    "claymation", "pixel"):
+        prompt_text = (
+            f"{_style['still']}, masterpiece, best quality, highres, "
+            f"{prompt_text}, sharp focus, crisp details, readable silhouette"
+        )
+    else:
+        prompt_text = (
+            "2d anime, masterpiece, best quality, absurdres, highres, "
+            f"{_dna}"
+            f"{prompt_text}, "
+            "character standing in detailed painted environment, "
+            "figure and background in same scene, environmental storytelling, "
+            f"{_style['still']}, "
+            "hand-drawn linework with natural weight variation, crisp ink contours, clean line art, "
+            "2d animation, key visual, flat color palette, sakuga motion, "
+            "two-tone cel shading, hard-edged shadow shapes, flat restrained local colors, "
+            "limited harmonious palette, jewel tones, "
+            "motivated key light with rim lighting, cinematic composition, "
+            "studio quality, broadcast quality, professional anime, "
+            # ponytail: "selective focus" + "film grain" read as blur/soft-focus
+            # requests and were in the positive block (VLM: soft, 1.5% face).
+            # Sharpness is asked for explicitly instead.
+            "sharp focus, crisp edges, high micro-contrast, "
+            "clean neutral colour grade, even exposure, no colour cast, "
+            "readable silhouette, clear face and costume boundaries, "
+            "8k resolution, ultra detailed"
+        )
     if _is_wide:
         prompt_text += (", wide establishing shot, deep focus, no bokeh, "
                         "background in crisp focus, detailed environment")
         negative += (", depth of field, bokeh, shallow depth of field, "
                      "blurry background, defocused background, blurred city, "
                      "blurred buildings, background blur")
-    # ANTI-CGI DRIFT: explicitly ban 3D render artifacts (they creep back otherwise)
-    negative = (negative + ", photorealistic, live action, live-action, pixar, "
-                "disney, western cartoon, 3d render, cgi, unreal engine, blender render, "
-                "photorealistic skin, oily skin, subsurface scattering, "
-                "volumetric 3d shadows, realistic skin texture, 3d ai puppet")
+    # ANTI-CGI DRIFT: explicitly ban 3D render artifacts (they creep back
+    # otherwise). Skipped for pixar3d — 3D IS that style (owner-directed).
+    if _animation_style(scene) != "pixar3d":
+        negative = (negative + ", photorealistic, live action, live-action, pixar, "
+                    "disney, western cartoon, 3d render, cgi, unreal engine, blender render, "
+                    "photorealistic skin, oily skin, subsurface scattering, "
+                    "volumetric 3d shadows, realistic skin texture, 3d ai puppet")
 
     save_prefix = f"ch{chapter_num:03d}_s{scene_num:02d}{suffix}_{uuid.uuid4().hex}"
     # m4: watch prompt bloat (SDXL CLIP truncated ~77 tokens/encoder;

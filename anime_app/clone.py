@@ -30,6 +30,12 @@ _HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
 # "dark fantasy" is gothic-phrase: it also hits noir's "dark", so gothic
 # is listed first (and usually scores higher via the extra "gothic" hit).
 _STYLE_KEYWORDS = [
+    ("pixar3d", ("pixar", "3d animation", "3d animated", "cgi animation")),
+    ("stickman", ("stickman", "stick figure", "stick-figure")),
+    ("flat-vector", ("flat vector", "minimalist", "explainer")),
+    ("claymation", ("claymation", "clay animation", "stop-motion",
+                    "stop motion", "plasticine")),
+    ("pixel", ("pixel art", "pixelart", "16-bit", "8-bit", "retro game")),
     ("gothic", ("dark fantasy", "gothic")),
     ("noir", ("noir", "dark", "night")),
     ("chibi", ("cute", "kawaii", "chibi")),
@@ -219,13 +225,22 @@ def _frame_parts(frames):
 
 
 ANIMATION_STYLES = ["cinematic", "retro-cel", "painterly", "gothic",
-                    "noir", "soft", "chibi"]
+                    "noir", "soft", "chibi", "pixar3d", "stickman",
+                    "flat-vector", "claymation", "pixel"]
 
 
 def _style_vote_from_text(text):
     """Map free text (VLM reply / caption) to one of ANIMATION_STYLES."""
-    t = str(text or "").lower()
+    t = str(text or "").lower().strip()
+    if t in ANIMATION_STYLES:
+        return t
     checks = [
+        ("pixar3d", ("pixar", "3d animation", "3d animated", "cgi animation")),
+        ("stickman", ("stickman", "stick figure", "stick-figure")),
+        ("flat-vector", ("flat vector", "minimalist", "explainer")),
+        ("claymation", ("claymation", "clay animation", "stop-motion",
+                        "stop motion", "plasticine")),
+        ("pixel", ("pixel art", "pixelart", "16-bit", "8-bit")),
         ("retro-cel", ("retro-cel", "retro cel", "90s anime", "cel-shaded",
                        "hand-drawn cel")),
         ("chibi", ("chibi", "super-deformed", "super deformed", "kawaii")),
@@ -250,6 +265,9 @@ def _shot_from_text(text):
     if any(k in t for k in ("wide shot", "establishing", "full body",
                             "wide angle", "aerial", "landscape view")):
         return "wide"
+    if any(k in t for k in ("medium shot", "waist-up", "waist up", "torso",
+                            "upper body")):
+        return "medium"
     return None
 
 
@@ -275,12 +293,17 @@ def _vlm_classify_frame(path):
             "content": [
                 {"type": "text", "text":
                     "Classify this anime/video frame. Reply ONLY valid JSON: "
-                    '{"style": "cinematic|retro-cel|painterly|gothic|noir|soft|chibi", '
+                    '{"style": "cinematic|retro-cel|painterly|gothic|noir|soft|chibi|pixar3d|stickman|flat-vector|claymation|pixel", '
                     '"shot": "wide|medium|close-up", "note": "max 8 words on look and palette"}. '
                     "Style guide: cinematic=filmic/photoreal/3D; retro-cel=90s hand-drawn cel; "
                     "painterly=painted/oil; gothic=dark-fantasy ornate; "
                     "noir=high-contrast detective mood; soft=watercolor pastel gentle; "
-                    "chibi=cute super-deformed characters."},
+                    "chibi=cute super-deformed characters; "
+                    "pixar3d=smooth Pixar-style 3D movie characters; "
+                    "stickman=simple black stick figures on plain background; "
+                    "flat-vector=minimalist flat shapes explainer look; "
+                    "claymation=plasticine clay stop-motion models; "
+                    "pixel=16-bit pixel art with visible chunky pixels."},
                 oai_image_part(b64)]}],
             timeout=90, max_tokens=120,
             model=ep._pick_vlm() or ep._llm_model(),
@@ -338,18 +361,35 @@ def _classify_frames(paths, describer=None, color_fn=None):
                 raw[i] = describer(str(paths[i]))
             except Exception:  # noqa: BLE001
                 raw[i] = None
-        if all(v is None for v in raw.values()):
-            for i, desc in zip(sample_idx, _describe_frames([paths[i] for i in sample_idx])):
-                raw[i] = desc or None
+        # Per-frame fallback: sampled frames the VLM missed still get a
+        # captioner description (partial VLM coverage must not silently
+        # bias the vote to the frames it happened to answer).
+        _missing = [i for i in sample_idx if raw.get(i) is None]
+        if _missing:
+            for i, desc in zip(_missing,
+                               _describe_frames([paths[i] for i in _missing])):
+                if raw.get(i) is None and desc:
+                    raw[i] = desc
         for i in sample_idx:
             out = raw.get(i)
             style = shot = None
             if isinstance(out, dict):
-                style = _style_vote_from_text(str(out.get("style") or "")) \
-                    or (str(out.get("style")).lower() if str(out.get("style") or "").lower() in ANIMATION_STYLES else None)
-                s = str(out.get("shot") or "").lower().replace("closeup", "close-up")
-                shot = s if s in shots else _shot_from_text(str(out.get("note") or ""))
-                descriptions[i] = str(out.get("note") or "").strip()
+                _raw = str(out.get("style") or "").strip().lower()
+                _note = str(out.get("note") or "")
+                style = _style_vote_from_text(_raw) or _style_vote_from_text(_note) \
+                    or (_raw if _raw in ANIMATION_STYLES else None)
+                s = str(out.get("shot") or "").strip().lower().replace("closeup", "close-up")
+                if s in shots:
+                    shot = s
+                elif "close" in s:
+                    shot = "close-up"
+                elif "wide" in s or "full" in s:
+                    shot = "wide"
+                elif "medium" in s:
+                    shot = "medium"
+                else:
+                    shot = _shot_from_text(_note)
+                descriptions[i] = _note.strip()
             elif out:
                 text = _desc_text(out)
                 style = _style_vote_from_text(text)
@@ -462,7 +502,11 @@ def build_template(meta, scenes, frames=None, frame_style=None):
         except (TypeError, ValueError):
             return None
 
-    width, height, fps = _dim("width"), _dim("height"), _dim("fps")
+    width, height = _dim("width"), _dim("height")
+    try:
+        fps = round(float(meta.get("fps"))) or None
+    except (TypeError, ValueError):
+        fps = None
     if width and height:
         orientation = "portrait" if height > width else "landscape" if width > height else "square"
         import math as _math
@@ -726,6 +770,17 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                          "-frames:v", "1", str(fp)])
                     if res is not None and fp.is_file():
                         frame_paths.append(fp)
+                # Ensure the vision profile is resident BEFORE classifying:
+                # _vlm_classify_frame only checks vlm_available(), and in
+                # steady state :8080 serves the TEXT model, so without this
+                # every vote silently fell back to BLIP captions (caught in
+                # the closing quality pass). ensure_vlm refuses when a
+                # sibling render owns the machine; failure is non-fatal.
+                try:
+                    import episode_producer as _ep
+                    _ep.ensure_vlm()
+                except Exception:  # noqa: BLE001 - classify degrades gracefully
+                    pass
                 # Style classification (animation/video/caption look) from
                 # the actual frames; descriptions ride along aligned.
                 frame_style = _classify_frames(frame_paths)

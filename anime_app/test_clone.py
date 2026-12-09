@@ -313,6 +313,11 @@ class BuildTemplateTests(unittest.TestCase):
             ("Watercolor Soft Dreams", "soft"),
             ("Painterly Paint World", "painterly"),
             ("Gothic Dark Fantasy Tale", "gothic"),
+            ("Pixar 3D Animation Tale", "pixar3d"),
+            ("Stickman Stick Figure Battle", "stickman"),
+            ("Minimalist Explainer Flat Vector", "flat-vector"),
+            ("Claymation Stop Motion", "claymation"),
+            ("16-bit Pixel Art Quest", "pixel"),
             ("A Plain Documentary", "cinematic"),
         ]
         for title, expected in cases:

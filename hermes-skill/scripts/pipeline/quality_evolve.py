@@ -119,7 +119,7 @@ def _image_metrics(img_path):
             _IMAGE_METRICS_WARNED = True
             try:
                 _log(f"  [WARN] image metrics failed ({type(e).__name__}: {e}); "
-                     "using neutral 50s (score/tuner unaffected)", 1)
+                     "using neutral 50s", 1)
             except Exception:
                 pass
         return {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}
@@ -230,6 +230,9 @@ def run_clip_still_checks(queued, scenes, chapter_num):
 
 def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
     """Score the finished episode 0..100 and persist a quality log."""
+    global _IMAGE_METRICS_WARNED, _AUDIO_METRICS_WARNED
+    _IMAGE_METRICS_WARNED = False  # warn-once is per rating, not per process
+    _AUDIO_METRICS_WARNED = False
     _sync()
     images_dir = Path(CONFIG["images_dir"])
     per_scene, img_scores, aud_scores = [], [], []

@@ -37,7 +37,10 @@ _SETTING_SELECT_LABELS = {
     "animation_style": {
         "cinematic": "Cinematic anime", "retro-cel": "Retro 90s cel",
         "painterly": "Painterly light", "gothic": "Dark gothic",
-        "noir": "Ink noir", "soft": "Soft watercolor",
+        "noir": "Ink noir", "soft": "Soft watercolor", "chibi": "Chibi cute",
+        "pixar3d": "Pixar-style 3D", "stickman": "Stickman",
+        "flat-vector": "Flat vector explainer", "claymation": "Claymation",
+        "pixel": "Pixel art 16-bit",
     },
     "platform": {
         "youtube": "YouTube (wide)", "landscape": "Wide screen (16:9)",
