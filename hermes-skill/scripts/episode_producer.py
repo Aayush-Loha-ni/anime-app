@@ -6211,7 +6211,8 @@ def _carry_director_approval(new_dp, prev_dp):
     Returns True when carried."""
     if not prev_dp or not prev_dp.get("owner_approved"):
         return False
-    if prev_dp.get("_chapter_sha256") != new_dp.get("_chapter_sha256"):
+    _prev_stamp = prev_dp.get("_chapter_sha256")
+    if not _prev_stamp or _prev_stamp != new_dp.get("_chapter_sha256"):
         return False
     new_dp["owner_approved"] = prev_dp["owner_approved"]
     return True
@@ -10980,10 +10981,13 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # real H3 clip (not a still-pan) — use it if regen failed, loudly.
             _fb_ok = _h3_fallback_usable(_h3_fallback, _want_sec)
             if not _fb_ok and _h3_fallback is not None \
-                    and Path(_h3_fallback).exists() and _decode_ok(_h3_fallback):
+                    and Path(_h3_fallback).exists():
+                # Header probe only for the log line: the full decode in
+                # _h3_fallback_usable must not run twice on this path.
                 _fb_dur = video_fps_duration(_h3_fallback)[1]
-                log(f"  Scene {scene_num}: kept cached clip is {_fb_dur:.1f}s "
-                    f"vs {_want_sec:.1f}s needed — too short to ship", 1)
+                if _fb_dur > 0 and (_want_sec - _fb_dur) > 2.0:
+                    log(f"  Scene {scene_num}: kept cached clip is {_fb_dur:.1f}s "
+                        f"vs {_want_sec:.1f}s needed — too short to ship", 1)
             if _fb_ok:
                 log(f"  Scene {scene_num}: regeneration failed — using kept "
                     f"cached clip {_h3_fallback.name} (sidecar mismatch)", 1)

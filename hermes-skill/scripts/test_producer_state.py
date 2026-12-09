@@ -1397,6 +1397,9 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
         self.assertFalse(ep._carry_director_approval(
             {"_chapter_sha256": "abc"},
             {"owner_approved": False, "_chapter_sha256": "abc"}))
+        # Both stamps missing must NOT carry (None == None trap).
+        self.assertFalse(ep._carry_director_approval(
+            {}, {"owner_approved": True}))
 
     def test_director_warnings_log_but_never_raise(self):
         bible = {"characters": {"edvyn_crael": {"danbooru_tags": "1boy"}}}

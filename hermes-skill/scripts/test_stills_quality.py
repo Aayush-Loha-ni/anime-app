@@ -571,6 +571,8 @@ class H3CacheSidecarTests(unittest.TestCase):
             # Unreadable/missing relay file: presence stamp (both the
             # validate and write sites apply the same rule, so they agree).
             self.assertIs(ep._relay_stamp(Path(td) / "missing.png"), True)
+            self.assertIs(ep._relay_stamp(True), True)
+            self.assertIs(ep._relay_stamp(td), True)  # a directory: presence
 
     def test_fallback_usable_length_gate(self):
         import tempfile
@@ -582,8 +584,13 @@ class H3CacheSidecarTests(unittest.TestCase):
                     _patch.object(ep, "video_fps_duration",
                                   return_value=(24.0, 8.0)):
                 self.assertTrue(ep._h3_fallback_usable(clip, want_sec=9.0))
+                self.assertTrue(ep._h3_fallback_usable(clip, want_sec=10.0),
+                                "exactly 2s short is within the gate")
                 self.assertFalse(ep._h3_fallback_usable(clip, want_sec=11.0),
                                  "3s short of slot must not ship")
+            with _patch.object(ep, "_decode_ok", return_value=False):
+                self.assertFalse(ep._h3_fallback_usable(clip, want_sec=9.0),
+                                 "undecodable fallback never ships")
             with _patch.object(ep, "_decode_ok", return_value=True), \
                     _patch.object(ep, "video_fps_duration",
                                   return_value=(0.0, 0.0)):
