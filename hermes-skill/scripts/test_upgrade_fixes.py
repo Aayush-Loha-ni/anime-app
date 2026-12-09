@@ -2777,7 +2777,9 @@ class H3RecipeTests(unittest.TestCase):
         cfg = ep._h3_cfg("fast")
         self.assertEqual(cfg["vae"], "minimax_h3_video_vae_int8_convrot.safetensors")
         self.assertEqual(cfg["audio_vae"], "minimax_h3_audio_vae_fp32.safetensors")
-        self.assertEqual(cfg["steps"], 20)
+        # 4 since 2026-12-09 (owner-directed): the loaded turbo LoRA is
+        # native-4-step; 20 steps was the no-LoRA Comfy-Org recipe.
+        self.assertEqual(cfg["steps"], 4)
         self.assertEqual(cfg["sampler"], "res_multistep")
         self.assertEqual(cfg["scheduler"], "simple")
         self.assertEqual(cfg["encoder_device"], "default",

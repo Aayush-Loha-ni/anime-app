@@ -1671,10 +1671,14 @@ def set_progress(phase, current=0, total=0, detail=""):
             # ("3", "4", ...) which never match these names ("images",
             # "clips", ...), so falling back to _RUN_T0 inflated every
             # ETA by all prior phases (ch9 stills: 168m shown vs ~45m true).
-            phase_t0 = _ETA_T0.get(phase, 0.0)
-            if not phase_t0 or (_RUN_T0["t"] and phase_t0 < _RUN_T0["t"]):
-                phase_t0 = now
-                _ETA_T0[phase] = now
+            # An explicit _PHASE_T0[phase] stamp (tests/dashboard) wins.
+            if phase in _PHASE_T0:
+                phase_t0 = _PHASE_T0[phase]
+            else:
+                phase_t0 = _ETA_T0.get(phase, 0.0)
+                if not phase_t0 or (_RUN_T0["t"] and phase_t0 < _RUN_T0["t"]):
+                    phase_t0 = now
+                    _ETA_T0[phase] = now
             phase_elapsed = round(now - phase_t0, 1) if phase_t0 else 0.0
             eta = ""
             if current and total and current < total and phase_elapsed:
