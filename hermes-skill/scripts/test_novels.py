@@ -150,6 +150,15 @@ class NovelRegistryTests(unittest.TestCase):
             "x", encoding="utf-8")
         self.assertEqual([n.id for n in list_novels(self.root)], [])
 
+    def test_discovery_skips_dot_folders(self):
+        # Stranded delete-trash siblings (.name.trash-<hex>) must never
+        # reappear as phantom novels.
+        trash = self.root / "novels" / ".mybook.trash-ab12cd34"
+        (trash / "chapters").mkdir(parents=True)
+        (trash / "novel.json").write_text(
+            json.dumps({"title": "My Book"}), encoding="utf-8")
+        self.assertEqual([n.id for n in list_novels(self.root)], [])
+
     def test_indexed_folder_is_not_discovered_twice(self):
         novel = create_novel("Alpha", root=self.root)
         self.assertEqual([n.id for n in list_novels(self.root)], [novel.id])

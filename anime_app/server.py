@@ -53,7 +53,7 @@ KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
 APP_VERSION = "2.5.0"  # bump at release time; /api/update/check compares against this
 
-_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver"}
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "::1", "tauri.localhost"}
 _CLONE_ANALYZE_LOCK = threading.Lock()  # 1-slot: one yt-dlp analysis at a time
 
 
@@ -330,7 +330,10 @@ def _clone_module():
 
 
 def _get_novel_or_404(novel_id, root=None):
-    novel = novels_module().get_novel(novel_id, root=root)
+    try:
+        novel = novels_module().get_novel(novel_id, root=root)
+    except RuntimeError as e:  # pipeline missing/broken (shims deleted)
+        raise HTTPException(503, f"novel registry unavailable: {e}") from e
     if novel is None:
         raise HTTPException(404, f"unknown novel: {novel_id}")
     return novel
@@ -453,12 +456,16 @@ def _dir_stats(path):
             if not p.is_file() or (_SKIP_DIR_NAMES & set(p.parts)):
                 continue
             # A junction/symlink planted inside would leak the target's
-            # stats (and its files are refused at open time): only
-            # symlink candidates (junctions report is_symlink() True on
-            # Windows) pay a resolve(); plain files count directly.
+            # stats (and its files are refused at open time). Files under
+            # a linked ANCESTOR dir report is_symlink()==False themselves,
+            # so check ancestors too; plain files pay no resolve().
             try:
-                if p.is_symlink() and \
-                        not p.resolve().is_relative_to(base):
+                _anc = p.parent
+                _linked = p.is_symlink()
+                while not _linked and _anc != base and base in _anc.parents:
+                    _linked = _anc.is_symlink()
+                    _anc = _anc.parent
+                if _linked and not p.resolve().is_relative_to(base):
                     continue
                 size += p.stat().st_size
             except OSError:
@@ -557,7 +564,9 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
             with zipfile.ZipFile(dest) as z:
                 cached_copy = z.read("copy.txt").decode(
                     "utf-8", errors="replace")
-            if "missing:" not in cached_copy:
+            # Line-anchored: a prompt mentioning "missing:" mid-line in
+            # the LLM copy must not force a rebuild on every request.
+            if not re.search(r"^missing:", cached_copy, flags=re.MULTILINE):
                 return dest
         except Exception:
             pass  # unreadable cache: rebuild below
@@ -605,7 +614,8 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
             # Episode is already-compressed media: storing it avoids a
             # second full inflate/deflate pass over hundreds of MB.
-            _info = zipfile.ZipInfo(output.name)
+            _info = zipfile.ZipInfo(output.name,
+                                    date_time=time.localtime(output.stat().st_mtime)[:6])
             _info.compress_type = zipfile.ZIP_STORED
             with z.open(_info, "w", force_zip64=True) as _dst, \
                     open(output, "rb") as _src:
@@ -945,6 +955,17 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             rel = p.relative_to(nroot)
             if _SKIP_DIR_NAMES & set(rel.parts):
                 continue
+            # Escaping files under a linked ancestor dir are excluded
+            # from candidates entirely, so `total` never counts them
+            # (plain files pay only is_symlink() probes, no resolve()).
+            _linked = any(nroot.joinpath(*rel.parts[:i]).is_symlink()
+                          for i in range(1, len(rel.parts)))
+            if _linked:
+                try:
+                    if not p.resolve().is_relative_to(nroot):
+                        continue
+                except OSError:
+                    continue
             cands.append((p, rel))
         files = []
         for p, rel in cands[offset:offset + limit]:
@@ -1359,7 +1380,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         return body
 
     @app.get("/api/jobs/{job_id}/kit")
-    def job_kit(job_id: str, refresh: bool = False):
+    def job_kit(request: Request, job_id: str, refresh: bool = False):
         job = get_store().get(job_id)
         if job is None:
             raise HTTPException(404, f"unknown job: {job_id}")
@@ -1372,9 +1393,12 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         # once, then delete the cached zip instead of accumulating
         # one per job on disk. A rebuild on the next request is cheap
         # compared to the disk it frees.
+        # Range/HEAD probes must not consume the one-shot kit: only a
+        # plain full GET deletes it after serving.
+        _consume = request.method == "GET" and "range" not in request.headers
         return FileResponse(kit, media_type="application/zip",
                             filename=f"{job['novel']}_ch{job['chapter']:03d}_kit.zip",
-                            background=Background(_unlink_quiet, kit))
+                            background=Background(_unlink_quiet, kit) if _consume else None)
 
     @app.get("/api/outputs")
     def outputs():
@@ -1489,8 +1513,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
 
         if _busy():
             raise HTTPException(
-                409, "a render for this novel is queued or running -- "
-                     "cancel it before deleting the novel")
+                409, "a render is queued or running -- "
+                     "stop it before deleting a novel")
         target = novel.root.resolve()
         novels_root = novels_module().novels_dir(root).resolve()
         if target.parent != novels_root \
@@ -1498,6 +1522,10 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             raise HTTPException(
                 500, f"refusing to delete unexpected path for {novel_id!r}")
         title = novel.title
+        # Sweep trash stranded by a crash mid-delete (dot-folders are
+        # skipped by novel discovery, but don't accumulate forever).
+        for _stale in novels_root.glob(f".{target.name}.trash-*"):
+            shutil.rmtree(_stale, ignore_errors=True)
         trash = target.with_name(
             f".{target.name}.trash-{uuid.uuid4().hex[:8]}")
         try:
@@ -1512,8 +1540,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 logger.warning("delete_novel: could not restore %s from "
                                "trash %s after render race", target, trash)
             raise HTTPException(
-                409, "a render for this novel is queued or running -- "
-                     "cancel it before deleting the novel")
+                409, "a render is queued or running -- "
+                     "stop it before deleting a novel")
         try:
             shutil.rmtree(trash)
         except OSError as e:

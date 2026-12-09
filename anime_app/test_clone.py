@@ -610,10 +610,20 @@ class SaveLoadListTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(ValueError):
                 clone.save_template(td, {"name": "x" * 101, "settings": {}})
-            with self.assertRaises(ValueError):
-                clone.load_template(td, "x" * 101)
             out = clone.save_template(td, {"name": "x" * 100, "settings": {}})
             self.assertEqual(out["name"], "x" * 100)  # boundary still saves
+
+    def test_legacy_long_name_template_still_loads(self):
+        # The 100-char cap gates new saves only; templates saved before
+        # the cap must remain loadable.
+        with tempfile.TemporaryDirectory() as td:
+            long_name = "y" * 150
+            dest_dir = Path(td) / "templates"
+            dest_dir.mkdir(parents=True)
+            tpl = self._template(long_name, "Legacy")
+            (dest_dir / f"{long_name}.json").write_text(
+                json.dumps(tpl), encoding="utf-8")
+            self.assertEqual(clone.load_template(td, long_name), tpl)
 
     def test_concurrent_saves_same_name_all_succeed(self):
         from concurrent.futures import ThreadPoolExecutor

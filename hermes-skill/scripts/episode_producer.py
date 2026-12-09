@@ -314,8 +314,12 @@ def load_config():
     _DEFAULTS.update(defaults)  # pre-override snapshot for _validate_config
 
     user_config = {}
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+    # Fresh checkout has no live config.json (machine-local/untracked):
+    # seed from the tracked example so bare CLI runs still get defaults.
+    _cfg_path = CONFIG_FILE if CONFIG_FILE.exists() \
+        else CONFIG_FILE.with_name("config.example.json")
+    if _cfg_path.exists():
+        with open(_cfg_path, "r", encoding="utf-8") as f:
             user_config = json.load(f)
         defaults.update(user_config)
 
@@ -6189,6 +6193,19 @@ def _h3_prompt(scene):
     return extend_motion_prompt(prompt, scene)
 
 
+def _relay_stamp(relay):
+    """Fingerprint the relay frame's CONTENT (not just its presence):
+    a regenerated previous clip must not let this scene adopt a clip
+    made against the old relay frame. Path-or-bool accepted."""
+    try:
+        p = Path(relay) if relay else None
+        if p is not None and p.is_file():
+            return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    except (OSError, TypeError, ValueError):
+        pass
+    return bool(relay)
+
+
 def _h3_cache_sidecar_path(clip_path):
     p = Path(clip_path)
     return p.with_name(p.stem + ".h3cache.json")
@@ -6212,7 +6229,8 @@ def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
             "prompt": _h3_prompt(scene),
             "tier": _q,
             "provider": str(CONFIG.get("video_provider", "comfyui") or "comfyui"),
-            "relay": bool(relay),
+            "relay": _relay_stamp(relay),
+            "turbo_strength": CONFIG.get("h3_turbo_strength"),
             "cfg": {k: _cfg.get(k) for k in (
                 "checkpoint", "text_encoder", "vae", "steps", "fps",
                 "width", "height", "sampler", "scheduler",
@@ -9912,8 +9930,10 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 and not _director_package_stale(dp, _dp_text, scenes):
             log(f"  Using existing director's package (version {dp.get('version', '?')})", 1)
         else:
+            _prev_dp = None
             if dp and dp.get("version") != "placeholder":
                 log("  Director's package does not match this chapter/scenes - regenerating", 1)
+                _prev_dp = dp
                 dp = None
             try:
                 chapter_text_for_dp = ""
@@ -9928,6 +9948,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     if isinstance(dp, dict):
                         dp["_chapter_sha256"] = _chapter_content_hash(chapter_text_for_dp)
                         dp["_scenes_sha256"] = _scenes_content_hash(scenes)
+                        # Scene edits alone must not silently drop the
+                        # owner's approval: carry it over when the
+                        # chapter text itself is unchanged.
+                        if _prev_dp and _prev_dp.get("owner_approved") \
+                                and _prev_dp.get("_chapter_sha256") == dp["_chapter_sha256"]:
+                            dp["owner_approved"] = _prev_dp["owner_approved"]
                     save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
                     log("  Director's package generated", 1)
                 else:
@@ -10612,7 +10638,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             _ev0 = _newest(existing_video)
             _still_i = scene_images[i] if i < len(scene_images) else None
             if not _h3_cache_valid(_ev0, scene, still_path=_still_i,
-                                   relay=bool(_relay_for(i))):
+                                   relay=_relay_for(i)):
                 log(f"  Scene {scene_num}: cached clip has no matching H3 "
                     "sidecar (still/prompt/tier changed) - regenerating; "
                     "kept as fallback if regeneration fails", 2)
@@ -10637,10 +10663,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             if _len_stale:
                 log(f"  Scene {scene_num}: cached clip is {_dur_e:.1f}s, "
                     f"narration needs {_want_sec:.1f}s — regenerating", 2)
-                try:
-                    _ev.unlink()
-                except Exception:
-                    pass
+                # Keep as fallback (not deleted): if regen fails, the
+                # length gate below decides whether it may still ship.
+                _h3_fallback = _h3_fallback or _ev
                 existing_video = []
         # ponytail: a cached clip is only reusable if it was made from the
         # STILL THAT IS ON DISK NOW. The clip cache is keyed by filename with
@@ -10917,7 +10942,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         shutil.copy2(clip_path, _cached_h3)
                         _write_h3_cache_sidecar(
                             _cached_h3, scene, still_path=scene_images[i],
-                            relay=bool(relay))
+                            relay=relay)
                     except Exception:
                         pass
                     scene_clips[i] = clip_path
@@ -10928,8 +10953,15 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     continue
             # Best-available: a sidecar-mismatched cache kept above is still a
             # real H3 clip (not a still-pan) — use it if regen failed, loudly.
+            _fb_ok = False
             if _h3_fallback is not None and Path(_h3_fallback).exists() \
                     and _decode_ok(_h3_fallback):
+                _fb_dur = video_fps_duration(_h3_fallback)[1]
+                _fb_ok = _fb_dur <= 0 or (_want_sec - _fb_dur) <= 2.0
+                if not _fb_ok:
+                    log(f"  Scene {scene_num}: kept cached clip is {_fb_dur:.1f}s "
+                        f"vs {_want_sec:.1f}s needed — too short to ship", 1)
+            if _fb_ok:
                 log(f"  Scene {scene_num}: regeneration failed — using kept "
                     f"cached clip {_h3_fallback.name} (sidecar mismatch)", 1)
                 shutil.copy2(_h3_fallback, clip_path)

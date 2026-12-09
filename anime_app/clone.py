@@ -956,11 +956,13 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _safe_template_name(name):
+def _safe_template_name(name, enforce_length=True):
     if not isinstance(name, str) or not name.strip():
         raise ValueError("template name is required")
     cleaned = name.strip()
-    if len(cleaned) > 100:
+    # Length cap gates NEW saves only: templates saved before the cap
+    # must remain loadable.
+    if enforce_length and len(cleaned) > 100:
         raise ValueError(f"template name is too long (max 100 characters): {name!r}")
     if (cleaned in (".", "..") or ".." in cleaned or "/" in cleaned
             or "\\" in cleaned or "\x00" in cleaned
@@ -1015,7 +1017,7 @@ def save_template(root, template):
 
 
 def load_template(root, name):
-    cleaned = _safe_template_name(name)
+    cleaned = _safe_template_name(name, enforce_length=False)
     path = _root(root) / "templates" / f"{cleaned}.json"
     if not path.is_file():
         raise FileNotFoundError(f"template not found: {cleaned}")

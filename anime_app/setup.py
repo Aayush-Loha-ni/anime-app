@@ -289,10 +289,13 @@ def _apply_unlocked(root=None, fields=None, home=None):
             "app (the pipeline ships inside it) or restore the hermes-skill folder")
     template = scripts / "config.template.json"
     dest = scripts / "config.json"
+    example = scripts / "config.example.json"
     if template.is_file():
         base = json.loads(template.read_text(encoding="utf-8-sig"))
     elif dest.is_file():
         base = json.loads(dest.read_text(encoding="utf-8-sig"))
+    elif example.is_file():
+        base = json.loads(example.read_text(encoding="utf-8-sig"))
     else:
         base = {}
     cfg = _substitute(base, root, home)

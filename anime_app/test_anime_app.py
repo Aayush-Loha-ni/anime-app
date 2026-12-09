@@ -207,6 +207,10 @@ class JobLifecycleTests(AnimeAppCase):
                 "Origin": "https://evil.example.com",
                 "Host": "evil.example.com"})
             self.assertEqual(r.status_code, 200, r.text)
+            # IPv6 loopback and Tauri's webview origin are local too.
+            r = client.post("/api/jobs", json=payload, headers={
+                "Host": "[::1]:8010"})
+            self.assertIn(r.status_code, (200, 202), r.text)
 
     def test_override_caps_reject_oversized_music_and_voice_speeds(self):
         with self.make_client() as client:

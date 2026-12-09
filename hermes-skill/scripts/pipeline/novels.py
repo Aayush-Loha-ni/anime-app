@@ -267,7 +267,10 @@ def list_novels(root: Path | str | None = None) -> list[Novel]:
         seen_roots.add(rkey)
     novels_root = base / "novels"
     if novels_root.is_dir():
-        for folder in sorted(p for p in novels_root.iterdir() if p.is_dir()):
+        # Dot-folders are never novels (.mybook.trash-* delete leftovers
+        # would otherwise reappear as phantom novels).
+        for folder in sorted(p for p in novels_root.iterdir()
+                             if p.is_dir() and not p.name.startswith(".")):
             rkey = folder.resolve()
             if rkey in seen_roots:
                 continue
