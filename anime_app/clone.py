@@ -218,10 +218,170 @@ def _frame_parts(frames):
     return colors, descriptions
 
 
-def build_template(meta, scenes, frames=None):
+ANIMATION_STYLES = ["cinematic", "retro-cel", "painterly", "gothic",
+                    "noir", "soft", "chibi"]
+
+
+def _style_vote_from_text(text):
+    """Map free text (VLM reply / caption) to one of ANIMATION_STYLES."""
+    t = str(text or "").lower()
+    checks = [
+        ("retro-cel", ("retro-cel", "retro cel", "90s anime", "cel-shaded",
+                       "hand-drawn cel")),
+        ("chibi", ("chibi", "super-deformed", "super deformed", "kawaii")),
+        ("noir", ("noir", "film noir", "black and white", "monochrome detective")),
+        ("gothic", ("gothic", "dark fantasy")),
+        ("painterly", ("painterly", "oil painting", "impasto")),
+        ("soft", ("watercolor", "watercolour", "soft pastel", "pastel")),
+        ("cinematic", ("cinematic", "photoreal", "3d render", "cgi",
+                       "live-action", "live action")),
+    ]
+    for style, kws in checks:
+        if any(k in t for k in kws):
+            return style
+    return None
+
+
+def _shot_from_text(text):
+    t = str(text or "").lower()
+    if any(k in t for k in ("close-up", "closeup", "close up", "face fills",
+                            "head and shoulders")):
+        return "close-up"
+    if any(k in t for k in ("wide shot", "establishing", "full body",
+                            "wide angle", "aerial", "landscape view")):
+        return "wide"
+    return None
+
+
+def _vlm_classify_frame(path):
+    """One VLM call classifying a frame (style forced-choice + shot + note).
+
+    Returns {"style","shot","note"} or None (VLM unavailable/failure).
+    Uses the producer's vision chat path (json_util.oai_chat + image part),
+    same as vlm_grade_image, with our own style prompt."""
+    try:
+        import episode_producer as ep
+    except Exception:  # noqa: BLE001 - VLM is optional
+        return None
+    try:
+        if not ep.vlm_available():
+            return None
+        from json_util import oai_chat, oai_image_part
+        import base64 as _b64
+        with open(path, "rb") as f:
+            b64 = _b64.b64encode(f.read()).decode()
+        txt = oai_chat(ep._llm_base(), [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text":
+                    "Classify this anime/video frame. Reply ONLY valid JSON: "
+                    '{"style": "cinematic|retro-cel|painterly|gothic|noir|soft|chibi", '
+                    '"shot": "wide|medium|close-up", "note": "max 8 words on look and palette"}. '
+                    "Style guide: cinematic=filmic/photoreal/3D; retro-cel=90s hand-drawn cel; "
+                    "painterly=painted/oil; gothic=dark-fantasy ornate; "
+                    "noir=high-contrast detective mood; soft=watercolor pastel gentle; "
+                    "chibi=cute super-deformed characters."},
+                oai_image_part(b64)]}],
+            timeout=90, max_tokens=120,
+            model=ep._pick_vlm() or ep._llm_model(),
+            api_key=ep.CONFIG.get("llm_api_key") or None)
+        m = re.search(r"\{.*\}", txt or "", flags=re.DOTALL)
+        if not m:
+            return None
+        data = json.loads(m.group(0))
+        if not isinstance(data, dict):
+            return None
+        return data
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _classify_frames(paths, describer=None, color_fn=None):
+    """Aggregate frame color + VLM style votes over sampled frame paths.
+
+    Returns {animation_style, votes, avg_color, brightness, saturation,
+    shot_scale, descriptions} with descriptions aligned to `paths`.
+    VLM calls are capped at 8 evenly-spaced frames; color is cheap and
+    computed for all. describer(path) -> dict|str|None is injectable
+    for tests; default is the producer VLM forced-choice call, falling
+    back to the captioner descriptions when the VLM is unavailable."""
+    import colorsys
+    describer = describer or _vlm_classify_frame
+    color_fn = color_fn or _frame_avg_color
+    paths = list(paths or [])
+    colors = []
+    for p in paths:
+        try:
+            c = color_fn(str(p))
+        except Exception:  # noqa: BLE001
+            c = None
+        if c and len(c) >= 3:
+            try:
+                colors.append([max(0, min(255, int(round(float(x))))) for x in c[:3]])
+            except (TypeError, ValueError):
+                pass
+    avg_color = None
+    if colors:
+        avg_color = [int(round(sum(c[i] for c in colors) / len(colors)))
+                     for i in range(3)]
+    votes = {}
+    shots = {"wide": 0, "medium": 0, "close-up": 0}
+    descriptions = [""] * len(paths)
+    if paths:
+        if len(paths) <= 8:
+            sample_idx = list(range(len(paths)))
+        else:
+            sample_idx = sorted({round(i * (len(paths) - 1) / 7) for i in range(8)})
+        raw = {}
+        for i in sample_idx:
+            try:
+                raw[i] = describer(str(paths[i]))
+            except Exception:  # noqa: BLE001
+                raw[i] = None
+        if all(v is None for v in raw.values()):
+            for i, desc in zip(sample_idx, _describe_frames([paths[i] for i in sample_idx])):
+                raw[i] = desc or None
+        for i in sample_idx:
+            out = raw.get(i)
+            style = shot = None
+            if isinstance(out, dict):
+                style = _style_vote_from_text(str(out.get("style") or "")) \
+                    or (str(out.get("style")).lower() if str(out.get("style") or "").lower() in ANIMATION_STYLES else None)
+                s = str(out.get("shot") or "").lower().replace("closeup", "close-up")
+                shot = s if s in shots else _shot_from_text(str(out.get("note") or ""))
+                descriptions[i] = str(out.get("note") or "").strip()
+            elif out:
+                text = _desc_text(out)
+                style = _style_vote_from_text(text)
+                shot = _shot_from_text(text)
+                descriptions[i] = text
+            if style in ANIMATION_STYLES:
+                votes[style] = votes.get(style, 0) + 1
+            if shot in shots:
+                shots[shot] += 1
+    winner = None
+    if votes:
+        winner = max(ANIMATION_STYLES,
+                     key=lambda s: (votes.get(s, 0), -ANIMATION_STYLES.index(s)))
+        if not votes.get(winner):
+            winner = None
+    brightness = saturation = None
+    if avg_color is not None:
+        _h, _s, _v = colorsys.rgb_to_hsv(avg_color[0] / 255, avg_color[1] / 255,
+                                         avg_color[2] / 255)
+        brightness = round(_v * 100, 1)
+        saturation = round(_s * 100, 1)
+    return {"animation_style": winner, "votes": votes, "avg_color": avg_color,
+            "brightness": brightness, "saturation": saturation,
+            "shot_scale": shots, "descriptions": descriptions}
+
+
+def build_template(meta, scenes, frames=None, frame_style=None):
     """Build the exact template dict from meta + scenes (+ optional frames).
 
     frames: iterable of [r,g,b] or {"avg_color":[r,g,b],"description":str}.
+    frame_style: output of _classify_frames (VLM votes + color stats);
+    its animation_style wins over the keyword heuristic when present.
     Settings heuristic (deterministic): beat_min_sec =
     clamp(avg_scene_sec*0.5, 1.0, 8.0) rounded 1dp; animation_style by
     keyword hits in title+hook+sample_descriptions using _STYLE_KEYWORDS
@@ -229,7 +389,9 @@ def build_template(meta, scenes, frames=None):
     watercolor/soft->soft, gothic/dark fantasy->gothic,
     paint/painterly->painterly, else cinematic); caption_outline by
     avg_color luminance (0.2126R+0.7152G+0.0722B): <64->8, <128->6,
-    <192->4, else 2; 5 when no frames/colors.
+    <192->4, else 2; 5 when no frames/colors. video_style/caption_style
+    sections summarize aspect/fps/color/shot-scale and caption settings
+    so a saved template describes the source's look, not just pacing.
     """
     meta = meta if isinstance(meta, dict) else {}
     norm_scenes = []
@@ -263,6 +425,11 @@ def build_template(meta, scenes, frames=None):
     if colors:
         avg_color = [max(0, min(255, int(round(sum(c[i] for c in colors) / len(colors)))))
                      for i in range(3)]
+    fs = frame_style if isinstance(frame_style, dict) else {}
+    if avg_color is None and fs.get("avg_color"):
+        avg_color = fs["avg_color"]
+    if not descriptions and fs.get("descriptions"):
+        descriptions = [str(d) for d in fs["descriptions"] if str(d).strip()]
 
     haystack = " ".join([title, hook] + descriptions).lower()
     animation_style, best = "cinematic", 0
@@ -270,11 +437,44 @@ def build_template(meta, scenes, frames=None):
         score = sum(haystack.count(kw) for kw in keywords)
         if score > best:
             animation_style, best = style, score
+    if fs.get("animation_style") in ANIMATION_STYLES:
+        animation_style = fs["animation_style"]  # VLM frame votes win over keywords
+    votes = fs.get("votes") if isinstance(fs.get("votes"), dict) else {}
+    import colorsys as _colorsys
+    if fs.get("brightness") is not None and fs.get("saturation") is not None:
+        brightness, saturation = fs["brightness"], fs["saturation"]
+    elif avg_color is not None:
+        _h, _s, _v = _colorsys.rgb_to_hsv(avg_color[0] / 255, avg_color[1] / 255,
+                                          avg_color[2] / 255)
+        brightness, saturation = round(_v * 100, 1), round(_s * 100, 1)
+    else:
+        brightness = saturation = None
     if avg_color is None:
         caption_outline = 5
     else:
         luminance = 0.2126 * avg_color[0] + 0.7152 * avg_color[1] + 0.0722 * avg_color[2]
         caption_outline = 8 if luminance < 64 else 6 if luminance < 128 else 4 if luminance < 192 else 2
+
+    def _dim(key):
+        try:
+            v = int(float(meta.get(key)))
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    width, height, fps = _dim("width"), _dim("height"), _dim("fps")
+    if width and height:
+        orientation = "portrait" if height > width else "landscape" if width > height else "square"
+        import math as _math
+        _g = _math.gcd(width, height)
+        _rw, _rh = width // _g, height // _g
+        aspect_ratio = f"{_rw}:{_rh}" if _rw <= 32 and _rh <= 32 else f"{width / height:.2f}:1"
+    else:
+        aspect_ratio, orientation = None, "unknown"
+    shot_scale = fs.get("shot_scale") if isinstance(fs.get("shot_scale"), dict) \
+        else {"wide": 0, "medium": 0, "close-up": 0}
+    margin_v = 320 if orientation == "portrait" else 0
+    kinetic = bool(avg_scene_sec and avg_scene_sec < 3.5)
 
     duration_out = int(duration_s) if float(duration_s).is_integer() else round(duration_s, 3)
     name = slugify(title)[:40].rstrip("-") or "untitled"
@@ -294,13 +494,36 @@ def build_template(meta, scenes, frames=None):
             "hook": hook,
         },
         "style": {
+            "animation_style": animation_style,
             "avg_color": avg_color,
+            "brightness": brightness,
+            "saturation": saturation,
             "sample_descriptions": descriptions,
+            "votes": votes,
+        },
+        "video_style": {
+            "aspect_ratio": aspect_ratio,
+            "orientation": orientation,
+            "width": width,
+            "height": height,
+            "fps": fps,
+            "avg_color": avg_color,
+            "brightness": brightness,
+            "saturation": saturation,
+            "shot_scale": shot_scale,
+        },
+        "caption_style": {
+            "outline": caption_outline,
+            "margin_v": margin_v,
+            "kinetic": kinetic,
+            "subtitles": True,
         },
         "settings": {
             "beat_min_sec": round(max(1.0, min(8.0, avg_scene_sec * 0.5)), 1),
             "animation_style": animation_style,
             "caption_outline": caption_outline,
+            "caption_safe_margin_v": margin_v,
+            "kinetic_captions": kinetic,
         },
     }
 
@@ -473,9 +696,13 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
             "author": str(raw_meta.get("author") or raw_meta.get("uploader")
                           or raw_meta.get("channel") or ""),
             "duration_s": raw_meta.get("duration") or 0,
+            "width": raw_meta.get("width"),
+            "height": raw_meta.get("height"),
+            "fps": raw_meta.get("fps"),
         }
 
         frame_infos = None
+        frame_style = None
         if include_frames:
             frame_infos = []  # best effort: any failure still returns a template
             vid = tmp / "vid.mp4"
@@ -499,8 +726,11 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                          "-frames:v", "1", str(fp)])
                     if res is not None and fp.is_file():
                         frame_paths.append(fp)
-                descriptions = _describe_frames(frame_paths)
-                for fp, desc in zip(frame_paths, descriptions):
+                # Style classification (animation/video/caption look) from
+                # the actual frames; descriptions ride along aligned.
+                frame_style = _classify_frames(frame_paths)
+                for fp, desc in zip(frame_paths,
+                                    frame_style.get("descriptions") or []):
                     info = {}
                     color = _frame_avg_color(fp)
                     if color is not None:
@@ -508,7 +738,8 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                     if desc:
                         info["description"] = desc
                     frame_infos.append(info)
-        return build_template(meta, scenes, frames=frame_infos)
+        return build_template(meta, scenes, frames=frame_infos,
+                              frame_style=frame_style)
     finally:
         if own_tmp:
             shutil.rmtree(tmp, ignore_errors=True)

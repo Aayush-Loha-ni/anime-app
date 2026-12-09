@@ -393,7 +393,7 @@
     </section>
     <section class="panel" id="panel-clone">
       <h2>Clone a style</h2>
-      <p class="hint">Analyze a YouTube video to copy its pacing and look as a reusable template.</p>
+      <p class="hint">Analyze a YouTube video to copy its animation style, video style (aspect, fps, color, shots) and caption style as a reusable template. Frames are sampled — this can take a minute or two.</p>
       <label for="clone-template-select">Saved template</label>
       <select id="clone-template-select"><option value="">— none —</option></select>
       <label for="clone-url">YouTube video</label>
@@ -2461,18 +2461,22 @@ if ($("clone-analyze")) $("clone-analyze").onclick = async () => {
     const r = await api("/api/clone/analyze", { method: "POST",
       headers: { "Content-Type": "application/json" },
       signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(300000) : undefined,
-      body: JSON.stringify({ url, include_frames: false }) });
+      body: JSON.stringify({ url, include_frames: true }) });  // frames drive animation/video/caption style
     const t = await r.json();
     applyCloneTemplate(t, t.name);  // active immediately; Save persists it
     const src = t.source || {}, pac = t.pacing || {}, sty = t.style || {}, set = t.settings || {};
-    const styleKey = set.animation_style || "";
+    const vs = t.video_style || {}, cs = t.caption_style || {};
+    const styleKey = sty.animation_style || set.animation_style || "";
     const styleLabel = (ANIM_STYLES.find(s => s.k === styleKey) || {}).label || styleKey ||
       (Array.isArray(sty.sample_descriptions) ? sty.sample_descriptions[0] : "") || "—";
+    const shots = vs.shot_scale || {};
     const lines = [
       src.title || "(untitled)",
       `Duration ${fmtClockSecs(src.duration_s || 0)} · Scenes ${pac.scenes ?? "—"} · Avg scene ${pac.avg_scene_sec != null ? Math.round(pac.avg_scene_sec) + "s" : "—"}`,
       pac.hook ? `Hook: ${pac.hook}` : null,
-      `Style: ${styleLabel}`,
+      `Animation style: ${styleLabel}`,
+      `Video style: ${vs.aspect_ratio || vs.orientation || "—"}${vs.fps ? ` · ${vs.fps}fps` : ""}${vs.brightness != null ? ` · brightness ${Math.round(vs.brightness)}` : ""}${vs.saturation != null ? ` · saturation ${Math.round(vs.saturation)}` : ""}${shots.wide || shots.medium || shots["close-up"] ? ` · shots W${shots.wide || 0}/M${shots.medium || 0}/CU${shots["close-up"] || 0}` : ""}`,
+      `Caption style: outline ${cs.outline ?? "—"}${cs.margin_v ? ` · margin ${cs.margin_v}` : ""}${cs.kinetic ? " · kinetic" : ""}`,
     ].filter(Boolean);
     const box = $("clone-summary");
     box.textContent = lines.join("\n");

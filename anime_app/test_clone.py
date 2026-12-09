@@ -199,6 +199,48 @@ class SegmentScenesTests(unittest.TestCase):
         self.assertEqual(clone.segment_scenes([]), [])
 
 
+class ClassifyFramesTests(unittest.TestCase):
+    def test_votes_shots_and_color_stats(self):
+        outs = iter([
+            {"style": "noir", "shot": "close-up", "note": "dark alley rain"},
+            {"style": "noir", "shot": "wide", "note": "city night wide"},
+            {"style": "cinematic", "shot": "medium", "note": "street scene"},
+        ])
+        summary = clone._classify_frames(
+            ["a.jpg", "b.jpg", "c.jpg"],
+            describer=lambda p: next(outs),
+            color_fn=lambda p: [255, 0, 0])
+        self.assertEqual(summary["animation_style"], "noir")
+        self.assertEqual(summary["votes"], {"noir": 2, "cinematic": 1})
+        self.assertEqual(summary["shot_scale"],
+                         {"wide": 1, "medium": 1, "close-up": 1})
+        self.assertEqual(summary["avg_color"], [255, 0, 0])
+        self.assertEqual(summary["brightness"], 100.0)
+        self.assertEqual(summary["saturation"], 100.0)
+        self.assertEqual(summary["descriptions"],
+                         ["dark alley rain", "city night wide", "street scene"])
+
+    def test_frame_style_wins_and_derives_video_caption_style(self):
+        tpl = clone.build_template(
+            {"title": "Plain Day", "duration_s": 100, "width": 720,
+             "height": 1280, "fps": 30},
+            [{"start": 0.0, "end": 2.0, "text": "quick beat one"},
+             {"start": 2.0, "end": 4.0, "text": "quick beat two"}],
+            frame_style={"animation_style": "chibi", "votes": {"chibi": 3},
+                         "avg_color": [240, 220, 200], "brightness": 94.1,
+                         "saturation": 16.7,
+                         "shot_scale": {"wide": 0, "medium": 1, "close-up": 2},
+                         "descriptions": ["cute character smiling"]})
+        self.assertEqual(tpl["settings"]["animation_style"], "chibi")
+        self.assertEqual(tpl["video_style"]["aspect_ratio"], "9:16")
+        self.assertEqual(tpl["video_style"]["orientation"], "portrait")
+        self.assertEqual(tpl["video_style"]["fps"], 30)
+        self.assertEqual(tpl["caption_style"]["margin_v"], 320)
+        self.assertEqual(tpl["settings"]["caption_safe_margin_v"], 320)
+        self.assertTrue(tpl["settings"]["kinetic_captions"])  # avg 2s scenes
+        self.assertEqual(tpl["style"]["brightness"], 94.1)
+
+
 class BuildTemplateTests(unittest.TestCase):
     def test_pacing_math_and_exact_shape(self):
         meta = {"title": "Plain Journey", "url": WATCH,
@@ -214,17 +256,30 @@ class BuildTemplateTests(unittest.TestCase):
         ]
         # Hand-computed: durations 6+10 -> avg 8.0; 24 words / 48s -> 0.5.
         tpl = clone.build_template(meta, scenes)
-        self.assertEqual(set(tpl), {"name", "source", "pacing", "style", "settings"})
+        self.assertEqual(set(tpl), {"name", "source", "pacing", "style",
+                                    "video_style", "caption_style", "settings"})
         self.assertEqual(tpl["name"], "plain-journey")
         self.assertEqual(tpl["source"], {"title": "Plain Journey", "url": WATCH,
                                          "author": "Maker", "duration_s": 48})
         self.assertEqual(tpl["pacing"], {
             "scenes": 2, "avg_scene_sec": 8.0, "words_per_sec": 0.5,
             "hook": scenes[0]["text"]})
-        self.assertEqual(tpl["style"], {"avg_color": None, "sample_descriptions": []})
+        self.assertEqual(tpl["style"], {
+            "animation_style": "cinematic", "avg_color": None,
+            "brightness": None, "saturation": None,
+            "sample_descriptions": [], "votes": {}})
+        self.assertEqual(tpl["video_style"], {
+            "aspect_ratio": None, "orientation": "unknown", "width": None,
+            "height": None, "fps": None, "avg_color": None,
+            "brightness": None, "saturation": None,
+            "shot_scale": {"wide": 0, "medium": 0, "close-up": 0}})
+        self.assertEqual(tpl["caption_style"], {
+            "outline": 5, "margin_v": 0, "kinetic": False, "subtitles": True})
         self.assertEqual(tpl["settings"], {"beat_min_sec": 4.0,
                                            "animation_style": "cinematic",
-                                           "caption_outline": 5})
+                                           "caption_outline": 5,
+                                           "caption_safe_margin_v": 0,
+                                           "kinetic_captions": False})
 
     def test_hook_truncated_and_duration_falls_back_to_scenes(self):
         text = " ".join(["word"] * 40)  # 199 chars, 40 words
@@ -303,14 +358,17 @@ class AnalyzeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tpl = clone.analyze(f"https://youtu.be/{VID}", runner=runner,
                                 workdir=str(Path(td) / "work"))
-        self.assertEqual(set(tpl), {"name", "source", "pacing", "style", "settings"})
+        self.assertEqual(set(tpl), {"name", "source", "pacing", "style",
+                                    "video_style", "caption_style", "settings"})
         self.assertEqual(tpl["name"], "dark-night-journey")
         self.assertEqual(tpl["source"], {"title": "Dark Night Journey",
                                          "url": WATCH, "author": "Maker",
                                          "duration_s": 16})
         self.assertEqual(tpl["pacing"]["scenes"], 2)
         self.assertEqual(tpl["pacing"]["hook"], "Hello world second line here")
-        self.assertEqual(tpl["style"], {"avg_color": None, "sample_descriptions": []})
+        self.assertEqual(tpl["style"]["animation_style"], "noir")
+        self.assertEqual(tpl["style"]["avg_color"], None)
+        self.assertEqual(tpl["style"]["sample_descriptions"], [])
         self.assertEqual(tpl["settings"]["animation_style"], "noir")
         joined = [" ".join(c) for c in runner.calls]
         self.assertTrue(any("--dump-json" in c for c in joined), joined)
@@ -322,7 +380,8 @@ class AnalyzeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tpl = clone.analyze(WATCH, include_frames=True, runner=runner,
                                 workdir=str(Path(td) / "work"))
-        self.assertEqual(tpl["style"], {"avg_color": None, "sample_descriptions": []})
+        self.assertEqual(tpl["style"]["avg_color"], None)
+        self.assertEqual(tpl["style"]["sample_descriptions"], [])
         self.assertEqual(tpl["pacing"]["scenes"], 2)
 
     def test_no_captions_file_is_value_error(self):
