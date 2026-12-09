@@ -201,9 +201,10 @@ class MutatingEndpointTests(unittest.TestCase):
             hint = (spec.get("hint") or "")
             with self.subTest(key=spec["key"]):
                 if spec["key"] == "h3_steps":
-                    # The verified recipe is 20 steps; the hint used to
-                    # recommend 8, which the producer's own defaults record as
-                    # producing clips that ignore the reference still. Check the
+                    # Shipped steps are 4 (turbo-LoRA native since
+                    # 2026-12-09); the hint used to recommend 8, which the
+                    # producer's own defaults record as producing clips
+                    # that ignore the reference still. Check the
                     # rule, not a magic digit: a hint that calls any value
                     # "recommended" while the shipped value differs is wrong.
                     recommended = hint.lower()

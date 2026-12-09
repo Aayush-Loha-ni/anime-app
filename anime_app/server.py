@@ -640,6 +640,15 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
 
                     def _eager():
                         try:
+                            # Re-check inside the thread: a render (or the
+                            # watchdog stand-down) may have begun after the
+                            # lifespan pre-check, and double-spawning
+                            # llama/TTS mid-render steals VRAM.
+                            _owns = getattr(sup, "_watchdog_owns", None)
+                            if get_store().has_active() \
+                                    or jobs.foreign_render_alive(root=root) \
+                                    or (_owns is not None and _owns()):
+                                return
                             starter(want)
                         except Exception:
                             logger.exception("eager service start failed")
@@ -912,6 +921,9 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                             continue
                         if at < started_f - 120:
                             continue
+                        _end = finished_f or time.time()
+                        if at > _end + 120:
+                            continue  # later render's phases (perf_log keeps 200)
                         sec = e.get("seconds")
                         if isinstance(sec, bool) \
                                 or not isinstance(sec, (int, float)):
@@ -939,11 +951,18 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 if isinstance(prog, dict):
                     hb = float(prog.get("heartbeat") or 0)
                     phase = str(prog.get("phase") or "")
-                    if phase and hb and time.time() - hb <= 120:
+                    _age = time.time() - hb
+                    # Long silent phases (clip waits poll ComfyUI for
+                    # minutes with no beats): accept a 1200s-old heartbeat
+                    # (render_alive's window) and extrapolate seconds.
+                    if phase and hb and _age <= 1200:
+                        _base = prog.get("phase_elapsed_s")
+                        _secs = (float(_base) + max(0.0, _age)) \
+                            if isinstance(_base, (int, float)) and not isinstance(_base, bool) else 0
                         current = {
                             "phase": phase,
                             "label": _PROGRESS_LABELS.get(phase, phase),
-                            "seconds": prog.get("phase_elapsed_s") or 0}
+                            "seconds": round(_secs, 1)}
             except Exception:
                 current = None
         return {"job_id": job.get("id") or job_id,

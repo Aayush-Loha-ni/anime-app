@@ -2390,7 +2390,7 @@ function fillPresets() {
   const keep = sel.value;  // cross-tab rebuild must not drop a pending pick
   sel.innerHTML = '<option value="">— none —</option>' +
     Object.keys(p).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
-  if (keep && Object.hasOwn(p, keep)) sel.value = keep;
+  if (keep && Object.prototype.hasOwnProperty.call(p, keep)) sel.value = keep;
 }
 $("preset-save").onclick = () => {
   const name = $("preset-name").value.trim();
@@ -2460,9 +2460,10 @@ if ($("clone-analyze")) $("clone-analyze").onclick = async () => {
   try {
     const r = await api("/api/clone/analyze", { method: "POST",
       headers: { "Content-Type": "application/json" },
+      signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(300000) : undefined,
       body: JSON.stringify({ url, include_frames: false }) });
     const t = await r.json();
-    cloneTemplate = t;
+    applyCloneTemplate(t, t.name);  // active immediately; Save persists it
     const src = t.source || {}, pac = t.pacing || {}, sty = t.style || {}, set = t.settings || {};
     const styleKey = set.animation_style || "";
     const styleLabel = (ANIM_STYLES.find(s => s.k === styleKey) || {}).label || styleKey ||

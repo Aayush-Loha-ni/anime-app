@@ -3626,8 +3626,9 @@ class CloneTimingsEagerStartTests(AnimeAppCase):
             {"phase": "3", "label": "Stills", "seconds": 45},
             {"phase": "9x", "label": "9x", "seconds": 3},
         ])
-        self.assertEqual(body["current"], {
-            "phase": "images", "label": "Stills", "seconds": 33.5})
+        self.assertEqual(body["current"]["phase"], "images")
+        self.assertEqual(body["current"]["label"], "Stills")
+        self.assertAlmostEqual(body["current"]["seconds"], 33.5, delta=1.0)
 
     def test_job_timings_unknown_and_unreadable_perf(self):
         started = time.time() - 3600
@@ -3670,6 +3671,51 @@ class CloneTimingsEagerStartTests(AnimeAppCase):
                                return_value={}) as start_mock, \
                 mock.patch.object(clients, "health", return_value=ok):
             with self._client(_FakeStore(active=True),
+                              supervisor_enabled=True) as client:
+                self.assertEqual(client.get("/api/health").status_code, 200)
+                time.sleep(0.5)
+        start_mock.assert_not_called()
+
+    def test_job_timings_excludes_later_render_phases(self):
+        started = time.time() - 7200
+
+        def at(epoch):
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(epoch))
+
+        job = {"id": "job-done2", "status": "completed",
+               "started_at": started, "finished_at": started + 1800}
+        (self.root / "perf_log.json").write_text(json.dumps([
+            {"phase": "1", "seconds": 10, "at": at(started + 600)},
+            {"phase": "3", "seconds": 99, "at": at(started + 1800 + 3600)},
+        ]), encoding="utf-8")
+        with self._client(_FakeStore(job=job)) as client:
+            r = client.get("/api/jobs/job-done2/timings")
+            self.assertEqual(r.status_code, 200, r.text)
+            phases = r.json()["phases"]
+        self.assertEqual([p["phase"] for p in phases], ["1"])
+
+    def test_job_timings_stale_heartbeat_still_reports_current(self):
+        job = {"id": "job-live", "status": "running",
+               "started_at": time.time() - 900, "finished_at": None}
+        (self.root / "perf_log.json").write_text("[]", encoding="utf-8")
+        (self.root / "progress_live.json").write_text(json.dumps({
+            "phase": "clips", "phase_elapsed_s": 120,
+            "heartbeat": time.time() - 600}), encoding="utf-8")
+        with self._client(_FakeStore(job=job)) as client:
+            r = client.get("/api/jobs/job-live/timings")
+            self.assertEqual(r.status_code, 200, r.text)
+            current = r.json()["current"]
+        self.assertIsNotNone(current)
+        self.assertEqual(current["phase"], "clips")
+        self.assertTrue(700 <= current["seconds"] <= 760, current)
+
+    def test_eager_start_skipped_when_watchdog_owns(self):
+        (self.root / "watchdog.lock").mkdir()  # fresh heartbeat: bat owns recovery
+        ok = {k: {"ok": True} for k in ("llm", "tts", "comfyui", "dashboard")}
+        with mock.patch.object(server_mod.setup_mod, "start_services",
+                               return_value={}) as start_mock, \
+                mock.patch.object(clients, "health", return_value=ok):
+            with self._client(_FakeStore(active=False),
                               supervisor_enabled=True) as client:
                 self.assertEqual(client.get("/api/health").status_code, 200)
                 time.sleep(0.5)

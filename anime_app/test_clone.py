@@ -347,6 +347,18 @@ class AnalyzeTests(unittest.TestCase):
                               workdir=str(Path(td) / "work"))
         self.assertIn("yt-dlp not found", str(cm.exception))
 
+    def test_runner_timeout_is_runtime_error(self):
+        import subprocess
+
+        def slow_runner(cmd, **kw):
+            raise subprocess.TimeoutExpired(cmd, timeout=kw.get("timeout", 120))
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(RuntimeError) as cm:
+                clone.analyze(WATCH, runner=slow_runner,
+                              workdir=str(Path(td) / "work"))
+        self.assertIn("timed out", str(cm.exception))
+
     def test_bad_url_never_calls_runner(self):
         runner = make_analyze_runner()
         with self.assertRaises(ValueError):
@@ -405,6 +417,23 @@ class SaveLoadListTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         clone.load_template(td, bad)
             self.assertFalse((Path(td) / "evil.json").exists())
+
+    def test_reserved_and_nondict_settings_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(ValueError):
+                clone.save_template(td, {"name": "CON", "settings": {}})
+            with self.assertRaises(ValueError):
+                clone.save_template(td, {"name": "ok-name", "settings": "nope"})
+
+    def test_list_name_comes_from_filename_not_body(self):
+        with tempfile.TemporaryDirectory() as td:
+            clone.save_template(td, self._template("file-name", "T"))
+            p = Path(td) / "templates" / "file-name.json"
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["name"] = "body-name"
+            p.write_text(json.dumps(data), encoding="utf-8")
+            listed = clone.list_templates(td)
+            self.assertEqual(listed[0]["name"], "file-name")
 
     def test_save_requires_name_and_settings(self):
         with tempfile.TemporaryDirectory() as td:

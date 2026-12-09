@@ -308,6 +308,7 @@ def build_template(meta, scenes, frames=None):
 def _default_runner(cmd, **kwargs):
     kwargs.setdefault("capture_output", True)
     kwargs.setdefault("text", True)
+    kwargs.setdefault("timeout", 120)
     return subprocess.run(cmd, **kwargs)
 
 
@@ -318,7 +319,10 @@ def _stderr_tail(result, limit=500):
 
 def _run_or_raise(runner, cmd, step):
     try:
-        result = runner(cmd, capture_output=True, text=True)
+        result = runner(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"yt-dlp timed out during {step} (>{e.timeout}s)") from e
     except FileNotFoundError as e:
         raise RuntimeError(f"yt-dlp failed during {step}: yt-dlp not found ({e})") from e
     except OSError as e:
@@ -330,9 +334,9 @@ def _run_or_raise(runner, cmd, step):
     return result
 
 
-def _run_best_effort(runner, cmd):
+def _run_best_effort(runner, cmd, timeout=120):
     try:
-        result = runner(cmd, capture_output=True, text=True)
+        result = runner(cmd, capture_output=True, text=True, timeout=timeout)
     except Exception:  # noqa: BLE001 - frames are optional by design
         return None
     return result if getattr(result, "returncode", 1) == 0 else None
@@ -478,7 +482,8 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
             dl = _run_best_effort(
                 runner,
                 ["yt-dlp", "-f", "bv*[height<=480]+ba/b[height<=480]",
-                 "--merge-output-format", "mp4", "-o", str(vid), normalized])
+                 "--merge-output-format", "mp4", "-o", str(vid), normalized],
+                timeout=600)
             if dl is not None and vid.is_file():
                 if len(scenes) <= 12:
                     picked = list(range(len(scenes)))
@@ -517,6 +522,10 @@ def _safe_template_name(name):
             or "\\" in cleaned or "\x00" in cleaned
             or Path(cleaned).name != cleaned):
         raise ValueError(f"invalid template name: {name!r}")
+    if cleaned.split(".")[0].upper() in (
+            {"CON", "PRN", "AUX", "NUL"}
+            | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}):
+        raise ValueError(f"invalid template name (Windows reserved): {name!r}")
     return cleaned
 
 
@@ -529,8 +538,9 @@ def _root(root):
 
 def save_template(root, template):
     """Write <root>/templates/<name>.json atomically; return {name,path}."""
-    if not isinstance(template, dict) or not template.get("name") or "settings" not in template:
-        raise ValueError("template must be a dict with name and settings")
+    if not isinstance(template, dict) or not template.get("name") \
+            or not isinstance(template.get("settings"), dict):
+        raise ValueError("template must be a dict with name and dict settings")
     name = _safe_template_name(template["name"])
     dest_dir = _root(root) / "templates"
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -575,7 +585,7 @@ def list_templates(root):
             continue
         if not isinstance(data, dict):
             continue
-        name = str(data.get("name") or path.stem)
+        name = path.stem  # canonical: load-by-name uses the filename, not body name
         source = data.get("source") if isinstance(data.get("source"), dict) else {}
         title = str(source.get("title") or data.get("title") or name)
         out.append({"name": name, "title": title, "path": f"templates/{path.name}"})

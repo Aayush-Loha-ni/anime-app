@@ -2900,8 +2900,9 @@ class SpeedWithoutQualityLossTests(unittest.TestCase):
       still text encoder  CPU 138s -> GPU 58s (2.4x), and the images are the
       same picture (correlation 0.99889, MAE 0.415, 0.17% of pixels off by
       more than 8/255 — float nondeterminism, not a quality change).
-      H3 sampler steps    20 steps 148s vs 4 steps 157s — no difference, so
-      steps are FREE and there is nothing to win by cutting them. Left at 20.
+      H3 sampler steps    20 steps 148s vs 4 steps 157s — no difference:
+      sampling is not the bottleneck. Steps are 4 (owner-directed
+      2026-12-09, turbo-LoRA native); see test_h3_steps_match_*.
     """
 
     def test_still_encoder_stays_on_the_cpu(self):

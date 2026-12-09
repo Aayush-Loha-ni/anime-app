@@ -25,7 +25,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "config.json"
             user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
-            user["h3_steps"] = 33     # YAML declares 20
+            user["h3_steps"] = 33     # YAML declares 4
             user["h3_frames"] = 250   # YAML declares 124
             p.write_text(json.dumps(user), encoding="utf-8")
             err = io.StringIO()

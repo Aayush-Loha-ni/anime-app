@@ -9446,6 +9446,7 @@ def _finish_episode(output, ver, scenes, scene_clips, dialogue_audios,
         ("av-sync receipt present", (not _is_v2) or "qa_av_sync" in _LAST_ASSEMBLY),
         ("assembly receipt present", (not _is_v2) or bool(_LAST_ASSEMBLY.get("scenes"))),
     ])
+    note_phase("8")  # flushes the "7" assembly duration into perf_log
     log("\nPhase 8: Rating episode...")
     free_comfyui_vram()
     ensure_vlm()
@@ -9494,6 +9495,7 @@ def _finish_episode(output, ver, scenes, scene_clips, dialogue_audios,
     except Exception as e:
         log(f"  [WARN] Evolve failed: {e}")
     # Phase 9: Cost log + editable timeline export
+    note_phase("9")  # flushes the "8" rating duration into perf_log
     try:
         export_edl(chapter_num, scenes, output)
     except Exception as e:
@@ -9585,6 +9587,7 @@ def _finish_episode(output, ver, scenes, scene_clips, dialogue_audios,
             log(f"  Thumbnail still: {Path(_th).name}", 1)
     except Exception as e:
         log(f"  [WARN] Thumbnail pick failed: {e}")
+    note_phase("done")  # flushes the "9" release duration into perf_log
     set_progress("done", 1, 1, f"{output.name}")
     try:
         (ROOT / "render_chapter").unlink()
@@ -10447,7 +10450,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 # "0 video clips" next to 14 clips sitting on disk.
                 video_count += 1
                 _remember(clip_path)
-                log(f"  Scene {scene_num}: video exists", 2)
+                log(f"  Scene {scene_num}: video exists (reused; its steps/tier were not recorded — cfg steps={CONFIG.get('h3_steps')})", 2)
                 continue
 
         # Every scene is a motion scene (see motion_idx above), so the real
