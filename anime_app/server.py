@@ -370,8 +370,16 @@ def _foreground_file_explorer(path):
     theirs = user32.GetWindowThreadProcessId(target, ctypes.byref(pid))
     attached = user32.AttachThreadInput(me, theirs, True)
     try:
-        user32.BringWindowToTop(target)
-        user32.SetForegroundWindow(target)
+        # A synthesized Alt press grants foreground rights (plain
+        # SetForegroundWindow from a background process is refused),
+        # then the window can actually be raised. Alt alone + release
+        # is a no-op for the focused app beyond the menu flash.
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+        try:
+            user32.BringWindowToTop(target)
+            user32.SetForegroundWindow(target)
+        finally:
+            user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
     finally:
         if attached:
             user32.AttachThreadInput(me, theirs, False)
