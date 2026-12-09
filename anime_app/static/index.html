@@ -293,6 +293,7 @@
       </div>
       <a href="#/settings" data-view="settings" title="Settings (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>Settings<kbd>5</kbd></a>
       <a href="#/connect" data-view="connect" title="Connect models (6)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>6</kbd></a>
+      <a href="#/projects" data-view="projects" title="Projects (7)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects<kbd>7</kbd></a>
     </nav>
     <div class="side-spacer"></div>
     <div id="queue-summary" class="side-summary">No renders yet</div>
@@ -363,7 +364,7 @@
       <label for="ov-voice-speed">Voice speed</label>
       <select id="ov-voice-speed"><option value="">Settings default</option><option value="0.9">0.9×</option><option value="1">1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select>
       <label for="ov-animation-style">Animation style (this render)</label>
-      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft</option><option value="chibi">Chibi</option><option value="pixar3d">Pixar-style 3D</option><option value="stickman">Stickman</option><option value="flat-vector">Flat vector</option><option value="claymation">Claymation</option><option value="pixel">Pixel art</option></select>
+      <select id="ov-animation-style"><option value="">Novel's look</option><option value="cinematic">Cinematic</option><option value="retro-cel">Retro 90s cel</option><option value="painterly">Painterly</option><option value="gothic">Gothic</option><option value="noir">Noir</option><option value="soft">Soft watercolor</option><option value="chibi">Chibi cute</option><option value="pixar3d">Pixar-style 3D</option><option value="stickman">Stickman</option><option value="flat-vector">Flat vector explainer</option><option value="claymation">Claymation</option><option value="pixel">Pixel art 16-bit</option></select>
       <img id="style-preview-create" class="hidden" alt="" style="width:100%;max-width:320px;border-radius:8px;margin-top:8px">
       <div id="style-gallery" class="style-gallery"></div>
       <label for="ov-music-track">Music track</label>
@@ -595,6 +596,13 @@
       <p id="voice-status" class="dim">Prepare transcribes + trims the clip; Install swaps it in only if it validates — your current voice keeps serving otherwise.</p>
     </section>
   </div></section>
+  <section class="view" data-view="projects" tabindex="-1"><div class="view-narrow">
+    <section class="panel" id="panel-projects">
+      <h2>Projects</h2>
+      <p class="hint">Each novel is a project whose folder lives under <code>novels/</code>. Pick a subfolder to browse the files inside it; click a file to open it.</p>
+      <div id="projects-list"><p class="dim">Loading…</p></div>
+    </section>
+  </div></section>
 </main>
   </div>
 </div>
@@ -728,9 +736,9 @@ document.querySelectorAll("[data-seg-for]").forEach(btn => btn.onclick = () => {
   sel.dispatchEvent(new Event("change", { bubbles: true }));
 });
 // True multi-view routing: views toggle via [hidden]; nothing unmounts, polling keeps running.
-const VIEWS = ["create", "storyboard", "history", "studio", "settings", "connect"];
+const VIEWS = ["create", "storyboard", "history", "studio", "settings", "connect", "projects"];
 const LEGACY = { "#panel-create": "create", "#panel-storyboard": "storyboard", "#panel-history": "history",
-                 "#panel-dashboard": "studio", "#panel-settings": "settings", "#panel-connect": "connect",
+                 "#panel-dashboard": "studio", "#panel-settings": "settings", "#panel-connect": "connect", "#panel-projects": "projects",
                  "#panel-studio-episode": "studio", "#panel-studio-progress": "studio",
                  "#panel-studio-scenes": "studio", "#panel-studio-readiness": "studio",
                  "#panel-studio-problems": "studio" };
@@ -741,6 +749,7 @@ const VIEW_TITLES = {
   studio: ["Studio", "Readiness & problems"],
   settings: ["Settings", "Pipeline settings"],
   connect: ["Connect models", "Services, voice and first-run setup"],
+  projects: ["Projects", "Novel folders and files"],
 };
 function viewFromHash(h) {
   if (!h) return "create";
@@ -764,6 +773,7 @@ function showView(name, focus) {
   }
   if (name === "storyboard") refreshStoryboard();
   if (name === "connect") { setupDetect(); loadDownloads(); }
+  if (name === "projects") loadProjects();
   if (name === "history" || name === "create") refreshOutputs();
   if (name === "studio") {
     loadStudioScenes(false);
@@ -872,6 +882,7 @@ const COMMANDS = [
   { label: "Go to Studio", hint: "4", run: () => showView("studio", true) },
   { label: "Go to Settings", hint: "5", run: () => showView("settings", true) },
   { label: "Go to Connect models", hint: "6", run: () => showView("connect", true) },
+  { label: "Go to Projects", hint: "7", run: () => showView("projects", true) },
   { label: "Generate episode", run: () => { showView("create", true); $("generate").focus(); } },
   { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
   { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },
@@ -932,7 +943,7 @@ document.addEventListener("keydown", e => {
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
-  if (e.key >= "1" && e.key <= "6") showView(VIEWS[+e.key - 1], true);
+  if (e.key >= "1" && e.key <= "7") showView(VIEWS[+e.key - 1], true);
 });
 async function refreshHealth() {
   try {
@@ -1266,6 +1277,72 @@ function fmtClockSecs(s) {
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
   return h ? h + ":" + String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0")
            : m + ":" + String(sec).padStart(2, "0");
+}
+function fmtBytes(n) {
+  n = +n || 0;
+  if (n < 1024) return n + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let v = n / 1024, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (v >= 100 ? Math.round(v) : v.toFixed(1)) + " " + units[i];
+}
+// Projects tab: novels (from /api/novels' source of truth) mapped to their
+// folders under novels/, then subfolders, then files. All paths come from
+// the server, which confines them to the novel's own folder.
+async function loadProjects() {
+  const box = $("projects-list");
+  if (!box) return;
+  try {
+    const projects = await (await api("/api/projects")).json();
+    if (!projects.length) { box.innerHTML = '<p class="dim">No novels yet — import a chapter in Create to start one.</p>'; return; }
+    box.innerHTML = projects.map(p => `
+      <div class="panel" style="margin:12px 0">
+        <div class="row" style="align-items:center">
+          <strong>${esc(p.title)}</strong>
+          <span class="dim">novels/${esc(p.folder)}/</span>
+          ${p.style ? `<span class="dim">· ${esc(p.style)}</span>` : ""}
+          <span class="dim">· ${p.chapters} chapter${p.chapters === 1 ? "" : "s"}</span>
+          ${p.legacy ? '<span class="dim">· legacy</span>' : ""}
+        </div>
+        ${p.root_files && p.root_files.length ? `<div class="row" style="margin-top:6px">${p.root_files.map(f => `<a class="dim" target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(p.id)}/file?path=${encodeURIComponent(f)}">${esc(f)}</a>`).join("")}</div>` : ""}
+        <div class="row" style="margin-top:8px;flex-wrap:wrap">
+          ${(p.dirs || []).map(d => `<button type="button" class="small" data-proj="${esc(p.id)}" data-dir="${esc(d.name)}">${esc(d.name)} <span class="dim">${d.files} files · ${fmtBytes(d.size_bytes)}</span></button>`).join("") || '<span class="dim">No subfolders yet</span>'}
+        </div>
+        <div class="proj-files" id="proj-files-${esc(p.id)}" style="margin-top:8px"></div>
+      </div>`).join("");
+    box.querySelectorAll("[data-proj][data-dir]").forEach(btn => {
+      btn.onclick = () => loadProjectFiles(btn.dataset.proj, btn.dataset.dir, 0);
+    });
+  } catch (e) {
+    box.innerHTML = `<p class="err">Could not load projects: ${esc(e.message || e)}</p>`;
+  }
+}
+async function loadProjectFiles(novelId, dir, offset) {
+  const host = $("proj-files-" + novelId);
+  if (!host) return;
+  const moreBtn = host.querySelector("[data-more]");
+  try {
+    const qs = new URLSearchParams({ path: dir, offset: String(offset), limit: "200" });
+    const data = await (await api(`/api/projects/${encodeURIComponent(novelId)}/files?${qs}`)).json();
+    const rows = (data.files || []).map(f => `
+      <div class="row" style="justify-content:space-between;padding:2px 0">
+        <a target="_blank" rel="noopener" href="/api/projects/${encodeURIComponent(novelId)}/file?path=${encodeURIComponent(f.path)}">${esc(f.path)}</a>
+        <span class="dim">${fmtBytes(f.size_bytes)}</span>
+      </div>`).join("");
+    const shown = offset + (data.files || []).length;
+    const more = shown < data.total
+      ? `<button type="button" class="small" data-more style="margin-top:6px">Show more (${shown} of ${data.total})</button>` : "";
+    if (offset && moreBtn) {
+      moreBtn.insertAdjacentHTML("beforebegin", rows);
+      moreBtn.outerHTML = more;
+    } else {
+      host.innerHTML = `<p class="dim" style="margin:0">${esc(dir)}/ — ${data.total} file${data.total === 1 ? "" : "s"}</p>${rows}${more}`;
+    }
+    const nb = host.querySelector("[data-more]");
+    if (nb) nb.onclick = () => loadProjectFiles(novelId, dir, shown);
+  } catch (e) {
+    host.innerHTML = `<p class="err">Could not list ${esc(dir)}/: ${esc(e.message || e)}</p>`;
+  }
 }
 function fmtPhaseDur(s) {
   s = Math.max(0, Math.round(+s || 0));
@@ -2470,11 +2547,16 @@ if ($("clone-analyze")) $("clone-analyze").onclick = async () => {
     const styleLabel = (ANIM_STYLES.find(s => s.k === styleKey) || {}).label || styleKey ||
       (Array.isArray(sty.sample_descriptions) ? sty.sample_descriptions[0] : "") || "—";
     const shots = vs.shot_scale || {};
+    const votes = sty.votes || {};
+    const voteCount = Object.values(votes).reduce((a, b) => a + (b || 0), 0);
+    const noPacing = !pac.scenes;
     const lines = [
       src.title || "(untitled)",
-      `Duration ${fmtClockSecs(src.duration_s || 0)} · Scenes ${pac.scenes ?? "—"} · Avg scene ${pac.avg_scene_sec != null ? Math.round(pac.avg_scene_sec) + "s" : "—"}`,
+      noPacing
+        ? `Duration ${fmtClockSecs(src.duration_s || 0)} · Pacing unavailable (no captions — frames/metadata only)`
+        : `Duration ${fmtClockSecs(src.duration_s || 0)} · Scenes ${pac.scenes} · Avg scene ${pac.avg_scene_sec != null ? Math.round(pac.avg_scene_sec) + "s" : "—"}`,
       pac.hook ? `Hook: ${pac.hook}` : null,
-      `Animation style: ${styleLabel}`,
+      `Animation style: ${styleLabel}${voteCount ? ` (${voteCount} frame vote${voteCount === 1 ? "" : "s"})` : " (no VLM votes — keyword fallback)"}`,
       `Video style: ${vs.aspect_ratio || vs.orientation || "—"}${vs.fps ? ` · ${vs.fps}fps` : ""}${vs.brightness != null ? ` · brightness ${Math.round(vs.brightness)}` : ""}${vs.saturation != null ? ` · saturation ${Math.round(vs.saturation)}` : ""}${shots.wide || shots.medium || shots["close-up"] ? ` · shots W${shots.wide || 0}/M${shots.medium || 0}/CU${shots["close-up"] || 0}` : ""}`,
       `Caption style: outline ${cs.outline ?? "—"}${cs.margin_v ? ` · margin ${cs.margin_v}` : ""}${cs.kinetic ? " · kinetic" : ""}`,
     ].filter(Boolean);

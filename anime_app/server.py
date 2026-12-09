@@ -284,6 +284,69 @@ def _get_novel_or_404(novel_id, root=None):
     return novel
 
 
+# -- Projects tab: each novel IS a project folder under novels/ ----------
+_KNOWN_NOVEL_SUBDIRS = ("chapters", "scenes", "images", "videos", "voice",
+                        "music", "sfx", "characters", "dataset")
+_SKIP_DIR_NAMES = {"__pycache__", ".git"}
+
+
+def _project_allowed_roots(novel, root):
+    """(novel_root, [allowed roots]) for the Projects file browser.
+
+    Normal novels live inside novels/: the whole folder is browsable.
+    The legacy root-layout novel (root == project root) is confined to
+    its known subdirs — never walk the whole repo."""
+    nroot = Path(novel.root).resolve()
+    novels_root = novels_module().novels_dir(root).resolve()
+    if nroot == novels_root or novels_root in nroot.parents:
+        return nroot, [nroot]
+    allowed = [nroot / d for d in _KNOWN_NOVEL_SUBDIRS if (nroot / d).is_dir()]
+    return nroot, allowed
+
+
+def _project_resolve(novel, root, rel):
+    nroot, allowed = _project_allowed_roots(novel, root)
+    target = (nroot / (rel or ".")).resolve()
+    if not any(target == a or a in target.parents for a in allowed):
+        raise HTTPException(400, "path escapes the novel folder")
+    return target, nroot
+
+
+def _dir_stats(path):
+    files = size = 0
+    try:
+        for p in path.rglob("*"):
+            if p.is_file() and not (_SKIP_DIR_NAMES & set(p.parts)):
+                files += 1
+                try:
+                    size += p.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return files, size
+
+
+def _project_entry(novel, root):
+    nroot, allowed = _project_allowed_roots(novel, root)
+    inside = allowed == [nroot] and nroot.is_dir()
+    if inside:
+        dirs = sorted((p for p in nroot.iterdir()
+                       if p.is_dir() and p.name not in _SKIP_DIR_NAMES),
+                      key=lambda p: p.name)
+        root_files = sorted(p.name for p in nroot.iterdir() if p.is_file())
+    else:
+        dirs = sorted(allowed, key=lambda p: p.name)
+        root_files = []
+    art = novel.art_direction if isinstance(
+        getattr(novel, "art_direction", None), dict) else {}
+    return {"id": novel.id, "title": novel.title, "legacy": bool(novel.legacy),
+            "style": str(art.get("style") or ""), "folder": nroot.name,
+            "chapters": len(chapter_numbers(novel)), "root_files": root_files,
+            "dirs": [{"name": d.name, "files": c, "size_bytes": s}
+                     for d in dirs for c, s in [_dir_stats(d)]]}
+
+
 def _fallback_copy(title, chapter, excerpt):
     return {
         "title": f"{title} — Chapter {chapter} | Anime",
@@ -681,6 +744,43 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                         "style": str(art.get("style") or ""),
                         "chapters": chapter_numbers(n)})
         return out
+
+    @app.get("/api/projects")
+    def projects():
+        return [_project_entry(n, root)
+                for n in novels_module().list_novels(root=root)]
+
+    @app.get("/api/projects/{novel_id}/files")
+    def project_files(novel_id: str, path: str = "", offset: int = 0,
+                      limit: int = 200):
+        novel = _get_novel_or_404(novel_id, root=root)
+        base, nroot = _project_resolve(novel, root, path)
+        if not base.is_dir():
+            raise HTTPException(404, f"no such folder in {novel_id}: {path!r}")
+        files = []
+        for p in sorted(base.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(nroot)
+            if _SKIP_DIR_NAMES & set(rel.parts):
+                continue
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            files.append({"path": rel.as_posix(), "size_bytes": size})
+        offset = max(0, offset)
+        limit = max(1, min(500, limit))
+        return {"total": len(files), "offset": offset, "limit": limit,
+                "files": files[offset:offset + limit]}
+
+    @app.get("/api/projects/{novel_id}/file")
+    def project_file(novel_id: str, path: str):
+        novel = _get_novel_or_404(novel_id, root=root)
+        target, _nroot = _project_resolve(novel, root, path)
+        if not target.is_file():
+            raise HTTPException(404, f"no such file in {novel_id}: {path!r}")
+        return FileResponse(target)
 
     @app.get("/api/novels/{novel_id}/chapters")
     def chapters(novel_id: str):

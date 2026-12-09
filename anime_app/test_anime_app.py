@@ -1518,8 +1518,9 @@ class ComparisonTests(AnimeAppCase):
 
     def test_style_reference_images_route(self):
         with self.make_client() as client:
-            for name in ("chibi", "pixar3d", "stickman", "flat-vector",
-                         "claymation", "pixel"):
+            for name in ("cinematic", "retro-cel", "painterly", "gothic",
+                         "noir", "soft", "chibi", "pixar3d", "stickman",
+                         "flat-vector", "claymation", "pixel"):
                 r = client.get(f"/static/styles/{name}.jpg")
                 self.assertEqual(r.status_code, 200, name)
                 self.assertTrue(r.headers["content-type"].startswith("image/jpeg"),
@@ -3722,6 +3723,60 @@ class CloneTimingsEagerStartTests(AnimeAppCase):
                 self.assertEqual(client.get("/api/health").status_code, 200)
                 time.sleep(0.5)
         start_mock.assert_not_called()
+
+
+class ProjectsTests(AnimeAppCase):
+    def test_projects_listing_maps_novel_to_folder(self):
+        with self.make_client() as client:
+            r = client.get("/api/projects")
+            self.assertEqual(r.status_code, 200)
+            projects = r.json()
+            self.assertEqual([p["id"] for p in projects], ["testnovel"])
+            p = projects[0]
+            self.assertEqual(p["title"], "Test Novel")
+            self.assertEqual(p["folder"], "testnovel")
+            self.assertEqual(p["style"], "gothic")
+            self.assertEqual(p["chapters"], 1)
+            self.assertIn("novel.json", p["root_files"])
+            dirs = {d["name"]: d for d in p["dirs"]}
+            self.assertEqual(dirs["chapters"]["files"], 1)
+            self.assertGreater(dirs["chapters"]["size_bytes"], 0)
+            self.assertIn("videos", dirs)
+
+    def test_project_files_pagination_and_open(self):
+        nested = self.novel / "images" / "sub"
+        nested.mkdir(parents=True)
+        (self.novel / "images" / "a.png").write_bytes(b"PNG-A")
+        (nested / "b.png").write_bytes(b"PNG-BB")
+        (self.novel / "images" / "c.png").write_bytes(b"PNG-CCC")
+        with self.make_client() as client:
+            r = client.get("/api/projects/testnovel/files",
+                           params={"path": "images", "limit": 2})
+            self.assertEqual(r.status_code, 200, r.text)
+            body = r.json()
+            self.assertEqual(body["total"], 3)
+            self.assertEqual(len(body["files"]), 2)
+            r2 = client.get("/api/projects/testnovel/files",
+                            params={"path": "images", "limit": 2, "offset": 2})
+            self.assertEqual(len(r2.json()["files"]), 1)
+            paths = {f["path"] for f in body["files"] + r2.json()["files"]}
+            self.assertEqual(paths, {"images/a.png", "images/c.png",
+                                     "images/sub/b.png"})
+            r3 = client.get("/api/projects/testnovel/file",
+                            params={"path": "images/sub/b.png"})
+            self.assertEqual(r3.status_code, 200)
+            self.assertEqual(r3.content, b"PNG-BB")
+
+    def test_project_paths_cannot_escape_novel_folder(self):
+        with self.make_client() as client:
+            r = client.get("/api/projects/testnovel/files",
+                           params={"path": "../"})
+            self.assertEqual(r.status_code, 400)
+            r = client.get("/api/projects/testnovel/file",
+                           params={"path": "../index.json"})
+            self.assertEqual(r.status_code, 400)
+            r = client.get("/api/projects/nope/files", params={"path": "videos"})
+            self.assertEqual(r.status_code, 404)
 
 
 if __name__ == "__main__":

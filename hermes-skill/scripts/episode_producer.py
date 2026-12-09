@@ -683,7 +683,7 @@ def _visual_fingerprint(scene, still_path=None):
     # them. The stills carried NO identity tags for that character.
     _feed("bible:characters", {c: _bible_entry(c) for c in cast})
     _feed("bible:settings", bible.get("settings", {}))
-    _feed("derived:framing", 2)
+    _feed("derived:framing", 3)  # bumped: non-anime framing clauses (8d8a90e)
     _feed("derived:style", _animation_style(scene))
     # A novel's art direction changes the pixels, so it must be in the key.
     # Empty for the legacy novel, so its cached stills keep validating.
@@ -5097,7 +5097,9 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         # model pick one gender for the whole shot (ch016 s6 rendered Lena's
         # close-up as two men).
         _ctags = _character_prompt_tags(scene)
-        if _ctags:
+        # Danbooru face/appearance tags fight stickman's plain-figure
+        # fragment ("detailed faces" is even in its negative): skip there.
+        if _ctags and _animation_style(scene) != "stickman":
             prompt_text = f"{prompt_text}, {_ctags}"
     # Sheet-only character: identity words derived from its 3-view sheet by
     # the VLM (cached once). No image enters the workflow, so no gray panel.
@@ -5131,9 +5133,9 @@ def generate_image(scene, index, chapter_num, focus_text=None, suffix="", seed_o
         "head cut off, decapitated, faceless, no face, 3d render"
         + (f", {_neg_extra}" if _neg_extra else "")
     )
-    if _animation_style(scene) == "chibi":
+    if _animation_style(scene) in ("chibi", "flat-vector", "pixel"):
         # The shared base negative above bans "bright colors / flat colors /
-        # childish" — exactly what chibi needs; drop those three tokens so
+        # childish" — exactly what these styles need; drop those tokens so
         # the style fragment can actually land (other styles unaffected).
         for _tok in ("childish, ", "flat colors, ", "bright colors, "):
             negative = negative.replace(_tok, "")
@@ -5774,6 +5776,10 @@ def ensure_cast_loras(char_keys):
     cfg = CONFIG.get("lora_training") or {}
     if not cfg.get("enabled"):
         return
+    # Anime LoRAs are gated OFF for non-anime styles at still time —
+    # training them for a pixar3d/stickman/... novel is pure waste.
+    if _is_non_anime_style({}):
+        return
     for key in char_keys or []:
         if should_stop():
             return
@@ -6097,7 +6103,7 @@ def _h3_prompt(scene):
                 "handheld": "subtle handheld sway, nervous tension"}.get(
                     cam_move, anim_hint)
     ambient = "hair and clothing sway gently, light flickers subtly, dust drifts"
-    if scene.get("lock_face", True):
+    if scene.get("lock_face", True) and not _is_non_anime_style(scene):
         still = ("subtle natural motion, gentle breathing, slight head shifts, "
                  "natural blinking, same face, no morphing, ")
     else:
@@ -10200,6 +10206,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # flips back on with no other change.
         _csc = None
         if (scene.get("characters")
+                and not _is_non_anime_style(scene)
                 and _echo_nodes_available()
                 and _shot_norm(scene) in {_shot_norm({"shot_size": s})
                                           for s in CONFIG.get("echo_shots", ["close-up", "medium"])}):
@@ -10850,6 +10857,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                 return None
             if not scene.get("characters"):
                 continue
+            if _is_non_anime_style(scene):
+                continue  # no face-portrait lip-sync for faceless styles
             has_voice = bool(scene.get("narration") or scene.get("dialogue"))
             if not has_voice:
                 continue

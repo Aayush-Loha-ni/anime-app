@@ -207,7 +207,7 @@ def verify(python_exe, py_dir, app_dst):
     scripts = app_dst / "hermes-skill" / "scripts"
 
     run([str(python_exe), "-c",
-         "import cv2, slowapi, nicegui, safetensors, requests; "
+         "import cv2, slowapi, nicegui, safetensors, requests, yt_dlp, curl_cffi; "
          "print('imports ok: cv2', cv2.__version__, '| safetensors', safetensors.__version__, "
          "'| requests', requests.__version__, '| slowapi ok | nicegui ok')"],
         cwd=str(app_dst), env=env, timeout=120)

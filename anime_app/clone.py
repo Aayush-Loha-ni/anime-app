@@ -15,7 +15,9 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -76,7 +78,9 @@ def _validate_tiktok_url(parsed, host, url):
         if not _TT_SHORT_RE.match(segments[1]):
             raise ValueError(f"invalid TikTok URL: missing short-link code in {url!r}")
         return f"https://www.tiktok.com/t/{segments[1]}"
-    if len(segments) >= 3 and segments[1] == "video" and _TIKTOK_ID_RE.match(segments[2]):
+    if (len(segments) >= 3 and segments[0].startswith("@")
+            and segments[1].lower() == "video"
+            and _TIKTOK_ID_RE.match(segments[2])):
         return f"https://www.tiktok.com/{segments[0]}/video/{segments[2]}"
     raise ValueError(
         f"invalid TikTok URL: expected tiktok.com/@user/video/<id> "
@@ -101,7 +105,7 @@ def validate_video_url(url):
         raise ValueError(
             f"invalid video URL: unsupported scheme in {url!r}; "
             "expected a YouTube or TikTok URL")
-    host = (parsed.hostname or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
     if host in _TIKTOK_HOSTS:
         return _validate_tiktok_url(parsed, host, url)
     if host not in _HOSTS:
@@ -415,7 +419,8 @@ def _classify_frames(paths, describer=None, color_fn=None, deadline=None):
         _missing = [i for i in sample_idx if raw.get(i) is None]
         if _missing and (deadline is None or time.monotonic() <= deadline):
             for i, desc in zip(_missing,
-                               _describe_frames([paths[i] for i in _missing])):
+                               _describe_frames([paths[i] for i in _missing],
+                                                deadline=deadline)):
                 if raw.get(i) is None and desc:
                     raw[i] = desc
         for i in sample_idx:
@@ -644,9 +649,14 @@ def _run_or_raise(runner, cmd, step):
     except OSError as e:
         raise RuntimeError(f"yt-dlp failed during {step}: {e}") from e
     if getattr(result, "returncode", 1) != 0:
+        _tail = _stderr_tail(result)
+        _hint = ""
+        if re.search(r"ip blocked|too many requests|rate.?limit|429", _tail, re.I):
+            _hint = (" — the host appears to be rate-limiting or IP-blocking "
+                     "this network; retry later or try a different link")
         raise RuntimeError(
             f"yt-dlp failed during {step} (exit {result.returncode}): "
-            f"{_stderr_tail(result)}")
+            f"{_tail}{_hint}")
     return result
 
 
@@ -674,7 +684,7 @@ def _desc_text(out):
     return str(out).strip()
 
 
-def _describe_frames(paths):
+def _describe_frames(paths, deadline=None):
     """Best-effort per-frame descriptions; [""]*len(paths) on any failure.
 
     Producer grep: episode_producer has no _vlm_describe_image; it has
@@ -699,6 +709,8 @@ def _describe_frames(paths):
                 break
     if fn is not None:
         for i, path in enumerate(paths):
+            if deadline is not None and time.monotonic() > deadline:
+                break  # captioner calls have no timeout of their own
             try:
                 results[i] = _desc_text(fn(str(path)))
             except Exception:  # noqa: BLE001
@@ -710,6 +722,8 @@ def _describe_frames(paths):
         cap_fn = None
     if callable(cap_fn):
         for i, path in enumerate(paths):
+            if deadline is not None and time.monotonic() > deadline:
+                break
             try:
                 results[i] = _desc_text(cap_fn(str(path)))
             except Exception:  # noqa: BLE001
@@ -718,6 +732,8 @@ def _describe_frames(paths):
     grade_fn = getattr(ep, "vlm_grade_image", None) if ep is not None else None
     if callable(grade_fn):
         for i, path in enumerate(paths):
+            if deadline is not None and time.monotonic() > deadline:
+                break
             try:
                 results[i] = _desc_text(
                     grade_fn(str(path), "scene frame: describe this image briefly"))
@@ -754,6 +770,11 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
     # ("Unexpected response from webpage request", reproduced live);
     # Chrome impersonation via curl_cffi passes it. YouTube unaffected.
     _tt_args = ["--impersonate", "chrome"] if _is_tiktok else []
+    # Spawn yt-dlp as a module, not the Scripts launcher: the desktop
+    # sidecar build deletes python/Scripts/* (launchers included), which
+    # silently killed clone in the shipped build. The yt_dlp package
+    # itself always ships via requirements.
+    _yt = [sys.executable, "-m", "yt_dlp"]
     runner = runner or _default_runner
     own_tmp = workdir is None
     tmp = Path(tempfile.mkdtemp(prefix="clone_")) if own_tmp else Path(workdir)
@@ -762,7 +783,7 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
     try:
         meta_res = _run_or_raise(
             runner,
-            ["yt-dlp", *_tt_args, "--dump-json", "--no-playlist", "--no-warnings", normalized],
+            [*_yt, *_tt_args, "--dump-json", "--no-playlist", "--no-warnings", normalized],
             "metadata")
         try:
             raw_meta = json.loads(getattr(meta_res, "stdout", "") or "")
@@ -772,12 +793,17 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
         if not isinstance(raw_meta, dict):
             raise RuntimeError("yt-dlp failed during metadata: expected a JSON object")
 
-        _run_or_raise(
-            runner,
-            ["yt-dlp", *_tt_args, "--skip-download", "--write-auto-subs", "--write-subs",
-             "--sub-format", "vtt/best", "--sub-langs", "en.*",
-             "-o", str(tmp / "%(id)s.%(ext)s"), normalized],
-            "captions")
+        _subs_cmd = [*_yt, *_tt_args, "--skip-download", "--write-auto-subs",
+                     "--write-subs", "--sub-format", "vtt/best",
+                     "--sub-langs", "en.*", "-o", str(tmp / "%(id)s.%(ext)s"),
+                     normalized]
+        if _is_tiktok:
+            # Best-effort: a nonzero subs exit (rate-limit, 403) must not
+            # defeat the no-captions degradation below — frames don't
+            # need subs. YouTube keeps the hard error (pacing source).
+            _run_best_effort(runner, _subs_cmd, timeout=120)
+        else:
+            _run_or_raise(runner, _subs_cmd, "captions")
         # Prefer an en-named track for this video id; yt-dlp was asked for
         # en.* only, so any other .vtt it produced is still an en track.
         video_id = "" if _is_tiktok else normalized.rsplit("v=", 1)[-1]
@@ -828,7 +854,7 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                     "bv*[height<=480]+ba/b[height<=480]"
                 dl = _run_best_effort(
                     runner,
-                    ["yt-dlp", *_tt_args, "-f", _fmt,
+                    [*_yt, *_tt_args, "-f", _fmt,
                      "--merge-output-format", "mp4", "-o", str(vid), normalized],
                     timeout=max(60, min(600, int(_remain) - 180)))
             if dl is not None and vid.is_file():
@@ -864,15 +890,25 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                 # every vote silently fell back to BLIP captions (caught in
                 # the closing quality pass). ensure_vlm refuses when a
                 # sibling render owns the machine; failure is non-fatal.
+                _ep = None
+                _swapped_vlm = False
                 if frame_paths and time.monotonic() < _deadline - 200:
                     try:
                         import episode_producer as _ep
-                        _ep.ensure_vlm()
+                        _was_vlm = _ep.vlm_available()
+                        _swapped_vlm = bool(_ep.ensure_vlm()) and not _was_vlm
                     except Exception:  # noqa: BLE001 - classify degrades gracefully
-                        pass
+                        _ep = None
+                        _swapped_vlm = False
                 # Style classification (animation/video/caption look) from
                 # the actual frames; descriptions ride along aligned.
                 frame_style = _classify_frames(frame_paths, deadline=_deadline)
+                if _swapped_vlm and _ep is not None:
+                    # Return the text profile on a daemon thread so the
+                    # 180s restore poll never eats the caller's budget;
+                    # without this the VLM squats :8080 until next render.
+                    threading.Thread(target=_ep.ensure_llm, daemon=True,
+                                       name="clone-restore-llm").start()
                 for fp, desc in zip(frame_paths,
                                     frame_style.get("descriptions") or []):
                     info = {}

@@ -130,6 +130,10 @@ class UrlTests(unittest.TestCase):
              "https://www.tiktok.com/t/ZSjAbCdEf"),
             ("www.tiktok.com/@maker/video/7312345678901234567",
              "https://www.tiktok.com/@maker/video/7312345678901234567"),
+            ("https://m.tiktok.com/@maker/VIDEO/7312345678901234567",
+             "https://www.tiktok.com/@maker/video/7312345678901234567"),
+            ("https://www.tiktok.com./@maker/video/7312345678901234567",
+             "https://www.tiktok.com/@maker/video/7312345678901234567"),
         ]
         for url, expected in cases:
             with self.subTest(url=url):
@@ -457,6 +461,26 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(tpl["pacing"]["scenes"], 0)
         self.assertEqual(tpl["pacing"]["avg_scene_sec"], 0.0)
         self.assertEqual(tpl["source"]["duration_s"], 16)
+
+    def test_tiktok_subs_step_failure_degrades_not_raises(self):
+        # A nonzero captions-step exit (rate-limit on re-fetch) must not
+        # defeat the TikTok no-captions degradation.
+        url = "https://www.tiktok.com/@maker/video/7312345678901234567"
+        with tempfile.TemporaryDirectory() as td:
+            tpl = clone.analyze(url, runner=make_analyze_runner("subs_fail"),
+                                workdir=str(Path(td) / "work"))
+        self.assertEqual(tpl["pacing"]["scenes"], 0)
+
+    def test_tiktok_frames_download_impersonates_with_portrait_format(self):
+        url = "https://www.tiktok.com/@maker/video/7312345678901234567"
+        runner = make_analyze_runner("ok")
+        with tempfile.TemporaryDirectory() as td:
+            clone.analyze(url, include_frames=True, runner=runner,
+                          workdir=str(Path(td) / "work"))
+        dl = [c for c in runner.calls if "--merge-output-format" in c]
+        self.assertTrue(dl, runner.calls)
+        self.assertIn("--impersonate", dl[0])
+        self.assertEqual(dl[0][dl[0].index("-f") + 1], "best[height<=1280]/best")
 
     def test_no_captions_file_is_value_error(self):
         with tempfile.TemporaryDirectory() as td:
