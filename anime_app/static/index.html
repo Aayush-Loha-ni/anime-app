@@ -820,7 +820,13 @@ if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
     } catch (e) { /* server unreachable: keep the persisted local state */ }
   }
   pullServerState();
-  window.addEventListener("storage", e => { if (e.key === "anime-app-keepawake") pullServerState(); });
+  window.addEventListener("storage", e => {
+    if (e.key === "anime-app-keepawake") pullServerState();
+    else if (e.key === "anime-app-theme" && (e.newValue === "light" || e.newValue === "dark")) {
+      document.documentElement.dataset.theme = e.newValue;  // CSS drives the toggle icon
+      syncStudioTheme();
+    } else if (e.key === "animeAppPresets") fillPresets();
+  });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) pullServerState(); });
   let syncBusy = false;
   btn.addEventListener("click", async () => {
@@ -1736,7 +1742,7 @@ async function loadSettings() {
   try {
     const [data, tracksRes] = await Promise.all([
       pipeJson("/api/pipeline/settings"),
-      fetch("/api/pipeline/music/tracks").then(r => r.ok ? r.json() : {}).catch(() => ({})),
+      fetch("/api/pipeline/music/tracks", { signal: AbortSignal.timeout(15000) }).then(r => r.ok ? r.json() : {}).catch(() => ({})),
     ]);
     musicTracks = Array.isArray(tracksRes.tracks) ? tracksRes.tracks : null;
     renderSettings(data.schema || [], data.values || {});
