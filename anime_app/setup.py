@@ -642,13 +642,13 @@ def download_manifest(root=None, cfg=None, home=None):
         {"id": "qwen-vae", "label": "Qwen-Image VAE (manual)",
          "kind": "guide", "filename": _base("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors"),
          "dest": str(smodels / "vae" / _base("qwen_vae", "qwen_image_2.1_vae_bf16.safetensors")),
-         "url": "https://huggingface.co/Comfy-Org/Qwen-Image/tree/main/split_files/vae",
-         "note": "Upstream file is qwen_image_vae.safetensors -- rename it to the config name on download."},
+         "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/vae/qwen_image_2.1_vae_bf16.safetensors",
+         "note": "Direct file from Comfy-Org/Qwen-Image-2.1; the name already matches the config name."},
         {"id": "qwen-text-encoder", "label": "Qwen-Image text encoder (manual)",
          "kind": "guide", "filename": _base("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors"),
          "dest": str(smodels / "text_encoders" / _base("qwen_text_encoder", "qwen3vl_8b_int8_convrot.safetensors")),
-         "url": "https://huggingface.co/city96/Qwen-Image-GGUF/tree/main",
-         "note": "Pick the matching GGUF text-encoder file from the repo and place it at the target path."},
+         "url": "https://huggingface.co/Comfy-Org/Qwen-Image-2.1/resolve/main/text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+         "note": "Direct file from Comfy-Org/Qwen-Image-2.1; the name already matches the config name."},
     ]
     for it in items:
         if "present" not in it:

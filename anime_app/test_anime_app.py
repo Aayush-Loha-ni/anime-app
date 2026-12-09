@@ -372,12 +372,14 @@ class StoreAndClientTests(AnimeAppCase):
         # before a second opens the same db -- that ordering is also
         # what makes the sweep safe to run here.
         store = JobStore(db_path=self.tmp / "j.db", root=self.root,
-                         progress_file=self.progress, stop_file=self.stop_file)
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
         job = store.create("testnovel", 1)
         store._update(job["id"], status="running")
         store.close()
         store2 = JobStore(db_path=self.tmp / "j.db", root=self.root,
-                          progress_file=self.progress, stop_file=self.stop_file)
+                          progress_file=self.progress, stop_file=self.stop_file,
+                          log_dir=self.tmp / "logs")
         self.store = store2  # tearDown stops it (releases the singleton)
         self.assertEqual(store2.get(job["id"])["status"], "interrupted")
 
@@ -1059,7 +1061,8 @@ class SingletonAndForeignRenderTests(AnimeAppCase):
 
     def _store(self, db="j.db"):
         return JobStore(db_path=self.tmp / db, root=self.root,
-                        progress_file=self.progress, stop_file=self.stop_file)
+                        progress_file=self.progress, stop_file=self.stop_file,
+                        log_dir=self.tmp / "logs")
 
     def test_second_store_same_db_raises_and_leaves_running_job(self):
         self.store = self._store()
@@ -1924,7 +1927,8 @@ class ComparisonTests(AnimeAppCase):
 class DedupeTests(AnimeAppCase):
     def test_create_many_dedupes_active_and_is_atomic(self):
         store = JobStore(db_path=self.tmp / "j.db", root=self.root,
-                         progress_file=self.progress, stop_file=self.stop_file)
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
         first = store.create("testnovel", 1)  # stays queued: no worker
         jobs, deduped = store.create_many(
             [("testnovel", 1, "fast"), ("testnovel", 2, "fast"),
@@ -2401,7 +2405,7 @@ class ParityTests(AnimeAppCase):
             db_path=self.tmp / "jobs.db", command_fn=self.fake_command("ok"),
             continue_command_fn=cont_cmd,
             progress_file=self.progress, stop_file=self.stop_file,
-            root=self.root)
+            root=self.root, log_dir=self.tmp / "logs")
         job = self.store.create("testnovel", 1, platform="tiktok",
                                 kind="continue")
         self.assertEqual(job["platform"], "tiktok")
@@ -2412,7 +2416,8 @@ class ParityTests(AnimeAppCase):
 
     def test_cancel_all(self):
         store = JobStore(db_path=self.tmp / "j.db", root=self.root,
-                         progress_file=self.progress, stop_file=self.stop_file)
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
         a = store.create("testnovel", 1)
         b = store.create("testnovel", 2)
         done = store.cancel_all()
@@ -2434,7 +2439,8 @@ class ParityTests(AnimeAppCase):
         c.commit()
         c.close()
         store = JobStore(db_path=db, root=self.root,
-                         progress_file=self.progress, stop_file=self.stop_file)
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
         job = store.create("testnovel", 5, platform="tiktok", kind="continue")
         self.assertEqual(job["platform"], "tiktok")
         self.assertEqual(job["kind"], "continue")
@@ -2632,7 +2638,8 @@ class ParityTests(AnimeAppCase):
         c.commit()
         c.close()
         store = JobStore(db_path=db, root=self.root,
-                         progress_file=self.progress, stop_file=self.stop_file)
+                         progress_file=self.progress, stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs")
         old = store.get("oldrow000001")
         self.assertEqual(old["quality"], "final")
         self.assertEqual(old["output"], "/x/ch003_youtube.mp4")
@@ -2675,6 +2682,7 @@ class ParityTests(AnimeAppCase):
         store = JobStore(db_path=self.tmp / "j.db", root=self.root,
                          progress_file=self.progress,
                          stop_file=self.stop_file,
+                         log_dir=self.tmp / "logs",
                          continue_command_fn=None)
         self.assertIs(store.continue_command_fn, jobs_mod.continue_command)
 
