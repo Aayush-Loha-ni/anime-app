@@ -658,7 +658,7 @@
         <span style="flex:1"></span>
         <button type="button" class="small" style="flex:none" onclick="loadProjects()">Refresh</button>
       </div>
-      <p class="hint">Each novel is a project whose folder lives under <code>novels/</code>. Pick a subfolder to browse the files inside it; click a file to open it. Click a folder icon to open that folder in your file manager and edit files directly.</p>
+      <p class="hint">Each novel is a project whose folder lives under <code>novels/</code>. Pick a subfolder to browse its files here — it also opens in your file manager so you can edit files directly. Click a file to open it.</p>
       <div id="projects-list"><p class="dim">Loading…</p></div>
     </section>
   </div></section>
@@ -1416,7 +1416,10 @@ async function loadProjects() {
       </article>`;
     }).join("");
     box.querySelectorAll("[data-proj][data-dir]").forEach(btn => {
-      btn.onclick = () => loadProjectFiles(btn.dataset.proj, btn.dataset.dir, 0);
+      btn.onclick = () => {
+        loadProjectFiles(btn.dataset.proj, btn.dataset.dir, 0);
+        openProjectFolder(btn.dataset.proj, btn.dataset.dir);
+      };
     });
     box.querySelectorAll("[data-open-proj]").forEach(btn => {
       btn.onclick = () => openProjectFolder(btn.dataset.openProj, btn.dataset.openPath, btn);
