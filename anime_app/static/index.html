@@ -337,8 +337,7 @@
     <nav class="nav">
       <a href="#/create" data-view="create" class="active" title="Create (1)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M7.5 6l2 4M12.5 6l2 4M17.5 6l2 4"/></svg>Create<kbd>1</kbd></a>
       <a href="#/storyboard" data-view="storyboard" title="Storyboard (2)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.5h18M9.5 9.5V20"/></svg>Storyboard<kbd>2</kbd></a>
-      <a href="#/projects" data-view="projects" title="Projects (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects<kbd>3</kbd></a>
-      <a href="#/studio" data-view="studio" title="Studio (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio<span id="studio-badge" class="nav-badge" hidden></span><kbd>4</kbd></a>
+      <a href="#/studio" data-view="studio" title="Studio (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="3" width="8" height="10" rx="1.5"/><rect x="13" y="3" width="8" height="6" rx="1.5"/><rect x="13" y="11" width="8" height="10" rx="1.5"/><rect x="3" y="15" width="8" height="6" rx="1.5"/></svg>Studio<span id="studio-badge" class="nav-badge" hidden></span><kbd>3</kbd></a>
       <div class="nav-sub" id="studio-sub">
         <button type="button" class="nav-sub-item" data-studio-panel="panel-studio-episode">Episode</button>
         <button type="button" class="nav-sub-item" data-studio-panel="panel-studio-progress">Progress</button>
@@ -346,9 +345,10 @@
         <button type="button" class="nav-sub-item" data-studio-panel="panel-dashboard">Readiness</button>
         <button type="button" class="nav-sub-item" data-studio-panel="panel-problems">Problems</button>
       </div>
-      <a href="#/settings" data-view="settings" title="Settings (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>Settings<kbd>5</kbd></a>
-      <a href="#/connect" data-view="connect" title="Connect models (6)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>6</kbd></a>
-      <a href="#/history" data-view="history" title="History (7)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>7</kbd></a>
+      <a href="#/history" data-view="history" title="History (4)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.6-6L3.5 8.5"/><path d="M3.5 3.5v5h5"/><path d="M12 7.5V12l3 2"/></svg>History<kbd>4</kbd></a>
+      <a href="#/projects" data-view="projects" title="Projects (5)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Projects<kbd>5</kbd></a>
+      <a href="#/settings" data-view="settings" title="Settings (6)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>Settings<kbd>6</kbd></a>
+      <a href="#/connect" data-view="connect" title="Connect models (7)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 7V3.5M15 7V3.5M7 7h10v3.5a5 5 0 0 1-10 0V7z"/><path d="M12 15.5V21"/></svg>Connect models<kbd>7</kbd></a>
     </nav>
     <div class="side-spacer"></div>
     <div id="queue-summary" class="side-summary">No renders yet</div>
@@ -795,7 +795,7 @@ document.querySelectorAll("[data-seg-for]").forEach(btn => btn.onclick = () => {
   sel.dispatchEvent(new Event("change", { bubbles: true }));
 });
 // True multi-view routing: views toggle via [hidden]; nothing unmounts, polling keeps running.
-const VIEWS = ["create", "storyboard", "projects", "studio", "settings", "connect", "history"];
+const VIEWS = ["create", "storyboard", "studio", "history", "projects", "settings", "connect"];
 const LEGACY = { "#panel-create": "create", "#panel-storyboard": "storyboard", "#panel-history": "history",
                  "#panel-dashboard": "studio", "#panel-settings": "settings", "#panel-connect": "connect", "#panel-projects": "projects",
                  "#panel-studio-episode": "studio", "#panel-studio-progress": "studio",
@@ -937,11 +937,11 @@ if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
 const COMMANDS = [
   { label: "Go to Create", hint: "1", run: () => showView("create", true) },
   { label: "Go to Storyboard", hint: "2", run: () => showView("storyboard", true) },
-  { label: "Go to Projects", hint: "3", run: () => showView("projects", true) },
-  { label: "Go to Studio", hint: "4", run: () => showView("studio", true) },
-  { label: "Go to Settings", hint: "5", run: () => showView("settings", true) },
-  { label: "Go to Connect models", hint: "6", run: () => showView("connect", true) },
-  { label: "Go to History", hint: "7", run: () => showView("history", true) },
+  { label: "Go to Studio", hint: "3", run: () => showView("studio", true) },
+  { label: "Go to History", hint: "4", run: () => showView("history", true) },
+  { label: "Go to Projects", hint: "5", run: () => showView("projects", true) },
+  { label: "Go to Settings", hint: "6", run: () => showView("settings", true) },
+  { label: "Go to Connect models", hint: "7", run: () => showView("connect", true) },
   { label: "Generate episode", run: () => { showView("create", true); $("generate").focus(); } },
   { label: "Refresh storyboard", run: () => { showView("storyboard", false); refreshStoryboard(); } },
   { label: "Refresh settings", run: () => { refreshSettings(); refreshHealth(); } },

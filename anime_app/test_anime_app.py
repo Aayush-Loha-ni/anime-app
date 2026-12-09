@@ -1517,14 +1517,16 @@ class ComparisonTests(AnimeAppCase):
                        'data-view="projects"', 'id="panel-projects"',
                        'id="projects-list"'):
             self.assertIn(marker, html)
-        # Sidebar swap is pinned: Projects took History's slot (key 3),
-        # History is last (key 7); VIEWS order drives keyboard 1..7.
-        self.assertLess(html.index('data-view="projects"'),
-                        html.index('data-view="studio"'))
-        self.assertLess(html.index('data-view="connect"'),
+        # Sidebar order pinned: Create1 Storyboard2 Studio3 History4
+        # Projects5 Settings6 Connect7; VIEWS order drives keyboard 1..7.
+        self.assertLess(html.index('data-view="studio"'),
                         html.index('data-view="history"'))
-        self.assertIn('["create", "storyboard", "projects", "studio", '
-                      '"settings", "connect", "history"]', html)
+        self.assertLess(html.index('data-view="history"'),
+                        html.index('data-view="projects"'))
+        self.assertLess(html.index('data-view="projects"'),
+                        html.index('data-view="connect"'))
+        self.assertIn('["create", "storyboard", "studio", "history", '
+                      '"projects", "settings", "connect"]', html)
 
     def test_style_reference_images_route(self):
         with self.make_client() as client:
