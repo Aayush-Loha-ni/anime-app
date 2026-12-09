@@ -201,15 +201,16 @@ def load_config():
         "face_check_max_reframes": 4,
         "video_engine": "h3",
         "motion_prompt_extend": False,
-        # H3 follows Comfy-Org's video_minimax_h3_r2v recipe: 20 steps,
+        # H3 follows Comfy-Org's video_minimax_h3_r2v recipe,
         # res_multistep/simple, the int8 video VAE + the audio VAE, and the
-        # 32B Qwen3-VL encoder on the GPU. The old values (8 steps, fp16 VAE,
-        # encoder on CPU, a 3-LoRA LoraLoader chain) produced clips that
-        # ignored the reference still entirely.
-        "h3_steps": 20,
+        # 32B Qwen3-VL encoder on the GPU. Steps are 4 (owner-directed
+        # 2026-12-09): the loaded turbo LoRA is native-4-step. The old
+        # values (8 steps, fp16 VAE, encoder on CPU, a 3-LoRA LoraLoader
+        # chain) produced clips that ignored the reference still entirely.
+        "h3_steps": 4,
         "h3_frames": 124,
         "h3_fps": 24,
-        "h3_final_steps": 20,
+        "h3_final_steps": 4,
         "h3_final_frames": 243,
         "h3_final_fps": 24,
         "h3_audio_vae": "minimax_h3_audio_vae_fp32.safetensors",
@@ -1502,6 +1503,7 @@ STOP_FILE = ROOT / "stop.requested"
 RENDER_PID = ROOT / "render.pid"
 _RUN_T0 = {"t": 0.0}
 _PHASE_T0 = {}
+_ETA_T0 = {}  # set_progress phase baselines (names never match note_phase keys)
 _PROGRESS_OWNER = None
 _PROGRESS_LOCK = threading.Lock()
 _RENDER_LOCK = threading.Lock()
@@ -1664,7 +1666,15 @@ def set_progress(phase, current=0, total=0, detail=""):
             now = time.time()
             pct = round(100 * current / total, 1) if total else 0.0
             elapsed = round(now - _RUN_T0["t"], 1) if _RUN_T0["t"] else 0.0
-            phase_t0 = _PHASE_T0.get(phase, _RUN_T0["t"])
+            # ETA baseline per set_progress phase name, stamped on first
+            # sight this run. _PHASE_T0 keys are note_phase numbers
+            # ("3", "4", ...) which never match these names ("images",
+            # "clips", ...), so falling back to _RUN_T0 inflated every
+            # ETA by all prior phases (ch9 stills: 168m shown vs ~45m true).
+            phase_t0 = _ETA_T0.get(phase, 0.0)
+            if not phase_t0 or (_RUN_T0["t"] and phase_t0 < _RUN_T0["t"]):
+                phase_t0 = now
+                _ETA_T0[phase] = now
             phase_elapsed = round(now - phase_t0, 1) if phase_t0 else 0.0
             eta = ""
             if current and total and current < total and phase_elapsed:
@@ -5854,7 +5864,8 @@ def _h3_cfg(quality: str) -> dict:
     The engine settings now follow Comfy-Org's `video_minimax_h3_r2v`
     template, which was run unmodified and DID preserve the reference still
     (see _h3_lora_chain). What changed versus the old values: the int8
-    video VAE, 20 steps, and the text encoder on the GPU rather than the CPU.
+    video VAE, the turbo LoRA at its native 4 steps, and the text encoder
+    on the GPU rather than the CPU.
 
     Resolution is NOT raised: the official template runs at 0.4 MP (864x480),
     SMALLER than the 960x544 this used, and it worked there — so canvas size
@@ -5867,7 +5878,7 @@ def _h3_cfg(quality: str) -> dict:
             "text_encoder": CONFIG.get("h3_text_encoder", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
             "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
             "audio_vae": CONFIG.get("h3_audio_vae", "minimax_h3_audio_vae_fp32.safetensors"),
-            "steps": int(CONFIG.get("h3_final_steps", 20)),
+            "steps": int(CONFIG.get("h3_final_steps", 4)),
             "frames": int(CONFIG.get("h3_final_frames", 243)),
             "fps": int(CONFIG.get("h3_final_fps", 24)),
             "width": 1280, "height": 720,
@@ -5881,7 +5892,7 @@ def _h3_cfg(quality: str) -> dict:
         "text_encoder": CONFIG.get("h3_text_encoder", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
         "vae": CONFIG.get("h3_vae", "minimax_h3_video_vae_int8_convrot.safetensors"),
         "audio_vae": CONFIG.get("h3_audio_vae", "minimax_h3_audio_vae_fp32.safetensors"),
-        "steps": int(CONFIG.get("h3_steps", 20)),
+        "steps": int(CONFIG.get("h3_steps", 4)),
         "frames": int(CONFIG.get("h3_frames", 124)),
         "fps": int(CONFIG.get("h3_fps", 24)),
         "width": 960, "height": 544,

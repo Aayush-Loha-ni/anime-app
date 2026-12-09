@@ -1434,12 +1434,11 @@ SETTINGS_SCHEMA = [
      "hint": "Generated still height in landscape (768 default); vertical swaps width/height. Rounded to a multiple of 16.",
      "type": "int", "min": 256, "max": 4096},
 {"key": "h3_steps", "group": "Video", "label": "Motion quality steps",
-        # ponytail: this used to say "8 = PDD distilled (recommended)". Both
-        # config.yaml and episode_producer's own defaults record that 8 steps
-        # produced clips which ignored the reference still entirely, and that
-        # the verified Comfy-Org recipe is 20. Following the old hint was a
-        # silent quality regression.
-        "hint": "Leave at 20 — lower values can make clips ignore the picture.",
+        # ponytail: the loaded turbo LoRA is native-4-step, so steps=4
+        # (owner-directed 2026-12-09; ch9 at 20 steps took ~17 min/clip).
+        # The old "8 = PDD distilled (recommended)" hint was a silent
+        # quality regression (8 steps ignored the reference still).
+        "hint": "4 = the 4-step turbo LoRA's native count. 20 steps costs ~5x the sampling time with this LoRA for little gain.",
         "type": "int", "min": 1, "max": 100},
     {"key": "subtitles", "group": "Video", "label": "Burn in captions",
      "hint": "Captions burned into the picture. OFF saves a separate caption file (.srt) "

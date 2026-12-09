@@ -25,7 +25,7 @@ builder now matches it.
   old chain.
 - **Sampler: the official chain**, not the plain `KSampler`:
   `RandomNoise` → `BasicGuider` → `KSamplerSelect(res_multistep)` →
-  `BasicScheduler(simple, 20 steps, denoise 1.0)` → `SamplerCustomAdvanced`.
+  `BasicScheduler(simple, 4 steps, denoise 1.0)` → `SamplerCustomAdvanced`.
 - **The prompt must DESCRIBE THE SCENE.** This is the decisive part. The
   ref2v prompt is a full video description, not a motion note. A
   motion-words-only prompt ("subject from `<Picture 1>`, slow push in, hair
@@ -87,13 +87,14 @@ Wall clock for a 4-scene episode, RTX 5080 Laptop 16 GB, 10 stills +
 
 Two things that LOOK like free speed, and are not:
 
-- **Sampler steps are free.** The official template pairs the 4-step turbo
-  LoRA with 4 steps and reserves 20 for the no-LoRA path, so cutting
-  20 → 4 reads as a 5x win. Measured on the real model: 20 steps 148s,
+- **Sampler steps are 4 (owner-directed 2026-12-09).** The official
+  template pairs the 4-step turbo LoRA with 4 steps and reserves 20 for
+  the no-LoRA path. Earlier measurement on the real model: 20 steps 148s,
   4 steps 157s — **no difference**, because sampling is not what costs
-  anything. The cost is the 32B Qwen3-VL encoder and the VAE. Both step
-  counts produced an equally good clip, so 20 stays (marginally closer to
-  the still). Do not "optimise" this without re-measuring.
+  anything (the 32B Qwen3-VL encoder and the VAE dominate); both produced
+  equally good clips. So 4 is now the setting for LoRA-native parity —
+  do not expect a 5x speedup from this change alone. Revisit only with a
+  fresh A/B on a full scene.
 - **The still text encoder on the GPU crashes ComfyUI.** Same seed, the
   picture is identical (correlation 0.99889, MAE 0.415) and it is 2.4x
   faster: CPU 138s vs GPU 58s per still. But in a real render the extra

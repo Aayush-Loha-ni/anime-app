@@ -2929,12 +2929,13 @@ class SpeedWithoutQualityLossTests(unittest.TestCase):
         ep._validate_config(cfg, ep._DEFAULTS)
         self.assertIsInstance(cfg["still_encoder_device"], str)
 
-    def test_h3_steps_left_where_they_are(self):
-        """Cutting steps looked like a 5x win and was worth nothing: 148s at
-        20 steps against 157s at 4. Do not let someone 'optimise' this
-        without re-measuring."""
-        self.assertEqual(ep._h3_cfg("fast")["steps"], 20)
-        self.assertEqual(ep._h3_cfg("final")["steps"], 20)
+    def test_h3_steps_match_turbo_lora_native_count(self):
+        """Owner set steps=4 on 2026-12-09 (the loaded LoRA is a native
+        4-step turbo). Prior measurement (rules/motion.md) found sampling
+        is not the dominant cost (148s@20 vs 157s@4 on a small test, clips
+        equally good), so expect quality parity, not a 5x speedup."""
+        self.assertEqual(ep._h3_cfg("fast")["steps"], 4)
+        self.assertEqual(ep._h3_cfg("final")["steps"], 4)
 
     def test_clip_check_is_deferred_not_dropped(self):
         """The vision check timed out running mid-render with ComfyUI holding

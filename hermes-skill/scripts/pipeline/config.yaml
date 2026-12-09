@@ -42,7 +42,7 @@ models:
     # ignored the still completely. The only remaining variable is the LoRA:
     # Comfy-Org ships a 4-step turbo LoRA built for reference-to-video and
     # loads it MODEL-ONLY so the 32B Qwen3-VL encoder is never patched.
-    fast:  # 20 steps, 124f on the 17k+5 grid
+    fast:  # 4 steps (turbo LoRA native), 124f on the 17k+5 grid
       checkpoint: "minimax_h3_ref2va_pruned_int8_convrot.safetensors"
       text_encoder: "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"
       vae: "minimax_h3_video_vae_int8_convrot.safetensors"
@@ -52,7 +52,7 @@ models:
       encoder_device: "default"
       sampler: "res_multistep"
       scheduler: "simple"
-      steps: 20
+      steps: 4
       frames: 124
       fps: 24
       width: 960
@@ -67,7 +67,7 @@ models:
       encoder_device: "default"
       sampler: "res_multistep"
       scheduler: "simple"
-      steps: 20
+      steps: 4
       frames: 243
       fps: 24
       width: 1280
