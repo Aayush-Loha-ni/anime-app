@@ -1319,7 +1319,7 @@ PHASE_RULES = {
     "script": ("script", "uncensored, JSON-only, guards + diversity enforced on cached loads"),
     "characters": ("characters", "bible tags are the identity, LoRA when trained"),
     "images": ("images", "shot-aware framing (no torso), euler/simple CFG 1 (flow-match), pure T2I, grade-once"),
-    "clips": ("motion", "H3 Ref2VA int8, turbo LoRA, res_multistep/simple 20 steps, prompt describes scene + identity, 24fps"),
+    "clips": ("motion", "H3 Ref2VA int8, turbo LoRA, res_multistep/simple 4 steps, prompt describes scene + identity, 24fps"),
     "voice": ("voice", "Qwen3-TTS user-clone, sidecar-fresh, -50dB trim, stereo master"),
     "lips": ("lipsync", "close-up only, 24fps echo, fail-mark fast"),
     "assembly": ("assembly", "no bridges, stereo, ducked normalize=0 mix, "
@@ -6159,7 +6159,7 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
     MiniMaxH3ReferenceToVideo(this shot's keyframe as <Picture 1>, plus the
     previous shot's last frame as <Picture 2> when a relay frame is staged) ->
     the official sampler chain (RandomNoise/BasicGuider/KSamplerSelect/
-    BasicScheduler/SamplerCustomAdvanced, res_multistep+simple, 20 steps) ->
+    BasicScheduler/SamplerCustomAdvanced, res_multistep+simple, 4 steps) ->
     VAEDecode + VAEDecodeAudio -> CreateVideo -> SaveVideo. H3 also generates
     audio, but the episode voice is XTTS, so the audio track is not used.
     """
@@ -9222,6 +9222,7 @@ def _produce_episode_body(chapter_num, preserve=False, redo_scene_num=None, *,
         _PROGRESS_OWNER = (os.getpid(), threading.get_ident())
         _RUN_T0["t"] = time.time()
         _PHASE_T0.clear()
+        _ETA_T0.clear()
         _LAST_ASSEMBLY.clear()
         old_hook = CONFIG.get("hook_enabled", False)
         _ov = dict(overrides) if isinstance(overrides, dict) else {}
@@ -9271,6 +9272,7 @@ def _produce_episode_body(chapter_num, preserve=False, redo_scene_num=None, *,
                 _PROGRESS_OWNER = None
                 _RUN_T0["t"] = 0.0
                 _PHASE_T0.clear()
+                _ETA_T0.clear()
 
 
 def _unknown_cast_names(scenes):

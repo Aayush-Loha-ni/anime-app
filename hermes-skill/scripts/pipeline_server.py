@@ -1438,7 +1438,7 @@ SETTINGS_SCHEMA = [
         # (owner-directed 2026-12-09; ch9 at 20 steps took ~17 min/clip).
         # The old "8 = PDD distilled (recommended)" hint was a silent
         # quality regression (8 steps ignored the reference still).
-        "hint": "4 = the 4-step turbo LoRA's native count. 20 steps costs ~5x the sampling time with this LoRA for little gain.",
+        "hint": "4 = the 4-step turbo LoRA's native count. Measured equally good at 4 vs 20 steps (rules/motion.md) — sampling is not the bottleneck.",
         "type": "int", "min": 1, "max": 100},
     {"key": "subtitles", "group": "Video", "label": "Burn in captions",
      "hint": "Captions burned into the picture. OFF saves a separate caption file (.srt) "

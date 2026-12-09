@@ -1742,7 +1742,7 @@ async function loadSettings() {
   try {
     const [data, tracksRes] = await Promise.all([
       pipeJson("/api/pipeline/settings"),
-      fetch("/api/pipeline/music/tracks", { signal: AbortSignal.timeout(15000) }).then(r => r.ok ? r.json() : {}).catch(() => ({})),
+      fetch("/api/pipeline/music/tracks", { signal: (typeof AbortSignal !== "undefined" && AbortSignal.timeout) ? AbortSignal.timeout(15000) : undefined }).then(r => r.ok ? r.json() : {}).catch(() => ({})),
     ]);
     musicTracks = Array.isArray(tracksRes.tracks) ? tracksRes.tracks : null;
     renderSettings(data.schema || [], data.values || {});
@@ -2288,8 +2288,10 @@ function loadPresets() {
 }
 function fillPresets() {
   const p = loadPresets(), sel = $("preset");
+  const keep = sel.value;  // cross-tab rebuild must not drop a pending pick
   sel.innerHTML = '<option value="">— none —</option>' +
     Object.keys(p).map(k => `<option value="${esc(k)}">${esc(k)}</option>`).join("");
+  if (keep && Object.hasOwn(p, keep)) sel.value = keep;
 }
 $("preset-save").onclick = () => {
   const name = $("preset-name").value.trim();

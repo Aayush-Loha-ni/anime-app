@@ -163,7 +163,7 @@ def _audio_metrics(wav_path):
             _AUDIO_METRICS_WARNED = True
             try:
                 _log(f"  [WARN] audio metrics failed ({err}); "
-                     "using neutral peak -10.0 dB (score/tuner unaffected)", 1)
+                     "using neutral peak -10.0 dB", 1)
             except Exception:
                 pass
         peak = -10.0
@@ -240,10 +240,10 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
         refs = [p for p in images_dir.glob(f"ch{chapter_num:03d}_s{num:02d}_*.png")
                 if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
         im = _image_metrics(_newest(refs)) if refs else \
-            {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}
+            {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}  # neutral, not zero-poison
         aud = dialogue_audios[i] if i < len(dialogue_audios) else None
         au = _audio_metrics(aud) if aud and Path(aud).exists() else \
-            {"duration": 0.0, "peak_db": -99.0}
+            {"duration": 0.0, "peak_db": -10.0}  # neutral peak; duration 0 still scores 0
         # Image sub-score: penalize dark / flat / blurry (+10% text alignment trend)
         b_ok = 100 - min(100, abs(im["brightness"] - 50) * 1.5)
         c_ok = min(100, im["contrast"] * 1.4)
