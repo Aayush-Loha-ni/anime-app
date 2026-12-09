@@ -319,12 +319,62 @@ def _open_in_file_manager(path):
                 os.startfile(str(path))  # noqa: S606 - local desktop app, own folder only
             except OSError:
                 subprocess.Popen(["explorer.exe", str(path)])
+            _foreground_file_explorer(path)
         elif sys.platform == "darwin":
             subprocess.Popen(["open", str(path)])
         else:
             subprocess.Popen(["xdg-open", str(path)])
     except OSError as e:
         raise HTTPException(503, f"file manager unavailable: {e}") from e
+
+
+def _foreground_file_explorer(path):
+    """Bring the just-opened Explorer window to the front (best effort).
+
+    ShellExecute opens the window, but as a background process the
+    server cannot simply activate it — Windows foreground rules leave
+    it buried behind the dashboard. Poll briefly for the window titled
+    with this folder's name, then use the AttachThreadInput trick to
+    legally SetForegroundWindow it."""
+    import ctypes
+    import time
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    name = Path(path).name
+    target = None
+    deadline = time.time() + 4
+    while time.time() < deadline and target is None:
+        found = []
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            n = user32.GetWindowTextLengthW(hwnd)
+            if n:
+                buf = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(hwnd, buf, n + 1)
+                if buf.value.startswith(name + " - ") or buf.value == name:
+                    found.append(hwnd)
+            return True
+
+        user32.EnumWindows(ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(_cb), 0)
+        if found:
+            target = found[0]
+        else:
+            time.sleep(0.25)
+    if target is None:
+        return
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    pid = wintypes.DWORD()
+    theirs = user32.GetWindowThreadProcessId(target, ctypes.byref(pid))
+    attached = user32.AttachThreadInput(me, theirs, True)
+    try:
+        user32.BringWindowToTop(target)
+        user32.SetForegroundWindow(target)
+    finally:
+        if attached:
+            user32.AttachThreadInput(me, theirs, False)
 
 
 def _project_resolve(novel, root, rel):
