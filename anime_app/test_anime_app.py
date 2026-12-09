@@ -3802,6 +3802,28 @@ class ProjectsTests(AnimeAppCase):
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["total"], 1)
 
+    def test_open_folder_launches_file_manager_confined(self):
+        with mock.patch.object(server_mod, "_open_in_file_manager") as opener:
+            with self.make_client() as client:
+                r = client.post("/api/projects/testnovel/open-folder")
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertTrue(opener.called)
+                self.assertEqual(opener.call_args[0][0].name, "testnovel")
+                opener.reset_mock()
+                r = client.post("/api/projects/testnovel/open-folder",
+                                params={"path": "videos"})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertTrue(opener.called)
+                self.assertEqual(opener.call_args[0][0].name, "videos")
+                opener.reset_mock()
+                r = client.post("/api/projects/testnovel/open-folder",
+                                params={"path": "../"})
+                self.assertEqual(r.status_code, 400)
+                self.assertFalse(opener.called)
+                r = client.post("/api/projects/nope/open-folder")
+                self.assertEqual(r.status_code, 404)
+                self.assertFalse(opener.called)
+
     def test_project_paths_cannot_escape_novel_folder(self):
         with self.make_client() as client:
             r = client.get("/api/projects/testnovel/files",
