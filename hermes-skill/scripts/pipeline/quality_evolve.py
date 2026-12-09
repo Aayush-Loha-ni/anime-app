@@ -92,8 +92,17 @@ def _newest(paths):
 
 
 # --- Quality Rater + Evolve ----------------------------------------
+_IMAGE_METRICS_WARNED = False
+
+
 def _image_metrics(img_path):
-    """Brightness / contrast / sharpness of a reference image (0..100-ish)."""
+    """Brightness / contrast / sharpness of a reference image (0..100-ish).
+
+    On ANY failure return neutral 50s (the same defaults _num uses for
+    missing history) and warn once: zeros poison the episode score and
+    feed the auto-tuner phantom inputs (ch9 logged image 9.1 while the
+    VLM passed every clip)."""
+    global _IMAGE_METRICS_WARNED
     try:
         from PIL import Image, ImageFilter, ImageStat
         im = Image.open(img_path).convert("L").resize((256, 256))
@@ -105,8 +114,15 @@ def _image_metrics(img_path):
         return {"brightness": round(brightness, 1),
                 "contrast": round(contrast, 1),
                 "sharpness": round(sharpness, 1)}
-    except Exception:
-        return {"brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}
+    except Exception as e:
+        if not _IMAGE_METRICS_WARNED:
+            _IMAGE_METRICS_WARNED = True
+            try:
+                _log(f"  [WARN] image metrics failed ({type(e).__name__}: {e}); "
+                     "using neutral 50s (score/tuner unaffected)", 1)
+            except Exception:
+                pass
+        return {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}
 
 
 def _audio_metrics(wav_path):

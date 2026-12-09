@@ -61,7 +61,6 @@ from pathlib import Path
 
 from json_util import loads_json, dump_json_atomic, load_json_file
 from reference_selector import ReferenceImageSelector
-from best_image_selector import BestImageSelector
 # HTTP seam (pipeline/httpio.py): qualified calls only (httpio.http_get);
 # tests patch pipeline.httpio.http_get at the definition site.
 from pipeline import comfy_workflows, httpio
@@ -1540,12 +1539,6 @@ def note_phase(name):
 # (it had no invalidation). Each call stays fire-and-forget with fallback.
 def _reference_selector():
     return ReferenceImageSelector(
-        _llm_base(), _pick_vlm() or _llm_model(),
-        api_key=CONFIG.get("llm_api_key") or None)
-
-
-def _best_image_selector():
-    return BestImageSelector(
         _llm_base(), _pick_vlm() or _llm_model(),
         api_key=CONFIG.get("llm_api_key") or None)
 
@@ -9237,10 +9230,6 @@ def _produce_episode_body(chapter_num, preserve=False, redo_scene_num=None, *,
             _keep_awake_on()
             (ROOT / "render_chapter").write_text(json.dumps(
                 {"novel": current_novel_id(), "chapter": chapter_num}))
-            # Before the probe: the ops gate can sit on dead-service
-            # probes + the auto-start deadline loop for minutes on a
-            # machine whose services are down (fresh install).
-            log("Checking services (llm / comfyui / tts)...")
             require_phase("ops", [("services up", ensure_services(auto_start=prepare_services)[0])])
             if should_stop():
                 return None
@@ -9372,7 +9361,7 @@ def _report_hook_health(scenes):
     texts = [t for t in texts if t]
     if len(texts) < 3:
         return
-    body, last = texts[:-1], texts[-1]
+    body = texts[:-1]
     hooked = sum(1 for t in body if _vn.has_open_loop(t))
     rate = hooked / len(body)
     hscore, htrig = _vn.score_hook(texts[0])
@@ -10043,24 +10032,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                     dst = images_dir / img
                     shutil.copy2(src, dst)
                     _write_still_sidecar(dst, scene)
-                    # Best-image selector: validate consistency
-                    # against the scene description via vision LLM
-                    # (C1: only when a real VL model is present — the
-                    # text model + stopped LLM server made this dead weight)
-                    if vlm_available():
-                        try:
-                            bis = _best_image_selector()
-                            best_idx, _, _ = bis.select(
-                                ref_image_path=str(dst),
-                                ref_text=scene.get("image_prompt", ""),
-                                frame_description=scene.get("narration", ""),
-                                candidate_paths=[str(dst)],
-                                candidate_texts=[scene.get("image_prompt", "")],
-                            )
-                            # best_idx == 0 means our single candidate won
-                            log(f"  Scene {scene_num}: best-image check ok ({best_idx})", 2)
-                        except Exception:
-                            pass
                     # Head-inside-frame gate: one reframed retry when the VLM
                     # flags a cut/missing head (cast scenes only, A-stills only).
                     # C2/C3/M3: best-available always wins — a flagged still beats

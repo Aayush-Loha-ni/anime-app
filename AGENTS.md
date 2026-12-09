@@ -50,7 +50,7 @@ llama.cpp → ComfyUI → Qwen3-TTS → ffmpeg as subprocesses.
 - Coverage floor in `.coveragerc` (`fail_under = 54`, measured 57% branch production-only 2026-12-08) — ratcheted only upward with the commit that raises it.
 - Version stamps must agree at release: `APP_VERSION` in `anime_app/server.py`,
   `desktop-tauri/src-tauri/tauri.conf.json`, `desktop-tauri/src-tauri/Cargo.toml`,
-  sidebar footer in `anime_app/static/index.html` (CI verifies).
+  sidebar footer in `anime_app/static/index.html` (release CI verifies).
 
 ## Dependencies
 

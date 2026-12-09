@@ -314,7 +314,7 @@ def _apply_unlocked(root=None, fields=None, home=None):
     # share one scratch file (Windows replace then loses or corrupts).
     tmp = dest.with_name(f"config.json.tmp-{os.getpid()}-{uuid.uuid4().hex}")
     try:
-        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False),
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n",
                        encoding="utf-8")
         # A producer mid-read holds no FILE_SHARE_DELETE on Windows, so a
         # replace can briefly PermissionError; retry like the kit builder.

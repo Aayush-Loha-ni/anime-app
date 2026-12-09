@@ -116,6 +116,8 @@ def dump_json_atomic(path, obj, *, retries=_REPLACE_ATTEMPTS, **dump_kw):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(obj, **dump_kw)
+    if not payload.endswith("\n"):
+        payload += "\n"  # POSIX text file: tracked writers must not churn (config.json)
     tmp = None
     try:
         fd, name = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".",

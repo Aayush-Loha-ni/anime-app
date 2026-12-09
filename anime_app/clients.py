@@ -19,6 +19,7 @@ source of truth the producer reads), with loopback defaults here when unset:
 import json
 import shutil
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -155,17 +156,21 @@ def health(cfg=None):
     probes = {"llm": _probe_llm, "comfyui": _probe_comfy, "tts": _probe_tts,
               "ffmpeg": _ffmpeg_status, "dashboard": _probe_dashboard}
     out = {}
+
+    def _timed(fn):
+        # Time INSIDE the worker: stamping at submit and reading at
+        # result() in dict order measures queue wait, so every probe
+        # inherited the slowest probe's wall time.
+        t0 = time.monotonic()
+        res = fn(cfg)
+        res["ms"] = round((time.monotonic() - t0) * 1000)
+        return res
+
     with ThreadPoolExecutor(max_workers=len(probes)) as ex:
-        import time as _time
-        _t0 = {}
-        futs = {}
-        for key, fn in probes.items():
-            _t0[key] = _time.monotonic()
-            futs[key] = ex.submit(fn, cfg)
+        futs = {key: ex.submit(_timed, fn) for key, fn in probes.items()}
         for key, fut in futs.items():
             try:
                 out[key] = fut.result()
-                out[key]["ms"] = round((_time.monotonic() - _t0[key]) * 1000)
             except Exception as e:  # one bad probe must not take health down
                 msg = f"probe error: {e}"
                 out[key] = {

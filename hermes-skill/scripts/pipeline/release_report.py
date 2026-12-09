@@ -127,10 +127,14 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
             _add("REVIEW", "clips",
                  f"Low clip coverage: {clip_rate:.0%}")
 
-    # Check music bed
+    # Check music bed: a track was expected but the mix failed is a
+    # WARNING; narration-only by design (no track configured) is INFO.
     music_bed = assembly_receipt.get("music_bed")
-    if not music_bed:
-        _add("WARNING", "audio", "No music bed in assembly")
+    if assembly_receipt.get("music_mix_failed"):
+        _add("WARNING", "audio",
+             "Music bed configured but the mix failed — narration only")
+    elif not music_bed:
+        _add("INFO", "audio", "No music bed in assembly (narration-only by design)")
 
     # Check rights
     if rights_manifest:
