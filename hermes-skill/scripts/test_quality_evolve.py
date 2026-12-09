@@ -103,6 +103,26 @@ class RateEpisodeTests(unittest.TestCase):
         self.assertIsInstance(entry["score"], (int, float))
 
 
+class AudioMetricsTests(unittest.TestCase):
+    def test_audio_metrics_fail_soft_to_neutral_peak(self):
+        """ffmpeg pointing nowhere must yield the neutral -10.0 dB peak
+        (the median logged narration peak, above rate_episode's -35 dB
+        threshold) — never the old silent -99.0 — and warn exactly once."""
+        logs = []
+        with patch.object(ep, "CONFIG", {"ffmpeg": "definitely-no-ffmpeg-xyz"}), \
+             patch.object(ep, "log", lambda m, i=0: logs.append(m)), \
+             patch.object(qe, "_ep_get", return_value=ep), \
+             patch.object(qe, "_AUDIO_METRICS_WARNED", False):
+            got = qe._audio_metrics("bogus.wav")
+            again = qe._audio_metrics("bogus.wav")
+        self.assertEqual(got["peak_db"], -10.0)
+        self.assertNotEqual(got["peak_db"], -99.0)
+        self.assertEqual(got["duration"], 0.0)
+        self.assertEqual(again["peak_db"], -10.0)
+        warns = [m for m in logs if "[WARN] audio metrics failed" in m]
+        self.assertEqual(len(warns), 1, f"expected one warn-once, got {logs}")
+
+
 class EvolveGuardTests(unittest.TestCase):
     """The allowlist guard must survive `python -O`, which strips asserts.
 

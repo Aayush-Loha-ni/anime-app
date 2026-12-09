@@ -125,28 +125,48 @@ def _image_metrics(img_path):
         return {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}
 
 
+_AUDIO_METRICS_WARNED = False
+
+
 def _audio_metrics(wav_path):
     """Duration + peak level of a narration wav.
 
     Reads ffmpeg via `_ep_get().CONFIG` rather than the module-level CONFIG
     alias: this is the one helper that can be reached without an entry
-    point having called _sync() first, and the placeholder CONFIG is {},
-    which would raise KeyError and — via the blanket except below — silently
-    return peak_db -99.0, quietly zeroing the audio sub-score.
+    point having called _sync() first, and the placeholder CONFIG is {}.
+
+    On ANY volumedetect failure (missing ffmpeg, unreadable wav, no
+    max_volume in the output) return a NEUTRAL peak and warn once, mirroring
+    _image_metrics: -10.0 dB is the median narration peak in quality_log
+    (2972 scenes), comfortably above rate_episode's -35 dB audibility
+    threshold, so a measurement failure no longer drags the audio sub-score.
     """
+    global _AUDIO_METRICS_WARNED
     dur = _ep_get().audio_duration(wav_path)
-    peak = -99.0
+    peak = None
+    err = None
     try:
         ffmpeg = _ep_get().CONFIG.get("ffmpeg", "ffmpeg")
         out = subprocess.run(
             [ffmpeg, "-i", str(wav_path), "-af", "volumedetect",
              "-f", "null", "NUL" if os.name == "nt" else "/dev/null"],
             capture_output=True, text=True, timeout=60)
-        m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", out.stderr)
+        m = re.search(r"max_volume:\s*(-?[\d.]+)\s*dB", out.stderr or "")
         if m:
             peak = float(m.group(1))
-    except Exception:
-        pass
+        else:
+            err = "no max_volume in ffmpeg output"
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+    if peak is None:
+        if not _AUDIO_METRICS_WARNED:
+            _AUDIO_METRICS_WARNED = True
+            try:
+                _log(f"  [WARN] audio metrics failed ({err}); "
+                     "using neutral peak -10.0 dB (score/tuner unaffected)", 1)
+            except Exception:
+                pass
+        peak = -10.0
     return {"duration": round(dur, 2), "peak_db": peak}
 
 
