@@ -116,6 +116,39 @@ class UrlTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertEqual(clone.validate_youtube_url(url), WATCH)
 
+    def test_tiktok_forms(self):
+        cases = [
+            ("https://www.tiktok.com/@maker/video/7312345678901234567",
+             "https://www.tiktok.com/@maker/video/7312345678901234567"),
+            ("https://tiktok.com/@maker/video/7312345678901234567?is_from_webapp=1",
+             "https://www.tiktok.com/@maker/video/7312345678901234567"),
+            ("https://vt.tiktok.com/ZSjAbCdEf/",
+             "https://vt.tiktok.com/ZSjAbCdEf"),
+            ("https://vm.tiktok.com/ZM9xK2pQ/",
+             "https://vm.tiktok.com/ZM9xK2pQ"),
+            ("https://www.tiktok.com/t/ZSjAbCdEf/?x=1",
+             "https://www.tiktok.com/t/ZSjAbCdEf"),
+            ("www.tiktok.com/@maker/video/7312345678901234567",
+             "https://www.tiktok.com/@maker/video/7312345678901234567"),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                self.assertEqual(clone.validate_video_url(url), expected)
+
+    def test_tiktok_rejects_bad_forms(self):
+        bad = [
+            "https://www.tiktok.com/@maker",
+            "https://www.tiktok.com/@maker/video/",
+            "https://www.tiktok.com/@maker/video/notanumber",
+            "https://www.tiktok.com/@maker/photo/7312345678901234567",
+            "https://vt.tiktok.com/",
+            "https://tiktok.com.evil.com/@maker/video/7312345678901234567",
+        ]
+        for url in bad:
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError):
+                    clone.validate_video_url(url)
+
     def test_rejects_non_youtube_and_malformed(self):
         bad = [
             "", "   ", None, "not a url", "hello",
@@ -409,6 +442,18 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(tpl["style"]["avg_color"], None)
         self.assertEqual(tpl["style"]["sample_descriptions"], [])
         self.assertEqual(tpl["pacing"]["scenes"], 2)
+
+    def test_tiktok_without_captions_still_analyzes(self):
+        # TikTok videos usually have no caption track: analyze must
+        # degrade to a frames/metadata template (scenes=0), not raise.
+        url = "https://www.tiktok.com/@maker/video/7312345678901234567"
+        with tempfile.TemporaryDirectory() as td:
+            tpl = clone.analyze(url, runner=make_analyze_runner("no_captions"),
+                                workdir=str(Path(td) / "work"))
+        self.assertEqual(tpl["source"]["url"], url)
+        self.assertEqual(tpl["pacing"]["scenes"], 0)
+        self.assertEqual(tpl["pacing"]["avg_scene_sec"], 0.0)
+        self.assertEqual(tpl["source"]["duration_s"], 16)
 
     def test_no_captions_file_is_value_error(self):
         with tempfile.TemporaryDirectory() as td:

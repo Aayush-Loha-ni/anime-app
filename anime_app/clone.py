@@ -1,10 +1,11 @@
-"""Clone-a-YouTube-video template backend.
+"""Clone-a-video template backend (YouTube + TikTok links).
 
 Analyzes a video link into a reusable template (pacing + style + suggested
 render settings) via yt-dlp captions/metadata and, optionally, ffmpeg
-frames. No video generation happens here.
+frames. TikTok videos usually have no caption track — those degrade to
+frames/metadata-only templates (scenes=0). No video generation happens here.
 
-Errors: ValueError for a bad URL or missing captions, RuntimeError when
+Errors: ValueError for a bad URL or (YouTube) missing captions, RuntimeError when
 yt-dlp is missing/fails. Frame description is best-effort and never fails
 an analysis. Host wiring (routes) lives elsewhere; this is the pure-ish
 core with an injectable subprocess runner for tests.
@@ -20,13 +21,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 __all__ = [
-    "validate_youtube_url", "parse_vtt", "segment_scenes", "build_template",
-    "analyze", "save_template", "load_template", "list_templates", "slugify",
+    "validate_video_url", "validate_youtube_url", "parse_vtt", "segment_scenes",
+    "build_template", "analyze", "save_template", "load_template",
+    "list_templates", "slugify",
 ]
 
 _VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
 _HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com",
           "music.youtube.com", "youtu.be", "www.youtu.be"}
+_TIKTOK_HOSTS = {"tiktok.com", "www.tiktok.com", "m.tiktok.com",
+                 "vt.tiktok.com", "vm.tiktok.com"}
+_TIKTOK_ID_RE = re.compile(r"^\d{10,25}$")
+_TT_SHORT_RE = re.compile(r"^[A-Za-z0-9_-]{4,40}$")
 # Style keyword map, priority order for tie-breaks (earlier wins).
 # "dark fantasy" is gothic-phrase: it also hits noir's "dark", so gothic
 # is listed first (and usually scores higher via the extra "gothic" hit).
@@ -54,10 +60,37 @@ def slugify(title):
     return slug or "untitled"
 
 
-def validate_youtube_url(url):
-    """Return normalized https://www.youtube.com/watch?v=<id> or raise ValueError."""
+def _validate_tiktok_url(parsed, host, url):
+    """Normalize a TikTok link for yt-dlp, or raise ValueError.
+
+    Canonical /@user/video/<id> links are rebuilt clean; short links
+    (vt./vm.tiktok.com/<code>, www.tiktok.com/t/<code>) pass through
+    with their opaque code — yt-dlp follows the redirect itself."""
+    segments = [s for s in parsed.path.split("/") if s]
+    if host in ("vt.tiktok.com", "vm.tiktok.com"):
+        token = segments[0] if segments else ""
+        if not _TT_SHORT_RE.match(token):
+            raise ValueError(f"invalid TikTok URL: missing short-link code in {url!r}")
+        return f"https://{host}/{token}"
+    if len(segments) >= 2 and segments[0] == "t":
+        if not _TT_SHORT_RE.match(segments[1]):
+            raise ValueError(f"invalid TikTok URL: missing short-link code in {url!r}")
+        return f"https://www.tiktok.com/t/{segments[1]}"
+    if len(segments) >= 3 and segments[1] == "video" and _TIKTOK_ID_RE.match(segments[2]):
+        return f"https://www.tiktok.com/{segments[0]}/video/{segments[2]}"
+    raise ValueError(
+        f"invalid TikTok URL: expected tiktok.com/@user/video/<id> "
+        f"or a vt.tiktok.com short link, in {url!r}")
+
+
+def validate_video_url(url):
+    """Normalize a YouTube or TikTok video URL, or raise ValueError.
+
+    YouTube returns the canonical watch URL; TikTok returns a clean
+    canonical/short URL for yt-dlp to resolve."""
     if not isinstance(url, str) or not url.strip():
-        raise ValueError("invalid YouTube URL: a URL is required")
+        raise ValueError(
+            "invalid video URL: a URL is required; paste a YouTube or TikTok link")
     raw = url.strip()
     if raw.startswith("//"):
         raw = "https:" + raw
@@ -65,12 +98,16 @@ def validate_youtube_url(url):
         raw = "https://" + raw
     parsed = urlparse(raw)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"invalid YouTube URL: unsupported scheme in {url!r}")
+        raise ValueError(
+            f"invalid video URL: unsupported scheme in {url!r}; "
+            "expected a YouTube or TikTok URL")
     host = (parsed.hostname or "").lower()
+    if host in _TIKTOK_HOSTS:
+        return _validate_tiktok_url(parsed, host, url)
     if host not in _HOSTS:
         raise ValueError(
-            f"invalid YouTube URL: unsupported host {host!r}; "
-            "expected youtube.com, music.youtube.com, or youtu.be")
+            f"invalid video URL: unsupported host {host!r}; "
+            "expected a YouTube or TikTok URL")
     segments = [s for s in parsed.path.split("/") if s]
     video_id = ""
     if host in ("youtu.be", "www.youtu.be"):
@@ -83,6 +120,11 @@ def validate_youtube_url(url):
         raise ValueError(
             f"invalid YouTube URL: missing or invalid video id in {url!r}")
     return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def validate_youtube_url(url):
+    """Back-compat alias: accepts TikTok links too (see validate_video_url)."""
+    return validate_video_url(url)
 
 
 def _parse_ts(token):
@@ -706,7 +748,8 @@ ANALYZE_BUDGET_S = 780
 def analyze(url, include_frames=False, runner=None, workdir=None):
     """Analyze a YouTube URL into a template dict (see build_template)."""
     _deadline = time.monotonic() + ANALYZE_BUDGET_S
-    normalized = validate_youtube_url(url)
+    normalized = validate_video_url(url)
+    _is_tiktok = "tiktok.com" in (urlparse(normalized).hostname or "")
     runner = runner or _default_runner
     own_tmp = workdir is None
     tmp = Path(tempfile.mkdtemp(prefix="clone_")) if own_tmp else Path(workdir)
@@ -733,19 +776,27 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
             "captions")
         # Prefer an en-named track for this video id; yt-dlp was asked for
         # en.* only, so any other .vtt it produced is still an en track.
-        video_id = normalized.rsplit("v=", 1)[-1]
+        video_id = "" if _is_tiktok else normalized.rsplit("v=", 1)[-1]
         all_vtts = sorted(tmp.glob("*.vtt"))
         en_vtts = [p for p in all_vtts
                    if ".en." in p.name.lower() or ".en-" in p.name.lower()
                    or p.name.lower().startswith("en.")]
         candidates = en_vtts or all_vtts
-        preferred = [p for p in candidates if p.name.startswith(video_id)]
+        preferred = [p for p in candidates
+                     if video_id and p.name.startswith(video_id)]
+        # TikTok videos usually carry no caption track: degrade to a
+        # frames/metadata-only template instead of failing outright.
+        # YouTube keeps the hard "no captions" error (pacing source).
         if not candidates:
-            raise ValueError(f"no captions found for {normalized}")
-        cues = parse_vtt((preferred or candidates)[0].read_text(
-            encoding="utf-8-sig", errors="replace"))
-        if not cues:
-            raise ValueError(f"no captions found for {normalized} (empty subtitle track)")
+            if not _is_tiktok:
+                raise ValueError(f"no captions found for {normalized}")
+            cues = []
+        else:
+            cues = parse_vtt((preferred or candidates)[0].read_text(
+                encoding="utf-8-sig", errors="replace"))
+            if not cues and not _is_tiktok:
+                raise ValueError(
+                    f"no captions found for {normalized} (empty subtitle track)")
         scenes = segment_scenes(cues)
 
         meta = {
@@ -773,16 +824,26 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                      "--merge-output-format", "mp4", "-o", str(vid), normalized],
                     timeout=max(60, min(600, int(_remain) - 180)))
             if dl is not None and vid.is_file():
-                if len(scenes) <= 12:
-                    picked = list(range(len(scenes)))
+                if scenes:
+                    if len(scenes) <= 12:
+                        picked = list(range(len(scenes)))
+                    else:
+                        picked = sorted({round(i * (len(scenes) - 1) / 11)
+                                         for i in range(12)})
+                    mids = [(scenes[i]["start"] + scenes[i]["end"]) / 2
+                            for i in picked]
                 else:
-                    picked = sorted({round(i * (len(scenes) - 1) / 11) for i in range(12)})
+                    # No captions (TikTok): sample evenly across duration.
+                    try:
+                        _dur = float(meta.get("duration_s") or 0)
+                    except (TypeError, ValueError):
+                        _dur = 0.0
+                    mids = [_dur * (i + 0.5) / 12 for i in range(12)] if _dur > 0 else []
                 frame_paths = []
-                for idx in picked:
+                for idx, mid in enumerate(mids):
                     if time.monotonic() > _deadline - 120:
                         break  # keep time to classify what we have
                     fp = tmp / f"frame_{idx:03d}.jpg"
-                    mid = (scenes[idx]["start"] + scenes[idx]["end"]) / 2
                     res = _run_best_effort(
                         runner,
                         ["ffmpeg", "-y", "-ss", f"{mid:.3f}", "-i", str(vid),
