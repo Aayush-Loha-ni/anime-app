@@ -163,6 +163,40 @@ class TestCueEnforcement(unittest.TestCase):
                         "%r ran %.1f CPS in a scene that could have been fixed"
                         % (tx, cps))
 
+    def test_receipt_over_ceiling_matches_shipped_file(self):
+        # The EDL receipt count must describe the file AS SHIPPED (after
+        # the forward gap pass), not the pre-pass cue list: ch010 shipped
+        # max_cps 29.2 with over_cps_ceiling 0 when counted too early.
+        shipped_over = sum(1 for s, e, _st, tx in self.cues
+                           if len(tx) / max(0.01, e - s) > ep.CAP_CPS_MAX)
+        self.assertEqual(ep._LAST_CAPTIONS["over_cps_ceiling"], shipped_over)
+
+    def test_feasible_multi_piece_scene_stays_under_ceiling(self):
+        # A scene spoken at exactly the CPS target splits into pieces at
+        # ~target CPS; the forward gap pass must not squeeze the later
+        # pieces over the ceiling (ends shift with pushed starts).
+        text = ("The mill burned brightly through the long night. "
+                "Nobody came to help him carry the water. "
+                "He watched the beams fall one by one.")
+        dur = len(text) / ep.CAP_CPS_TARGET
+        scenes = [
+            {"scene_number": 1, "narration": text,
+             "_dur": dur, "_cap_start": 0.0, "_cap_dur": dur, "_lead": 0.05},
+            {"scene_number": 2, "narration": "He walked home in silence.",
+             "_dur": 2.0, "_cap_start": dur, "_cap_dur": 2.0, "_lead": 0.05},
+        ]
+        out = Path(self.enterContext(__import__("tempfile").TemporaryDirectory())) \
+            / "subs.ass"
+        ep.create_ass_subtitles(scenes, out)
+        cues = parse_ass(out)
+        self.assertGreaterEqual(
+            sum(1 for s, _e, _st, _tx in cues if s < dur), 2,
+            "scene should split into pieces")
+        for s, e, _st, tx in cues:
+            cps = len(tx) / max(0.01, e - s)
+            self.assertLessEqual(cps, ep.CAP_CPS_MAX + 0.5,
+                                 "%r ran %.1f CPS in a feasible scene" % (tx, cps))
+
     def test_over_speed_cue_is_reported_not_hidden(self):
         """The scene that cannot meet the ceiling must log a WARN.
 

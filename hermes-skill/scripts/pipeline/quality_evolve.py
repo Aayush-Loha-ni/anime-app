@@ -256,9 +256,16 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
         # Image sub-score: penalize dark / flat / blurry (+10% text alignment trend)
         align = text_prompt_alignment(scene)
         if _has_img:
-            b_ok = 100 - min(100, abs(im["brightness"] - 50) * 1.5)
-            c_ok = min(100, im["contrast"] * 1.4)
-            s_ok = min(100, im["sharpness"] * 1.2)
+            # Recalibrated 2026-12-10 (ch10 audit): this novel's frames are
+            # intentionally dark (brightness ~11, not 50) and soft-edged;
+            # the old scales floored every real episode at ~33 while the
+            # VLM graded the same stills A. Targets now anchor on the
+            # observed distribution (98-episode medians: bright ~15,
+            # sharp ~34); a true black/flat frame still scores near 0
+            # via contrast/sharpness. Score comparability breaks here.
+            b_ok = 100 - min(100, abs(im["brightness"] - 25) * 1.5)
+            c_ok = min(100, im["contrast"] * 2.2)
+            s_ok = min(100, im["sharpness"] * 2.0)
             img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
         else:
             img_score = 0.0
@@ -317,7 +324,7 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
         "novel": novel or _novel_id(),
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "score": overall,
-        "avg_image": round(sum(img_scores) / max(1, len(img_scores)), 1),
+        "avg_image": round(img_avg, 1),  # VLM-blended, matches the overall mix
         "avg_audio": round(sum(aud_scores) / max(1, len(aud_scores)), 1),
         "clip_rate": round(clip_rate, 1),
         "vlm_score": vlm_score,
@@ -381,7 +388,12 @@ def _evolve_signals(history, window=5):
                 "face_coverage": 0.0}
     # Entries with no measured still (image_coverage 0) carry avg_* 0.0 —
     # exclude them rather than dragging the tuner aggregates to zero.
-    _measured = [e for e in recent if _num(e.get("image_coverage", 1), 1) > 0]
+    _measured = [e for e in recent if _num(e.get("image_coverage", 1), 1) > 0
+                 # Pre-coverage zero rows (ch6-9 era) carry avg_* 0.0 with
+                 # no image_coverage key: unmeasured, not legitimately 0.
+                 and not ("image_coverage" not in e
+                          and _num(e.get("avg_sharpness", 50), 50) == 0
+                          and _num(e.get("avg_brightness", 50), 50) == 0)]
     _n = max(1, len(_measured))
     avg_sharp = sum(_num(e.get("avg_sharpness", 50), 50) for e in _measured) / _n \
         if _measured else 50.0

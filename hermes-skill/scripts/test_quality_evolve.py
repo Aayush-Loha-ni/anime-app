@@ -134,6 +134,37 @@ class RatingNeutralTests(unittest.TestCase):
             self.assertEqual(entry["avg_brightness"], s2["image"]["brightness"])
             self.assertEqual(entry["avg_image"], round(s2["image_score"] / 2, 1))
 
+    def test_recalibrated_image_scoring_dark_frames(self):
+        # ch10 audit: intentionally dark/soft painterly stills (brightness
+        # ~8-15, contrast ~15-30, sharpness ~18-38) floored at ~33 under
+        # the old mid-bright calibration. They must land mid-scale now,
+        # while a true black/flat frame still scores strictly lower.
+        import tempfile
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as td:
+            imgdir = Path(td) / "images"
+            imgdir.mkdir()
+            Image.new("L", (256, 256), 128).save(imgdir / "ch900_s01_x.png")
+            scenes = [{"scene_number": 1, "narration": "a", "image_prompt": "a"}]
+            with patch.object(ep, "CONFIG", self._cfg(td, imgdir)), \
+                    patch.object(ep, "ROOT", Path(td)), \
+                    patch.object(ep, "log", lambda m, i=0: None), \
+                    patch.object(qe, "_ep_get", return_value=ep), \
+                    patch.object(qe, "_image_metrics", return_value={
+                        "brightness": 7.7, "contrast": 15.0, "sharpness": 18.0}):
+                dark = qe.rate_episode(900, scenes, [None], [None])
+            with patch.object(ep, "CONFIG", self._cfg(td, imgdir)), \
+                    patch.object(ep, "ROOT", Path(td)), \
+                    patch.object(ep, "log", lambda m, i=0: None), \
+                    patch.object(qe, "_ep_get", return_value=ep), \
+                    patch.object(qe, "_image_metrics", return_value={
+                        "brightness": 0.0, "contrast": 0.0, "sharpness": 0.0}):
+                black = qe.rate_episode(900, scenes, [None], [None])
+            img_dark = dark["scenes"][0]["image_score"]
+            img_black = black["scenes"][0]["image_score"]
+            self.assertGreaterEqual(img_dark, 40.0, img_dark)
+            self.assertLess(img_black, img_dark - 10, (img_black, img_dark))
+
     def test_silent_audio_scores_zero_not_half(self):
         import tempfile
         from PIL import Image

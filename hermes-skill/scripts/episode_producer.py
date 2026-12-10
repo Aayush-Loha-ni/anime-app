@@ -3339,8 +3339,10 @@ def free_comfyui_vram():
         if used <= 2048:
             log(f"  VRAM freed ({used} MiB in use across the board)")
             return True
-    log(f"  [WARN] {best} MiB still in use after 3 free attempts "
-        f"(ComfyUI + any other resident process)")
+    _comfy_only = _measured_resident_mib()
+    log(f"  [WARN] {best} MiB still in use board-wide after 3 free attempts "
+        f"(incl. other residents e.g. TTS; ComfyUI itself: "
+        f"{_comfy_only if _comfy_only is not None else 'unknown'} MiB)")
     return False
 
 
@@ -8167,20 +8169,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             c["e"] = c["s"] + CAP_MIN_DUR
         if c["e"] - c["s"] > CAP_MAX_DUR:
             c["e"] = c["s"] + CAP_MAX_DUR
-    # A narration longer than its slot allows cannot be made readable by timing
-    # alone: 170 characters in a 3.4s window is 50 CPS no matter how it is cut.
-    # The out-time is allowed to run to the maximum, and whatever still exceeds
-    # the ceiling is REPORTED, because the fix is a shorter script line, not a
-    # cleverer caption. Silently shipping it is what this is preventing.
-    _over = []
-    for c in cues:
-        cps = sum(len(l) for l in c["lines"]) / max(0.01, c["e"] - c["s"])
-        if cps > CAP_CPS_MAX:
-            _over.append(cps)
-    if _over:
-        log(f"  [WARN] {len(_over)} cue(s) over {CAP_CPS_MAX:.0f} CPS "
-            f"(max {max(_over):.0f}) - the narration is longer than its slot; "
-            f"shorten the line in the script", 1)
     # 2-frame gap, and no overlap. A cue that cannot be pulled back far enough
     # keeps its min duration and the NEXT cue yields by starting later; that
     # trades a late caption for two captions on top of each other.
@@ -8201,12 +8189,36 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     _gap = CAP_GAP_FRAMES / fps
     for k in range(len(cues)):
         if k:
-            cues[k]["s"] = max(cues[k]["s"],
-                               math.ceil((cues[k - 1]["e"] + _gap) * 100.0) / 100.0)
+            _new_s = max(cues[k]["s"],
+                         math.ceil((cues[k - 1]["e"] + _gap) * 100.0) / 100.0)
+            # Shift the END with a pushed start: delaying only the start
+            # silently converts the extension phase's 17-CPS achievement
+            # into a breach on the following cue (ch010: 29.2 CPS max
+            # manufactured here). Drift accumulates into following pauses;
+            # the post-pass ceiling count below reports any residue.
+            _delta = _new_s - cues[k]["s"]
+            if _delta > 0:
+                cues[k]["e"] = math.ceil((cues[k]["e"] + _delta) * 100.0) / 100.0
+            cues[k]["s"] = _new_s
         if cues[k]["e"] < cues[k]["s"] + CAP_MIN_DUR:
             cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
         if cues[k]["e"] - cues[k]["s"] > CAP_MAX_DUR:
             cues[k]["e"] = cues[k]["s"] + CAP_MAX_DUR
+    # Count ceiling breaches AFTER the forward pass (the pass above can
+    # both create and cure them; counting before it reported 0 while the
+    # shipped file ran 29.2 CPS). A narration longer than its slot allows
+    # cannot be made readable by timing alone: whatever still exceeds the
+    # ceiling is REPORTED, because the fix is a shorter script line, not
+    # a cleverer caption. Silently shipping it is what this prevents.
+    _over = []
+    for c in cues:
+        cps = sum(len(l) for l in c["lines"]) / max(0.01, c["e"] - c["s"])
+        if cps > CAP_CPS_MAX:
+            _over.append(cps)
+    if _over:
+        log(f"  [WARN] {len(_over)} cue(s) over {CAP_CPS_MAX:.0f} CPS "
+            f"(max {max(_over):.0f}) - the narration is longer than its slot; "
+            f"shorten the line in the script", 1)
 
     events = []
     for c in cues:
@@ -9706,7 +9718,7 @@ def _finish_episode(output, ver, scenes, scene_clips, dialogue_audios,
     EDL export, release report/package, opt-in publish, shorts +
     thumbnail, done progress. Extracted verbatim; returns output."""
     size_mb = output.stat().st_size / (1024 * 1024)
-    log(f"\n  DONE: {output.name} ({size_mb:.1f} MB)")
+    log(f"\n  DONE: {output.name} ({size_mb:.1f} MiB)")
     log(f"  Location: {output}")
     # Phase 8: Rate + evolve (self-improving quality loop)
     # ponytail: codex binds QA — the gate receipt and the assembly
