@@ -1133,6 +1133,17 @@ class ProducerStateTests(unittest.TestCase):
                          "learning must report the keys it added")
         ep.CHAR_BIBLE.get("characters", {}).pop("brand_new_guy", None)
 
+    def test_bible_loader_normalizes_missing_characters(self):
+        # A hand-edited bible with "characters": null (or a non-dict
+        # root) must load with an empty characters dict, not crash
+        # learners on the missing/null key.
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "characters.json"
+            p.write_text(json.dumps({"characters": None}), encoding="utf-8")
+            self.assertEqual(ep.load_character_bible(p)["characters"], {})
+            p.write_text(json.dumps(["not", "a", "dict"]), encoding="utf-8")
+            self.assertEqual(ep.load_character_bible(p), {})
+
     def test_train_character_lora_stages_dataset_writes_config_and_installs(self):
         root, key = self.root, "sample_guy"
         (root / "dataset" / f"{key}_lora").mkdir(parents=True)

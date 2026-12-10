@@ -45,6 +45,7 @@ def _cmd(novel, chapter):
 
 
 class ForeignRenderGuardTests(unittest.TestCase):
+    # (see test methods below)
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
@@ -97,6 +98,23 @@ class ForeignRenderGuardTests(unittest.TestCase):
         popen.assert_called_once()
         self.assertEqual(row["status"], "failed")  # fake producer rc=1
         self.assertIn("producer exit code 1", row["error"] or "")
+
+
+    def test_foreign_render_starting_after_spend_refunds(self):
+        # Race: no foreign render at the pre-spend check, one appears
+        # during quality-apply/spend. The post-spend re-check must
+        # refund and never launch.
+        claimed = self._claimed()
+        with mock.patch.object(jobs, "foreign_render_alive",
+                               side_effect=[False, True]), \
+                mock.patch.object(jobs.subprocess, "Popen") as popen:
+            self.store._run(claimed)
+        row = self.store.get(claimed["id"])
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("token refunded", row["error"] or "")
+        self.assertEqual(self.bucket.spends, [3])
+        self.assertEqual(self.bucket.grants, [3])
+        popen.assert_not_called()
 
 
 if __name__ == "__main__":

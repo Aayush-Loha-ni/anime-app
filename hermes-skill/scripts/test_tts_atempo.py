@@ -187,6 +187,19 @@ class CacheKeyTests(unittest.TestCase):
         fp = ep._tts_fingerprint("a line", 1.0)
         self.assertIn("direction", fp)
 
+    def test_nondict_ref_json_fingerprints_as_missing_wav(self):
+        # A ref.json that parses but is not an object (hand-edited to a
+        # list) must fingerprint as missing, not crash on .get.
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            ref = Path(td) / "ref.json"
+            ref.write_text("[]", encoding="utf-8")
+            with unittest.mock.patch.dict(
+                    ep.CONFIG, {"tts_ref_file": str(ref)}):
+                fp = ep._tts_fingerprint("a line", 1.0)
+        self.assertEqual(fp["wav"], "missing")
+        self.assertIn("reference", fp)
+
     def test_retuning_the_direction_retires_the_cache(self):
         d = Path(ep.__file__).parent / "pipeline" / "narration_direction.py"
         original = d.read_text(encoding="utf-8")

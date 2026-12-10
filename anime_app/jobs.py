@@ -954,6 +954,20 @@ class JobStore:
             self._update(job_id, stage="cancelled", finished_at=time.time(),
                          only_status=("cancelled",))
             return
+        # Foreign render (dashboard/CLI) holds render.lock: our producer
+        # would be refused at launch, after the token spend below, and
+        # the spend has no refund path for a lock refusal. Fail here —
+        # before the quality apply (a global config write) and any
+        # charge — with the reason named. The post-spend re-check below
+        # covers a foreign render starting after this point.
+        if foreign_render_alive(self.root):
+            self._update(job_id, status="failed",
+                         error="another render (dashboard/CLI) is running "
+                               "on this machine - job not started, no "
+                               "token spent",
+                         finished_at=time.time(),
+                         only_status=("running",))
+            return
         if self.quality_applier is not None:
             try:
                 applied = bool(self.quality_applier(cur["quality"]))
@@ -975,18 +989,6 @@ class JobStore:
                     pass
             self._update(job_id, quality_applied=applied,
                          only_status=("running",))
-        # Foreign render (dashboard/CLI) holds render.lock: our producer
-        # would be refused at launch, after the token spend below, and
-        # the spend has no refund path for a lock refusal. Fail here,
-        # before any charge, with the reason named.
-        if foreign_render_alive(self.root):
-            self._update(job_id, status="failed",
-                         error="another render (dashboard/CLI) is running "
-                               "on this machine - job not started, no "
-                               "token spent",
-                         finished_at=time.time(),
-                         only_status=("running",))
-            return
         # Token bucket (dashboard parity): spend BEFORE Popen; a failed
         # gate fails the job here, never mid-render, never by crashing
         # the worker. Cancelled-pre-launch jobs returned above, so a
@@ -1004,13 +1006,23 @@ class JobStore:
         # the tiny window after this check still launches, but the
         # producer then sees stop.requested at its own first poll.)
         cur = self.get(job_id)
-        if cur is None or cur["status"] == "cancelled" or self._stop.is_set():
+        _foreign_now = foreign_render_alive(self.root)
+        if cur is None or cur["status"] == "cancelled" \
+                or self._stop.is_set() or _foreign_now:
             if bucket is not None:
                 try:
                     bucket.grant(token_cost)
                 except Exception:
                     pass
-            if cur is not None:
+            if _foreign_now and cur is not None \
+                    and cur["status"] != "cancelled":
+                self._update(job_id, status="failed",
+                             error="another render (dashboard/CLI) started "
+                                   "on this machine - job not launched, "
+                                   "token refunded",
+                             finished_at=time.time(),
+                             only_status=("running",))
+            elif cur is not None:
                 self._update(job_id, stage="cancelled",
                              finished_at=time.time(),
                              only_status=("cancelled",))

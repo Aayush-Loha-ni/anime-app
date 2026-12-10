@@ -2266,7 +2266,15 @@ def load_character_bible(path=None):
                 cb_path = candidate
     if cb_path.exists():
         with open(cb_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        # Normalize: a hand-edited bible with "characters": null (or a
+        # non-dict root) must load with an empty characters dict, or
+        # learners crash on the missing/null key.
+        if not isinstance(data, dict):
+            return {}
+        if not isinstance(data.get("characters"), dict):
+            data["characters"] = {}
+        return data
     return {}
 
 
@@ -7757,6 +7765,8 @@ def _tts_fingerprint(text, speed):
     try:
         ref = json.loads(ref_path.read_text(encoding="utf-8"))
     except Exception:
+        ref = {}
+    if not isinstance(ref, dict):
         ref = {}
     wav = Path(ref.get("wav") or "")
     if not wav.is_absolute():

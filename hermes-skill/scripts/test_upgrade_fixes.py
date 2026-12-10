@@ -58,6 +58,22 @@ from json_util import loads_json, strip_trailing_commas  # noqa: E402
 from pipeline import preflight as pf  # noqa: E402
 
 
+def _tone_wav(path, seconds=12, peak=0.5):
+    """Write a sine-tone wav (stdlib wave) and return its path."""
+    import math
+    import struct
+    import wave
+    sr = 8000
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sr)
+        w.writeframes(b"".join(
+            struct.pack("<h", int(peak * 32767 * math.sin(2 * math.pi * 220 * i / sr)))
+            for i in range(int(sr * seconds))))
+    return path
+
+
 def _rmtree(root: Path) -> None:
     """Remove a temp tree. _promote_media and build_release_package both
     create subdirectories, so a bare rmdir() on the top level is not enough."""
@@ -1121,21 +1137,8 @@ class VoiceRefGateTests(unittest.TestCase):
     the voice for the whole episode, discovered after all GPU spend."""
 
     def _wav(self, tmp, seconds, peak=0.5):
-        import math
-        import struct
-        import wave
-        sr = 8000
-        path = tmp / f"ref{seconds}_{int(peak*100)}.wav"
-        with wave.open(str(path), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(sr)
-            n = int(sr * seconds)
-            frames = b"".join(
-                struct.pack("<h", int(peak * 32767 * math.sin(2 * math.pi * 220 * i / sr)))
-                for i in range(n))
-            w.writeframes(frames)
-        return path
+        return _tone_wav(tmp / f"ref{seconds}_{int(peak*100)}.wav",
+                         seconds, peak)
 
     def test_rejects_too_short(self):
         tmp = Path(tempfile.mkdtemp())
@@ -2297,18 +2300,8 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         the file-side gate is clean on machines without a voice setup
         (CI has no ref.json) — the tests then isolate the served-ref
         behaviour they are actually about."""
-        import math
-        import struct
-        import wave as _wave
         wav = tmp / "ref.wav"
-        sr = 8000
-        with _wave.open(str(wav), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(sr)
-            w.writeframes(b"".join(
-                struct.pack("<h", int(0.5 * 32767 * math.sin(2 * math.pi * 220 * i / sr)))
-                for i in range(sr * 12)))
+        _tone_wav(wav, 12, 0.5)
         cosy = tmp / "cosy-server"
         cosy.mkdir(parents=True, exist_ok=True)
         (cosy / "ref.json").write_text(
