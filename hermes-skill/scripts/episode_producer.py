@@ -6341,6 +6341,99 @@ def _h3_cache_valid(clip_path, scene, still_path=None, quality=None, relay=False
                                         plan_sig=plan_sig)
 
 
+def _adopt_cached_clip(scene, scene_num, existing_video, still_path, relay,
+                       plan_sig, want_sec):
+    """Phase-4 cached-clip adoption decision for one scene.
+
+    Returns (adopt_path, fallback_path). adopt_path may be reused as-is;
+    fallback_path is kept (not deleted) and may ship only if regeneration
+    fails. Checks, in order: H3 sidecar fingerprint, clip length vs the
+    narration slot, still-newer-than-clip mtime, stale-raw fps, full
+    decode. Corrupt/raw candidates are deleted here. Extracted verbatim
+    from the Phase-4 loop so adoption is testable without a GPU render.
+    """
+    if not existing_video:
+        return None, None
+    _ev = _newest(existing_video)
+    if not _h3_cache_valid(_ev, scene, still_path=still_path,
+                           relay=relay, plan_sig=plan_sig):
+        log(f"  Scene {scene_num}: cached clip has no matching H3 "
+            "sidecar (still/prompt/tier changed) - regenerating; "
+            "kept as fallback if regeneration fails", 2)
+        return None, _ev
+    # ponytail: a cached clip is only reusable if it is the right LENGTH.
+    # Every cached H3 clip was rendered at the old fixed h3_frames
+    # (124 = 5.2s) because no audio existed when it was made, so reusing
+    # one by filename alone silently keeps the old timing for every scene
+    # and assembly loops it back out. Compare against the slot instead:
+    # the grid step is 17 frames (0.7s at 24fps), so anything inside that
+    # is the same shot. Overlong is FINE (assembly trims with -t, no speed
+    # change); only a clip >2s SHORT of its slot is stale, because
+    # assembly would stretch it >~1.2x into visible slow motion.
+    # Regenerating overlong clips on every voice re-record wasted hours
+    # on ch008.
+    _fps_e, _dur_e = video_fps_duration(_ev)
+    if _dur_e > 0 and (want_sec - _dur_e) > 2.0:
+        log(f"  Scene {scene_num}: cached clip is {_dur_e:.1f}s, "
+            f"narration needs {want_sec:.1f}s — regenerating", 2)
+        # Keep as fallback (not deleted): if regen fails, the length
+        # gate below decides whether it may still ship.
+        return None, _ev
+    # ponytail: a cached clip is only reusable if it was made from the
+    # STILL THAT IS ON DISK NOW. The clip cache is keyed by filename with
+    # no sidecar provenance for the still, so a regenerated still
+    # silently kept the old clip and the episode showed the fix nowhere.
+    # clean_chapter deletes sidecars, so a sidecar would not survive
+    # either - the mtimes do: the still is written before the clip, so a
+    # newer still means a newer clip is needed.
+    if still_path is not None:
+        try:
+            _st = Path(still_path).stat().st_mtime
+            _ct = Path(_ev).stat().st_mtime
+            if _st > _ct + 2:
+                log(f"  Scene {scene_num}: still was regenerated after the cached "
+                    "clip - regenerating the clip too", 2)
+                # Keep as fallback (like the sidecar/length paths): if regen
+                # fails, a length/decode-checked cached clip beats failing.
+                return None, _ev
+        except OSError:
+            pass
+    # ponytail: stale raw clips (pre-enhance era, e.g. 12fps LTX) poison
+    # the 24fps timeline with judder. Heal once: drop the raw and
+    # regenerate through the enhance path instead of reusing.
+    _ev_raw = False
+    try:
+        _pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=avg_frame_rate",
+             "-of", "csv=p=0", str(_ev)],
+            capture_output=True, text=True, timeout=30)
+        # ponytail: only a SUCCESSFUL probe reading <20fps condemns the
+        # cache. "0/0"/empty (transient blip) must keep it — the old test
+        # deleted good cache on unparseable output.
+        _num, _, _den = (_pr.stdout.strip().partition("/"))
+        _ev_raw = (_pr.returncode == 0 and float(_num or 0) > 0
+                   and float(_num) / max(1.0, float(_den or 1)) < 20)
+    except Exception:
+        _ev_raw = False
+    if not _ev_raw and not _decode_ok(_ev):
+        log(f"  Scene {scene_num}: cached clip does not fully decode "
+            f"({_ev.name}), regenerating...", 2)
+        try:
+            _ev.unlink()
+        except Exception:
+            pass
+        return None, None
+    elif _ev_raw:
+        log(f"  Scene {scene_num}: stale raw clip ({_ev.name}), regenerating...", 2)
+        try:
+            _ev.unlink()
+        except Exception:
+            pass
+        return None, None
+    return _ev, None
+
+
 def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=None,
                           length=None, seed_offset=0, relay_frame=None,
                           prompt_extra=""):
@@ -11132,104 +11225,21 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         _plan = _clip_chunk_plan(scene)
         _plan_sig = (_chunk_plan_signature(
             _plan, _chunk_stills_by_scene.get(i)) if len(_plan) > 1 else None)
-        if existing_video:
-            _ev0 = _newest(existing_video)
-            _still_i = scene_images[i] if i < len(scene_images) else None
-            if not _h3_cache_valid(_ev0, scene, still_path=_still_i,
-                                   relay=_relay_for(i), plan_sig=_plan_sig):
-                log(f"  Scene {scene_num}: cached clip has no matching H3 "
-                    "sidecar (still/prompt/tier changed) - regenerating; "
-                    "kept as fallback if regeneration fails", 2)
-                _h3_fallback = _ev0
-                existing_video = []
         _want_sec = scene_clip_seconds(scene)
-        if existing_video:
-            _ev = _newest(existing_video)
-            # ponytail: a cached clip is only reusable if it is the right
-            # LENGTH. Every cached H3 clip was rendered at the old fixed
-            # h3_frames (124 = 5.2s) because no audio existed when it was
-            # made, so reusing one by filename alone silently keeps the
-            # old timing for every scene and assembly loops it back out.
-            # Compare against the slot instead: the grid step is 17 frames
-            # (0.7s at 24fps), so anything inside that is the same shot.
-            # Overlong is FINE (assembly trims with -t, no speed change);
-            # only a clip >2s SHORT of its slot is stale, because assembly
-            # would stretch it >~1.2x into visible slow motion. Regenerating
-            # overlong clips on every voice re-record wasted hours on ch008.
-            _fps_e, _dur_e = video_fps_duration(_ev)
-            _len_stale = _dur_e > 0 and (_want_sec - _dur_e) > 2.0
-            if _len_stale:
-                log(f"  Scene {scene_num}: cached clip is {_dur_e:.1f}s, "
-                    f"narration needs {_want_sec:.1f}s — regenerating", 2)
-                # Keep as fallback (not deleted): if regen fails, the
-                # length gate below decides whether it may still ship.
-                _h3_fallback = _h3_fallback or _ev
-                existing_video = []
-        # ponytail: a cached clip is only reusable if it was made from the
-        # STILL THAT IS ON DISK NOW. The clip cache is keyed by filename with
-        # no sidecar, so a regenerated still silently kept the old clip and
-        # the episode showed the fix nowhere. clean_chapter deletes sidecars,
-        # so a sidecar would not survive either - the mtimes do: the still is
-        # written before the clip, so a newer still means a newer clip is
-        # needed.
-        _still_newer = False
-        if existing_video and scene_images[i] is not None:
-            try:
-                _st = Path(scene_images[i]).stat().st_mtime
-                _ct = _newest(existing_video).stat().st_mtime
-                _still_newer = _st > _ct + 2
-            except OSError:
-                _still_newer = False
-        if _still_newer:
-            log(f"  Scene {scene_num}: still was regenerated after the cached "
-                "clip - regenerating the clip too", 2)
-            # Keep as fallback (like the sidecar/length paths): if regen
-            # fails, a length/decode-checked cached clip beats failing.
-            _h3_fallback = _h3_fallback or _newest(existing_video)
-            existing_video = []
-        if existing_video:
-            _ev = _newest(existing_video)
-            # ponytail: stale raw clips (pre-enhance era, e.g. 12fps LTX)
-            # poison the 24fps timeline with judder. Heal once: drop the raw
-            # and regenerate through the enhance path instead of reusing.
-            _ev_raw = False
-            try:
-                _pr = subprocess.run(
-                    ["ffprobe", "-v", "error", "-select_streams", "v:0",
-                     "-show_entries", "stream=avg_frame_rate",
-                     "-of", "csv=p=0", str(_ev)],
-                    capture_output=True, text=True, timeout=30)
-                # ponytail: only a SUCCESSFUL probe reading <20fps condemns
-                # the cache. "0/0"/empty (transient blip) must keep it —
-                # the old test deleted good cache on unparseable output.
-                _num, _, _den = (_pr.stdout.strip().partition("/"))
-                _ev_raw = (_pr.returncode == 0 and float(_num or 0) > 0
-                           and float(_num) / max(1.0, float(_den or 1)) < 20)
-            except Exception:
-                _ev_raw = False
-            if not _ev_raw and not _decode_ok(_ev):
-                log(f"  Scene {scene_num}: cached clip does not fully decode "
-                    f"({_ev.name}), regenerating...", 2)
-                try:
-                    _ev.unlink()
-                except Exception:
-                    pass
-            elif _ev_raw:
-                log(f"  Scene {scene_num}: stale raw clip ({_ev.name}), regenerating...", 2)
-                try:
-                    _ev.unlink()
-                except Exception:
-                    pass
-            else:
-                shutil.copy2(_ev, clip_path)
-                scene_clips[i] = clip_path
-                # ponytail: a reused clip is still a generated clip. It `continue`d
-                # before video_count was touched, so a resumed render reported
-                # "0 video clips" next to 14 clips sitting on disk.
-                video_count += 1
-                _remember(clip_path)
-                log(f"  Scene {scene_num}: video exists (reused; its steps/tier were not recorded — cfg steps={CONFIG.get('h3_steps')})", 2)
-                continue
+        _adopt, _h3_fallback = _adopt_cached_clip(
+            scene, scene_num, existing_video,
+            still_path=(scene_images[i] if i < len(scene_images) else None),
+            relay=_relay_for(i), plan_sig=_plan_sig, want_sec=_want_sec)
+        if _adopt is not None:
+            shutil.copy2(_adopt, clip_path)
+            scene_clips[i] = clip_path
+            # ponytail: a reused clip is still a generated clip. It `continue`d
+            # before video_count was touched in the old inline block, so a
+            # resumed render reported "0 video clips" next to clips on disk.
+            video_count += 1
+            _remember(clip_path)
+            log(f"  Scene {scene_num}: video exists (reused; its steps/tier were not recorded — cfg steps={CONFIG.get('h3_steps')})", 2)
+            continue
 
         # Every scene is a motion scene (see motion_idx above), so the real
         # H3 branch is the only path. There is deliberately no still-with-a-

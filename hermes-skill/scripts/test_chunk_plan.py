@@ -20,7 +20,17 @@ def _scene(dur=10.0, num=1, cast=True):
             "characters": ["klein"] if cast else []}
 
 
-class ChunkPlanTests(unittest.TestCase):
+class _CapPatch:
+    """Pin max_scene_clip_sec: the live config on this machine sets it to
+    5, which would cap every test slot and make plans single-chunk."""
+
+    def setUp(self):
+        _p = mock.patch.dict(ep.CONFIG, {"max_scene_clip_sec": 12.0})
+        _p.start()
+        self.addCleanup(_p.stop)
+
+
+class ChunkPlanTests(_CapPatch, unittest.TestCase):
     def test_native_is_single_chunk(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="native")
         self.assertEqual(len(plan), 1)
@@ -68,7 +78,7 @@ class ChunkPlanTests(unittest.TestCase):
             self.assertEqual(ep._clip_strategy(), "limited")
 
 
-class ChunkSignatureTests(unittest.TestCase):
+class ChunkSignatureTests(_CapPatch, unittest.TestCase):
     def test_signature_tracks_still_content(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
                                    chunk_seconds=5.0)
@@ -88,7 +98,7 @@ class ChunkSignatureTests(unittest.TestCase):
         self.assertIsNone(ep._chunk_plan_signature(plan, [None]))
 
 
-class ChunkStillCopyTests(unittest.TestCase):
+class ChunkStillCopyTests(_CapPatch, unittest.TestCase):
     def test_closeup_copy_uses_companion_family(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
                                    chunk_seconds=5.0)

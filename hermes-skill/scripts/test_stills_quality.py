@@ -619,7 +619,10 @@ class H3CacheSidecarTests(unittest.TestCase):
 
     def test_produce_inner_wires_sidecar_check_write_and_fallback(self):
         src = inspect.getsource(ep._produce_inner)
-        self.assertIn("_h3_cache_valid", src)
+        # Adoption check moved to the _adopt_cached_clip seam (Phase-4
+        # extraction); write + fallback wiring stay in the loop.
+        self.assertIn("_h3_cache_valid",
+                      inspect.getsource(ep._adopt_cached_clip))
         self.assertIn("_write_h3_cache_sidecar", src)
         self.assertIn("_h3_fallback", src)
 
