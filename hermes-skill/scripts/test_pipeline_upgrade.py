@@ -24,7 +24,8 @@ from pipeline.schemas import (validate_audio_plan, validate_dict,
                               validate_director_package, validate_rights_manifest,
                               validate_release_package, validate_release_report,
                               validate_style_bible, DIRECTOR_PACKAGE)
-from pipeline.director_package import (load_director_package,
+from pipeline.director_package import (generate_director_package,
+                                       load_director_package,
                                        save_director_package)
 from pipeline.rights_manifest import (add_audio_asset, add_entry,
                                       check_prompt_rights,
@@ -177,6 +178,24 @@ class DirectorPackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             save_director_package(VALID_DP, td, 1, force=True)
             self.assertEqual([p.name for p in Path(td).glob("*.tmp")], [])
+
+    def test_generate_strips_unknown_keys_instead_of_invalidating(self):
+        # Regression (ch12): an LLM-invented "arg_change" key on a
+        # scene_plan item made the package -invalid, save refused it,
+        # and every later run regenerated the director from scratch.
+        import copy as _copy
+        pkg = _copy.deepcopy(VALID_DP)
+        pkg["arg_change"] = "top-level invention"
+        pkg["scene_plan"][0]["arg_change"] = "another invention"
+        scenes = [{"scene_number": 1, "narration": "x", "characters": [],
+                   "shot_size": "wide", "mood": ""}]
+        out, errors = generate_director_package(
+            "chapter text", 1, scenes,
+            llm_chat_fn=lambda *a, **k: json.dumps(pkg))
+        self.assertEqual(errors, [])
+        self.assertEqual(out.get("version"), "1.0")
+        self.assertNotIn("arg_change", out)
+        self.assertNotIn("arg_change", out["scene_plan"][0])
 
     def test_load_non_dict_json_returns_none(self):
         with tempfile.TemporaryDirectory() as td:

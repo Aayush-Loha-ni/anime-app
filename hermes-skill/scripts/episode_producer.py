@@ -10064,7 +10064,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         if _carry_director_approval(dp, _prev_dp):
                             log("  Director's package: owner approval carried "
                                 "over (chapter unchanged, scenes regenerated)", 1)
-                    save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
+                    _saved = save_director_package(dp, Path(CONFIG["scenes_dir"]), chapter_num, force=True)
+                    if not _saved[2]:
+                        log("  [WARN] Director's package NOT saved (invalid "
+                            "or manual edits present) - it will regenerate "
+                            "next run", 1)
                     log("  Director's package generated", 1)
                 else:
                     log("  [WARN] Director package generation failed, continuing without", 1)

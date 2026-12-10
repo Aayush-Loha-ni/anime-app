@@ -10,6 +10,7 @@ import re
 import time
 from pathlib import Path
 
+from pipeline.schemas import DIRECTOR_PACKAGE as _DP_SCHEMA
 from pipeline.schemas import validate_director_package
 
 # stdlib-only, so this cannot cycle into pipeline.*
@@ -231,6 +232,28 @@ RULES:
         # script-only. Values rotate from fixed pools and are nudged by the
         # narration's keywords so they still serve the beat.
         return _deterministic_package(chapter_text, chapter_num, scenes)
+
+    # Sanitize before validating: LLMs routinely invent extra keys
+    # (e.g. "arg_change" on a scene_plan item). Strict validation then
+    # marked the whole package -invalid, save refused it, and EVERY
+    # later run regenerated the director from scratch (ch12 resume:
+    # 424s + downstream still re-renders). Unknown keys are harmless
+    # metadata -- strip them (top level + scene_plan items) instead.
+    try:
+        _allowed_top = (set(_DP_SCHEMA["required"]) | set(_DP_SCHEMA["optional"])
+                        | set(_DP_SCHEMA.get("nested", {}).keys()))
+        for _k in list(pkg):
+            if _k not in _allowed_top:
+                del pkg[_k]
+        _sp = _DP_SCHEMA.get("nested", {}).get("scene_plan") or {}
+        _sp_allowed = set(_sp.get("required", [])) | set(_sp.get("optional", []))
+        for _item in pkg.get("scene_plan") or []:
+            if isinstance(_item, dict):
+                for _k in list(_item):
+                    if _k not in _sp_allowed:
+                        del _item[_k]
+    except Exception:  # noqa: BLE001 - sanitizing must never break generation
+        pass
 
     errors = validate_director_package(pkg)
     if errors:
