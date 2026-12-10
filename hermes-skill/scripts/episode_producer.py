@@ -6651,7 +6651,12 @@ def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
               "inputs": {"vae": CONFIG.get("echo_vae", "sd-vae-ft-mse.safetensors"),
                          "lora": "None", "denoising": True,
                          "infer_mode": CONFIG.get("echo_infer_mode", "audio_drived_acc"),
-                         "lowvram": True, "teacache_offload": True,
+                         # Default False: the pack's lowvram branch calls
+                         # enable_sequential_cpu_offload() and its sampler
+                         # then .to(device) — current diffusers rejects
+                         # that combination outright (verified live).
+                         "lowvram": bool(CONFIG.get("echo_lowvram", False)),
+                         "teacache_offload": True,
                           "block_offload": True, "use_mmgp": "None",
                           # m6: version from config (was hardcoded V1, default dead).
                           "version": str(CONFIG.get("echo_version", "V1"))}},
