@@ -1271,7 +1271,10 @@ async function refreshOutputs() {
     const outs = await (await fetch("/api/outputs")).json();
     lastOutputs = outs;
     const sig = JSON.stringify(outs.map(o => [o.novel, o.file, o.platform, o.size, o.mtime]));
-    if (sig === outputsSig) return;  // unchanged: don't rebuild cards (keeps video posters/focus alive)
+    // Unchanged: don't rebuild cards (keeps video posters/focus alive) --
+    // UNLESS the novel picker is empty (a failed first novels load left
+    // it blank and the sig guard would freeze it empty forever).
+    if (sig === outputsSig && $("novel").options.length) return;
     outputsSig = sig;
     renderNovelOptions($("novel").value || undefined);  // a new render re-sorts the picker
     const tallPs = ["tiktok", "vertical", "reels", "shorts"];
