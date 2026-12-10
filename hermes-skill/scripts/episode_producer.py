@@ -219,6 +219,14 @@ def load_config():
         "h3_encoder_device": "default",
         "h3_sampler": "res_multistep",
         "h3_scheduler": "simple",
+        # Clip strategy (owner-directed 2026-12-10): "chunked" splits long
+        # narration slots into ~chunk_seconds endpoint-planned chunks, each
+        # generated from its own planned-angle still at native motion pace
+        # (a single ~10s generation drags). "limited" renders odd chunks as
+        # held stills with a camera move (anime limited-animation filler,
+        # faster); "native" is the old one-long-generation-per-scene path.
+        "clip_strategy": "chunked",
+        "chunk_seconds": 5.0,
         # Stills: TRIED the GPU and reverted. Same seed, CPU 138s vs GPU 58s
         # per still (2.4x) with an identical picture (correlation 0.99889,
         # MAE 0.415). But in a real render the extra resident VRAM tips
@@ -375,6 +383,8 @@ _CONFIG_SCHEMA = {
     "h3_steps": (int, 1, 100),
     "h3_frames": (int, 5, 362),
     "h3_fps": (int, 8, 60),
+    "clip_strategy": (str, None, None),  # chunked | limited | native
+    "chunk_seconds": (float, 2.0, 15.0),
     "fps": (int, 8, 120),
     "scene_duration": (float, 1.0, 30.0),
     "max_scene_clip_sec": (float, 1.0, 60.0),
@@ -6274,7 +6284,8 @@ def _h3_cache_sidecar_path(clip_path):
     return p.with_name(p.stem + ".h3cache.json")
 
 
-def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
+def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False,
+                          plan_sig=None):
     """What an H3 cache adoption must prove (modelled on _echo_fingerprint).
 
     Stable subset of _h3_cfg: tier + steps/fps/dims + model/sampler/scheduler
@@ -6287,7 +6298,7 @@ def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
     """
     _q = str(quality or CONFIG.get("quality", "fast") or "fast")
     _cfg = _h3_cfg(_q)
-    return {"v": 1,
+    _fp = {"v": 1,
             "still": _visual_fingerprint(scene, still_path=still_path),
             "prompt": _h3_prompt_base(scene),
             "tier": _q,
@@ -6298,30 +6309,41 @@ def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
                 "checkpoint", "text_encoder", "vae", "steps", "fps",
                 "width", "height", "sampler", "scheduler",
                 "encoder_device", "turbo_lora")}}
+    # Chunked clips carry their plan shape + chunk-still hashes so a
+    # strategy switch (chunked <-> native) can never adopt the other
+    # shape's clip. Absent for native clips: pre-feature sidecars keep
+    # validating under the native strategy.
+    if plan_sig is not None:
+        _fp["chunk_plan"] = plan_sig
+    return _fp
 
 
 def _write_h3_cache_sidecar(clip_path, scene, still_path=None, quality=None,
-                            relay=False):
+                            relay=False, plan_sig=None):
     try:
         dump_json_atomic(_h3_cache_sidecar_path(clip_path),
-                         _h3_cache_fingerprint(scene, still_path, quality, relay))
+                         _h3_cache_fingerprint(scene, still_path, quality, relay,
+                                               plan_sig=plan_sig))
         return True
     except Exception as e:
         log(f"  [WARN] H3 cache sidecar not written for {Path(clip_path).name} ({e})", 2)
         return False
 
 
-def _h3_cache_valid(clip_path, scene, still_path=None, quality=None, relay=False):
+def _h3_cache_valid(clip_path, scene, still_path=None, quality=None, relay=False,
+                    plan_sig=None):
     """Adoption requires a present, matching sidecar — missing means regenerate."""
     try:
         got = json.loads(_h3_cache_sidecar_path(clip_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return got == _h3_cache_fingerprint(scene, still_path, quality, relay)
+    return got == _h3_cache_fingerprint(scene, still_path, quality, relay,
+                                        plan_sig=plan_sig)
 
 
 def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=None,
-                          length=None, seed_offset=0, relay_frame=None):
+                          length=None, seed_offset=0, relay_frame=None,
+                          prompt_extra=""):
     """Hosted fal clip. Bare mp4 filename in the ComfyUI output dir.
 
     Failures raise RuntimeError, exactly like a local _try_h3_clip failure,
@@ -6344,7 +6366,7 @@ def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=Non
         fps = int(CONFIG.get("h3_fps", 24)) or 24
         slot_s = (float(length) / fps) if length else scene_clip_seconds(scene)
         payload = {
-            "prompt": _h3_prompt(scene),
+            "prompt": _h3_prompt(scene) + prompt_extra,
             "image_url": image_url,
             "duration": 5 if slot_s <= 5 else 10,
             "resolution": "768P" if int(width) >= 960 else "480P",
@@ -6378,12 +6400,13 @@ def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=Non
 
 
 def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, length=None,
-                     seed_offset=0, relay_frame=None):
+                     seed_offset=0, relay_frame=None, prompt_extra=""):
     """Generate H3 Ref2VA clip with quality tier + OOM fallback."""
     if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal":
         return _generate_h3_clip_fal(image_path, scene, chapter_num,
                                      width=width, height=height, length=length,
-                                     seed_offset=seed_offset, relay_frame=relay_frame)
+                                     seed_offset=seed_offset, relay_frame=relay_frame,
+                                     prompt_extra=prompt_extra)
     # ponytail: remember whether the caller pinned the dims. The old
     # fallback re-called _try_h3_clip with the SAME width/height, so an OOM
     # at 1280x720 dropped steps and frames but kept the resolution that
@@ -6395,19 +6418,19 @@ def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, le
     fallback = CONFIG.get("_yaml_fallback", True)
     try:
         return _try_h3_clip(image_path, scene, chapter_num, quality, width, height,
-                            length, seed_offset, relay_frame)
+                            length, seed_offset, relay_frame, prompt_extra)
     except (RuntimeError, MemoryError, ConnectionError) as e:
         if fallback and quality == "final":
             fw, fh = (width, height) if explicit_dims else h3_dims("fast")
             log(f"  [H3] OOM/error on final tier: {e} — falling back to fast "
                 f"({fw}x{fh})")
             return _try_h3_clip(image_path, scene, chapter_num, "fast", fw, fh,
-                                length, seed_offset, relay_frame)
+                                length, seed_offset, relay_frame, prompt_extra)
         raise
 
 
 def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
-                 seed_offset=0, relay_frame=None):
+                 seed_offset=0, relay_frame=None, prompt_extra=""):
     """Internal: try H3 Ref2VA clip. Returns filename or raises.
 
     Graph: UNETLoader(int8) + turbo LoRA (model-only) ->
@@ -6451,7 +6474,7 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
     # with no animation_hint, and H3 read it literally — the rain-dance test
     # ended on a face close-up instead of a push-in. _h3_prompt defaults to
     # NO camera instruction; an explicit scene["camera_move"] still wins.
-    prompt_text = _h3_prompt(scene)
+    prompt_text = _h3_prompt(scene) + prompt_extra
 
     workflow = {
         "1": {"class_type": "UNETLoader",
@@ -6517,6 +6540,329 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
                             {"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=30)
     prompt_id = result["prompt_id"]
     return _comfy_output_filename(_comfy_wait(prompt_id, 240, 5, "h3"))
+
+
+def _clip_strategy():
+    """Normalized clip_strategy setting; unknown values fall back to chunked."""
+    _s = str(CONFIG.get("clip_strategy", "chunked") or "chunked").strip().lower()
+    return _s if _s in ("chunked", "limited", "native") else "chunked"
+
+
+def _snap_h3_frames(n):
+    # H3 length grid is 17k+5 (124/141/243...); mirrors _try_h3_clip.
+    return 17 * max(1, math.ceil((int(n) - 5) / 17)) + 5
+
+
+def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
+    """Split one scene's narration slot into endpoint-planned chunks.
+
+    native -> one chunk (today's single long generation). chunked/limited
+    -> balanced ~chunk_seconds chunks with a planned angle rotation;
+    limited renders odd chunks as held-still camera moves instead of
+    generations. Chunk 0 keeps the scene's own still and prompt; later
+    chunks get their own planned-angle still (resolved in Phase 3) plus a
+    camera/angle prompt extra for the video model.
+    """
+    strat = (str(strategy).strip().lower() if strategy else _clip_strategy())
+    if strat not in ("chunked", "limited", "native"):
+        strat = "chunked"
+    try:
+        cap = float(chunk_seconds if chunk_seconds is not None
+                    else CONFIG.get("chunk_seconds", 5.0) or 5.0)
+    except (TypeError, ValueError):
+        cap = 5.0
+    cap = min(15.0, max(2.0, cap))
+    slot = float(scene_clip_seconds(scene) or 0.0)
+    fps = int(CONFIG.get("h3_fps", 24) or 24)
+    scene_num = int(scene.get("scene_number", 1) or 1)
+    has_cast = bool(scene.get("characters"))
+
+    def _one(idx=0, dur=None):
+        d = slot if dur is None else dur
+        return {"index": idx, "duration": d,
+                "frames": _snap_h3_frames(round(d * fps)),
+                "kind": "gen", "angle": "front", "still_kind": "main",
+                "side": "", "prompt_extra": ""}
+
+    if strat == "native" or slot <= 0:
+        return [_one()]
+    n = max(1, int(slot / cap + 0.5))
+    while n > 1 and slot / n < cap * 0.6:
+        n -= 1
+    while slot / n > cap * 1.3:
+        n += 1
+    if n == 1:
+        return [_one()]
+    even_side = "left" if scene_num % 2 == 0 else "right"
+    odd_side = "right" if even_side == "left" else "left"
+    dur = slot / n
+    chunks = [_one(0, dur)]
+    for idx in range(1, n):
+        if idx == 1 and has_cast:
+            angle, sk, side = "close-up", "closeup", ""
+            extra = ", tight close-up framing, camera slowly pushes in toward the subject"
+        elif idx == 2:
+            angle, sk, side = "three-quarter", "angled", odd_side
+            extra = (f", three-quarter view from the {side}, camera gently "
+                     f"arcs from the {side} toward the front")
+        elif idx == 3 and has_cast:
+            angle, sk, side = "close-up", "closeup", ""
+            extra = ", close-up framing with a subtle handheld drift"
+        elif idx == 1 or idx % 2 == 1:
+            angle, sk, side = "three-quarter", "angled", even_side
+            extra = (f", three-quarter view from the {side}, camera gently "
+                     f"arcs from the {side} toward the front")
+        else:
+            angle, sk, side = "front", "main", ""
+            extra = ", wider front view, camera slowly pulls back"
+        kind = "hold" if (strat == "limited" and idx % 2 == 1) else "gen"
+        chunks.append({"index": idx, "duration": dur,
+                       "frames": _snap_h3_frames(round(dur * fps)),
+                       "kind": kind, "angle": angle, "still_kind": sk,
+                       "side": side, "prompt_extra": extra})
+    return chunks
+
+
+def _chunk_plan_signature(plan, chunk_stills):
+    """Adoption stamp for a chunked scene clip: plan shape + every chunk
+    still's content hash. None (not chunked) keeps the plain fingerprint,
+    so native caches stay valid under the native strategy."""
+    if not plan or len(plan) <= 1:
+        return None
+    items = []
+    for ch in plan:
+        _fp = None
+        try:
+            _p = (chunk_stills[ch["index"]]
+                  if chunk_stills and ch["index"] < len(chunk_stills) else None)
+            if _p is not None:
+                _fp = _file_fingerprint(_p).get("sha256")
+        except Exception:
+            _fp = None
+        items.append([ch["index"], ch["kind"], ch["frames"], ch["angle"],
+                      ch["prompt_extra"], _fp])
+    raw = json.dumps({"strategy": _clip_strategy(), "chunks": items},
+                     sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _chunk_still_copy(scene, chunk):
+    """Scene copy whose prompt builds this chunk's planned-angle still.
+
+    Same mechanism as the lip-sync companion: a dict copy with shot_size /
+    image_prompt overridden, generated by the normal still path and cached
+    by its sidecar fingerprint. Close-up chunks reuse the companion ("c")
+    still family; angled chunks get their own k{index} stills.
+    """
+    c = dict(scene)
+    if chunk.get("still_kind") == "closeup":
+        c["shot_size"] = "close-up"
+        c["image_prompt"] = ((scene.get("image_prompt", "")
+                              + ", close-up face portrait, face clearly visible"))
+        return c, "c"
+    side = chunk.get("side") or "left"
+    c["shot_size"] = "medium"
+    c["angle"] = f"three-quarter view from the {side}"
+    c["image_prompt"] = (scene.get("image_prompt", "")
+                         + f", three-quarter view from the {side} side, "
+                           "subject seen from a three-quarter angle")
+    return c, f"k{int(chunk.get('index', 1))}"
+
+
+def _resolve_chunk_still(scene, scene_num, chapter_num, images_dir, chunk,
+                         main_still):
+    """Sidecar-valid still for one chunk, generating it when missing.
+
+    Falls back to the main still on any failure (the chunk then renders
+    from the scene's own framing — degraded angle variety, never a gap).
+    """
+    copy, suffix = _chunk_still_copy(scene, chunk)
+    pattern = f"ch{chapter_num:03d}_s{scene_num:02d}{suffix}_*.png"
+    picked = _pick_cached_still(images_dir, pattern, copy)
+    if picked is not None:
+        return picked
+    log(f"  Scene {scene_num}: chunk {chunk['index']} still ({chunk['angle']})...", 2)
+    try:
+        img = generate_image(copy, scene_num, chapter_num, suffix=suffix,
+                             seed_offset=700 + 131 * int(chunk["index"]))
+    except Exception:
+        img = None
+    if img:
+        src = find_comfy_file(img)
+        if src is not None:
+            dst = Path(images_dir) / img
+            try:
+                shutil.copy2(src, dst)
+                _write_still_sidecar(dst, copy)
+                return dst
+            except Exception:
+                pass
+    log(f"  Scene {scene_num}: chunk {chunk['index']} still failed - "
+        f"reusing main still", 1)
+    return main_still
+
+
+def _render_hold_chunk(still_path, duration, fps, width, height, out_path,
+                       zoom_in=True):
+    """Anime limited-animation filler: hold a still under a slow camera
+    move (push-in or lateral pan) for one chunk. ffmpeg only, no GPU."""
+    n = max(1, int(round(float(duration) * fps)))
+    if zoom_in:
+        zoom = (f"z='min(1.12,1+0.12*on/{n})':x='iw/2-(iw/zoom/2)'"
+                f":y='ih/2-(ih/zoom/2)'")
+    else:
+        zoom = (f"z='1.12':x='(iw-iw/zoom)*on/{n}'"
+                f":y='ih/2-(ih/zoom/2)'")
+    vf = (f"scale={width * 2}:{height * 2}:force_original_aspect_ratio=increase,"
+          f"crop={width * 2}:{height * 2},"
+          f"zoompan={zoom}:d={n}:fps={fps}:s={width}x{height}")
+    cmd = [CONFIG["ffmpeg"], "-y", "-loop", "1", "-framerate", str(fps),
+           "-i", str(still_path), "-vf", vf, "-frames:v", str(n),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+           "-pix_fmt", "yuv420p", str(out_path)]
+    r = subprocess.run(cmd, capture_output=True, timeout=300)
+    return (r.returncode == 0 and Path(out_path).is_file()
+            and Path(out_path).stat().st_size > 0)
+
+
+def _render_chunked_scene_clip(scene, scene_num, chapter_num, temp_dir,
+                               chunk_stills, plan, relay0, drift_log=None,
+                               clip_checks=None, clip_check_dir=None):
+    """Render an endpoint-planned chunked scene clip; concat to one mp4.
+
+    Each chunk renders from its own planned-angle still. Chunk 0 gets the
+    continuity relay; later chunks get none — the angle changed on
+    purpose, so the previous chunk's last frame would fight the new
+    angle. Returns the concatenated mp4 path, or None on any failure
+    (the caller falls back to a single long generation).
+    """
+    fps = int(_h3_cfg(str(CONFIG.get("quality", "fast") or "fast")).get("fps") or 24)
+    gw, gh = h3_dims()
+    work = Path(temp_dir) / f"chunks{scene_num:02d}"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    main_still = chunk_stills[0] if chunk_stills else None
+    parts = []
+    try:
+        for chunk in plan:
+            idx = int(chunk["index"])
+            still = None
+            if chunk_stills and idx < len(chunk_stills):
+                still = chunk_stills[idx]
+            if still is None or not Path(still).exists():
+                still = main_still
+            if still is None or not Path(still).exists():
+                log(f"  Scene {scene_num}: chunk {idx} has no still at all", 1)
+                return None
+            out = work / f"part{idx:02d}.mp4"
+            if chunk.get("kind") == "hold":
+                if not _render_hold_chunk(still, float(chunk["duration"]), fps,
+                                          gw, gh, out, zoom_in=(idx % 4 != 1)):
+                    log(f"  Scene {scene_num}: chunk {idx} hold render failed", 1)
+                    return None
+                parts.append(out)
+                continue
+            staged = stage_comfy_input(still)
+            done = False
+            for attempt in (0, 1):
+                try:
+                    name = generate_h3_clip(
+                        staged, scene, chapter_num, length=int(chunk["frames"]),
+                        seed_offset=idx * 131 + attempt * 977,
+                        relay_frame=relay0 if idx == 0 else None,
+                        prompt_extra=chunk.get("prompt_extra", ""))
+                except Exception as e:
+                    _dead = ("unreachable" in str(e).lower() or "10061" in str(e))
+                    if _dead and not _sibling_render_live():
+                        log(f"  Scene {scene_num}: ComfyUI down at chunk {idx} "
+                            f"- restarting", 1)
+                        if restart_comfyui(why=f"scene {scene_num} chunk {idx}"):
+                            for _ in range(30):
+                                if ensure_comfyui():
+                                    break
+                                time.sleep(5)
+                    else:
+                        log(f"  Scene {scene_num}: chunk {idx} attempt "
+                            f"{attempt + 1} error ({str(e)[:100]})", 2)
+                    continue
+                cand = find_comfy_file(name) if name else None
+                if cand is None:
+                    continue
+                # Same grade gate as the single-clip path.
+                _hg = work / f"g{idx}_{attempt}"
+                shutil.rmtree(_hg, ignore_errors=True)
+                _hg.mkdir(parents=True, exist_ok=True)
+                _grade_bad = False
+                try:
+                    subprocess.run(
+                        [CONFIG["ffmpeg"], "-y", "-i", str(cand),
+                         "-vf", "fps=1", str(_hg / "g%02d.png")],
+                        capture_output=True, timeout=120)
+                    _frames = sorted(_hg.glob("g*.png"))
+                    if len(_frames) >= 2:
+                        _pass, _why = grade_clip(_frames)
+                        _drift = (still_drift(_frames[0], still)
+                                  if Path(still).exists() else None)
+                        if _drift is not None and drift_log is not None:
+                            drift_log.setdefault(scene_num, []).append(_drift)
+                        if idx == 0 and clip_checks is not None \
+                                and clip_check_dir is not None:
+                            try:
+                                _keep = Path(clip_check_dir) / f"c{scene_num:02d}.png"
+                                shutil.copy2(_frames[0], _keep)
+                                clip_checks.append(
+                                    {"scene": scene_num, "frame": str(_keep),
+                                     "still": str(still), "drift": _drift})
+                            except Exception:
+                                pass
+                        if not _pass:
+                            log(f"  Scene {scene_num}: chunk {idx} failed "
+                                f"grade ({'; '.join(_why)}), retry", 2)
+                            _grade_bad = True
+                finally:
+                    shutil.rmtree(_hg, ignore_errors=True)
+                if _grade_bad:
+                    continue
+                if not _decode_ok(cand):
+                    continue
+                shutil.copy2(cand, out)
+                done = True
+                break
+            if not done:
+                log(f"  Scene {scene_num}: chunk {idx} generation failed", 1)
+                return None
+            parts.append(out)
+        # Video-only concat: clip audio is never used (voice is separate),
+        # and hold chunks carry no audio track to mismatch.
+        list_path = work / "list.txt"
+        list_path.write_text(
+            "".join("file '" + p.as_posix().replace("'", "'\\''") + "'\n"
+                    for p in parts),
+            encoding="utf-8")
+        out_all = Path(temp_dir) / f"chunked{scene_num:02d}.mp4"
+        r = subprocess.run(
+            [CONFIG["ffmpeg"], "-y", "-f", "concat", "-safe", "0",
+             "-i", str(list_path), "-map", "0:v:0", "-c:v", "copy", "-an",
+             str(out_all)],
+            capture_output=True, timeout=300)
+        if r.returncode != 0 or not out_all.exists():
+            log(f"  Scene {scene_num}: chunk concat failed "
+                f"({r.stderr.decode('utf-8', 'replace')[-160:] if r.stderr else ''})", 1)
+            return None
+        if not _decode_ok(out_all):
+            log(f"  Scene {scene_num}: chunked clip does not fully decode", 1)
+            out_all.unlink(missing_ok=True)
+            return None
+        _d = video_fps_duration(out_all)[1]
+        _want = scene_clip_seconds(scene)
+        if _d > 0 and (_want - _d) > 2.0:
+            log(f"  Scene {scene_num}: chunked clip {_d:.1f}s is >2s short "
+                f"of the {_want:.1f}s slot", 1)
+            out_all.unlink(missing_ok=True)
+            return None
+        return out_all
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def extend_motion_prompt(base_prompt, scene, still_path=None):
@@ -10550,6 +10896,29 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
          and len(scene_images) == len(scenes)),
     ])
 
+    # Endpoint-planned chunk stills (chunked/limited strategies): every
+    # chunk after the first starts from its OWN still at the planned
+    # angle, so the angle change is decided in a still (cheap to re-roll,
+    # sidecar-gated) instead of invented mid-motion by the video model.
+    # Chunk 0 always starts from the scene's main still.
+    _chunk_stills_by_scene = {}
+    if _clip_strategy() != "native":
+        for _si, _scene in enumerate(scenes):
+            _plan = _clip_chunk_plan(_scene)
+            if len(_plan) <= 1 or scene_images[_si] is None:
+                _chunk_stills_by_scene[_si] = [scene_images[_si]]
+                continue
+            _snum = _scene.get("scene_number", _si + 1)
+            _stills = [scene_images[_si]]
+            for _ch in _plan[1:]:
+                _stills.append(_resolve_chunk_still(
+                    _scene, _snum, chapter_num, images_dir, _ch,
+                    scene_images[_si]))
+            _chunk_stills_by_scene[_si] = _stills
+            log(f"  Scene {_snum}: chunk plan {len(_plan)}x"
+                f"~{_plan[0]['duration']:.1f}s "
+                f"({', '.join(c['angle'] for c in _plan)})", 2)
+
     # A file that EXISTS is not a file with PICTURE in it. A real ch900 render
     # produced 3 near-black stills (mean luma 0.09/0.36/2.70) that sailed past
     # the check above, and H3 animated scene 1 out of a pure black frame into a
@@ -10665,6 +11034,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # first (cheap), restart only if that still leaves too much resident.
     _h3_vram_gate()
     log("\nPhase 4: Generating clips...")
+    _clip_strat = _clip_strategy()
+    if _clip_strat != "native":
+        _multi = sum(1 for _s in scenes if len(_clip_chunk_plan(_s)) > 1)
+        log(f"  Clip strategy: {_clip_strat} "
+            f"(chunk ~{float(CONFIG.get('chunk_seconds', 5.0) or 5.0):g}s; "
+            f"{_multi}/{len(scenes)} scenes chunked)", 1)
     temp = _asset("_temp")
     temp.mkdir(exist_ok=True)
     scene_clips = [None] * len(scenes)
@@ -10754,11 +11129,14 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         existing_video = ([] if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal"
                           else list(images_dir.glob(f"ch{chapter_num:03d}_{_eng}{scene_num:02d}.mp4")))
         _h3_fallback = None  # kept (not deleted) if regen is needed but fails
+        _plan = _clip_chunk_plan(scene)
+        _plan_sig = (_chunk_plan_signature(
+            _plan, _chunk_stills_by_scene.get(i)) if len(_plan) > 1 else None)
         if existing_video:
             _ev0 = _newest(existing_video)
             _still_i = scene_images[i] if i < len(scene_images) else None
             if not _h3_cache_valid(_ev0, scene, still_path=_still_i,
-                                   relay=_relay_for(i)):
+                                   relay=_relay_for(i), plan_sig=_plan_sig):
                 log(f"  Scene {scene_num}: cached clip has no matching H3 "
                     "sidecar (still/prompt/tier changed) - regenerating; "
                     "kept as fallback if regeneration fails", 2)
@@ -10868,8 +11246,23 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             # ponytail: H3 Ref2VA single pass (4-15s native, no chaining).
             # Grade BEFORE caching — bad motion retries, not assembly.
             h3_src = None
+            if _plan_sig is not None:
+                # Endpoint-planned chunks: each chunk renders from its own
+                # planned-angle still at native motion pace, then the
+                # chunks concatenate into the scene clip. Failure falls
+                # through to the single-clip path below, unstamped (the
+                # fallback clip must never be adopted as chunked).
+                h3_src = _render_chunked_scene_clip(
+                    scene, scene_num, chapter_num, temp,
+                    _chunk_stills_by_scene.get(i), _plan, relay,
+                    drift_log=_drift_log, clip_checks=_clip_checks,
+                    clip_check_dir=_clip_check_dir)
+                if h3_src is None:
+                    log(f"  Scene {scene_num}: chunked render failed - "
+                        f"single-clip fallback", 1)
+                    _plan_sig = None
             try:
-                for attempt in (0, 1, 2):
+                for attempt in ((0, 1, 2) if h3_src is None else ()):
                     # ponytail: length in FRAMES off the real narration
                     # slot, so the clip is born the right size. Without
                     # this H3 ran its fixed h3_frames (124 ≈ 5.2s) and
@@ -11093,7 +11486,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                         shutil.copy2(clip_path, _cached_h3)
                         _write_h3_cache_sidecar(
                             _cached_h3, scene, still_path=scene_images[i],
-                            relay=relay)
+                            relay=relay, plan_sig=_plan_sig)
                     except Exception:
                         pass
                     scene_clips[i] = clip_path

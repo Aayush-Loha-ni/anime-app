@@ -337,7 +337,8 @@ class IntegrationTests(unittest.TestCase):
         fp_src = inspect.getsource(ep._visual_fingerprint)
         self.assertIn("3 if _is_non_anime_style(scene) else 2", fp_src)
         # Stickman clip prompts must not reintroduce identity tags.
-        h3_src = inspect.getsource(ep._h3_prompt)
+        # (The guard lives in _h3_prompt_base; _h3_prompt is a thin wrapper.)
+        h3_src = inspect.getsource(ep._h3_prompt_base)
         self.assertIn('_animation_style(scene) == "stickman"', h3_src)
 
     def test_workbench_combines_cards_and_blocks_live_edit(self):

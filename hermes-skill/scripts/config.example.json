@@ -58,6 +58,8 @@
   "h3_final_steps": 4,
   "h3_final_frames": 243,
   "h3_final_fps": 24,
+  "clip_strategy": "chunked",
+  "chunk_seconds": 5.0,
   "sheet_anchor_denoise": 0.7,
   "sheet_anchor_head_frac": 0.06,
   "sheet_anchor_head_span": 0.3,

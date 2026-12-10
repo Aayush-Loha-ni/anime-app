@@ -1490,6 +1490,12 @@ SETTINGS_SCHEMA = [
         # quality regression (8 steps ignored the reference still).
         "hint": "4 = the 4-step turbo LoRA's native count. Measured equally good at 4 vs 20 steps (rules/motion.md) — sampling is not the bottleneck.",
         "type": "int", "min": 1, "max": 100},
+    {"key": "clip_strategy", "group": "Video", "label": "Clip strategy",
+     "hint": "chunked = long scenes split into endpoint-planned chunks from per-angle stills (native motion pace). limited = same, but odd chunks are held stills with a camera move (faster, anime-style). native = one long generation per scene.",
+     "type": "select", "options": ["chunked", "limited", "native"]},
+    {"key": "chunk_seconds", "group": "Video", "label": "Chunk length (s)",
+     "hint": "Target chunk length for chunked/limited. Slots are balanced-split, so chunks run close to this length.",
+     "type": "float", "min": 2.0, "max": 15.0},
     {"key": "subtitles", "group": "Video", "label": "Burn in captions",
      "hint": "Captions burned into the picture. OFF saves a separate caption file (.srt) "
              "that viewers must switch on themselves. "
