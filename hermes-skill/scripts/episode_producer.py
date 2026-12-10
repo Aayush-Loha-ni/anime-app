@@ -2307,7 +2307,7 @@ def _canonical_char_key(char_key):
 def _bible_entry(char_key):
     """The bible entry for a character key, following aliases."""
     bible = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
-    key = str(char_key or "").lower().replace(" ", "_")
+    key = str(char_key or "").strip().lower().replace(" ", "_")
     entry = bible.get(key)
     if entry:
         return entry
@@ -4934,8 +4934,7 @@ def _lora_trigger_suffix(scene):
             _ck_found = _cand
             break
     if _ck_found is not None:
-        _bib = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
-        _per = (_bib.get(_ck_found) or {}).get("lora_trigger")
+        _per = (_bible_entry(_ck_found) or {}).get("lora_trigger")
         if _per is not None:
             _trigger = str(_per).strip() or None
         else:
@@ -10981,6 +10980,11 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                                     f"failed ({str(e2)[:90]})", 2)
                                 h3_src = None
                             if h3_src is not None:
+                                # generate_h3_clip returns a bare ComfyUI
+                                # output filename: resolve it like the
+                                # normal loop does before grading/decoding,
+                                # or every check runs on a nonexistent path.
+                                h3_src = find_comfy_file(h3_src) or h3_src
                                 # Same grade gate as the normal loop: a
                                 # recovered clip must not ship ungraded.
                                 _hg = temp / f"h3repair_{scene_num:02d}"

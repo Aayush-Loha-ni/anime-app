@@ -41,6 +41,9 @@ class MutatingEndpointTests(unittest.TestCase):
         _src = ep.CONFIG_FILE if self._had_cfg \
             else ep.CONFIG_FILE.with_name("config.example.json")
         self._cfg_text = _src.read_text(encoding="utf-8")
+        if not self._had_cfg:
+            # Seed the live file so later direct CONFIG_FILE reads work.
+            ep.CONFIG_FILE.write_text(self._cfg_text, encoding="utf-8")
         self._cfg = json.loads(self._cfg_text)
         self._live = dict(ep.CONFIG)
 

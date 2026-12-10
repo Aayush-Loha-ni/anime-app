@@ -20,7 +20,7 @@ paths derive from the on-disk anime_app/ tree.
 Layout produced (all under desktop-tauri/):
   dist-sidecar/python/        extracted interpreter (PYTHONHOME for the shell)
   dist-sidecar/anime_app/     app sources (cwd + PYTHONPATH for the server)
-  dist-sidecar/cache/         downloaded tarball + get-pip.py (reused on rerun)
+  dist-sidecar/cache/         downloaded tarball (reused on rerun)
   src-tauri/binaries/anime-server-x86_64-pc-windows-msvc.exe  (python.exe copy)
   src-tauri/binaries/anime-server.exe                          (plain-name copy)
   src-tauri/binaries/python312.dll, vcruntime140*.dll          (loader deps for
