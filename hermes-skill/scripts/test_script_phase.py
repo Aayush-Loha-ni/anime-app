@@ -126,6 +126,15 @@ class NewCharacterDetectionTests(unittest.TestCase):
     inherit whatever face the model invents that day.
     """
 
+    def setUp(self):
+        # Hermetic bible: edvyn_crael known, aldric_grent not. (The
+        # machine-local bible differs per box and is absent in CI.)
+        _p = patch.object(ep, "CHAR_BIBLE", {
+            "characters": {"edvyn_crael": {"full_name": "Edvyn Crael"}},
+            "settings": {}})
+        _p.start()
+        self.addCleanup(_p.stop)
+
     def test_off_screen_character_is_learned_with_an_all_known_cast(self):
         payload = json.dumps({"aldric_grent": {
             "full_name": "Aldric Grent", "role": "Assemblyman",

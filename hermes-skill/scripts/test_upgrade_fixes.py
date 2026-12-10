@@ -989,6 +989,26 @@ class ContinuityRelayTests(unittest.TestCase):
     positionally (<Picture 1>, <Picture 2>, ...). Production filled exactly
     one slot, so nothing carried identity across a cut."""
 
+    def setUp(self):
+        # _try_h3_clip refuses to build a workflow when the H3 model
+        # files are absent (fresh CI runners have no ComfyUI models).
+        # Point _model_roots at a temp tree with dummy files so the
+        # workflow-shape tests run anywhere.
+        self._tmpdir = tempfile.mkdtemp()
+        self.addCleanup(_rmtree, Path(self._tmpdir))
+        _cfg = ep._h3_cfg("fast")
+        for _sub, _name in (("diffusion_models", _cfg["checkpoint"]),
+                            ("text_encoders", _cfg["text_encoder"]),
+                            ("vae", _cfg["vae"]),
+                            ("vae", _cfg["audio_vae"])):
+            _d = Path(self._tmpdir) / _sub
+            _d.mkdir(parents=True, exist_ok=True)
+            (_d / _name).touch()
+        _p = mock.patch.object(ep, "_model_roots",
+                               return_value=[Path(self._tmpdir)])
+        _p.start()
+        self.addCleanup(_p.stop)
+
     def test_single_ref_when_no_relay(self):
         refs, roles = ep._h3_references("keyframe.png", None)
         self.assertEqual(set(refs), {"ref_image_1"})
@@ -2272,10 +2292,36 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         self.assertIsInstance(body, dict)
         self.assertEqual(body["reference"], "x.wav")
 
+    def _valid_ref_root(self, tmp):
+        """Temp ROOT with a valid cosy-server/ref.json (12s tone wav), so
+        the file-side gate is clean on machines without a voice setup
+        (CI has no ref.json) — the tests then isolate the served-ref
+        behaviour they are actually about."""
+        import math
+        import struct
+        import wave as _wave
+        wav = tmp / "ref.wav"
+        sr = 8000
+        with _wave.open(str(wav), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(b"".join(
+                struct.pack("<h", int(0.5 * 32767 * math.sin(2 * math.pi * 220 * i / sr)))
+                for i in range(sr * 12)))
+        cosy = tmp / "cosy-server"
+        cosy.mkdir(parents=True, exist_ok=True)
+        (cosy / "ref.json").write_text(
+            json.dumps({"wav": str(wav), "text": "a clean reference line"}),
+            encoding="utf-8")
+        return mock.patch.object(ep, "ROOT", tmp)
+
     def test_preflight_ok_when_tts_server_is_down(self):
         from unittest import mock
-        with mock.patch.object(httpio, "http_get",
-                               side_effect=OSError("connection refused")):
+        with tempfile.TemporaryDirectory() as _td, \
+                self._valid_ref_root(Path(_td)), \
+                mock.patch.object(httpio, "http_get",
+                                  side_effect=OSError("connection refused")):
             probs = list(ep.preflight(900) and ep.LAST_PREFLIGHT_PROBLEMS
                          or ep.LAST_PREFLIGHT_PROBLEMS)
         joined = " | ".join(probs).lower()
@@ -2286,9 +2332,11 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
     def test_preflight_uses_the_served_reference(self):
         from unittest import mock
         served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
-        with mock.patch.object(httpio, "http_get",
-                               return_value={"status": "ok", "loaded": True,
-                                             "reference": str(served)}):
+        with tempfile.TemporaryDirectory() as _td, \
+                self._valid_ref_root(Path(_td)), \
+                mock.patch.object(httpio, "http_get",
+                                  return_value={"status": "ok", "loaded": True,
+                                                "reference": str(served)}):
             ep.preflight(900)
         joined = " | ".join(ep.LAST_PREFLIGHT_PROBLEMS).lower()
         self.assertIn("served by the tts server", joined,
@@ -2300,8 +2348,10 @@ class VoicePreflightRobustnessTests(unittest.TestCase):
         is valid — that is the whole point of the L5 fix."""
         from unittest import mock
         served = HERE.parent.parent / "voice_user" / "does_not_exist.m4a"
-        with mock.patch.object(httpio, "http_get",
-                               return_value={"reference": str(served)}):
+        with tempfile.TemporaryDirectory() as _td, \
+                self._valid_ref_root(Path(_td)), \
+                mock.patch.object(httpio, "http_get",
+                                  return_value={"reference": str(served)}):
             ep.preflight(900)
         joined = " | ".join(ep.LAST_PREFLIGHT_PROBLEMS)
         self.assertIn("served by the TTS server", joined)

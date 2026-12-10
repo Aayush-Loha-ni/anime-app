@@ -2486,7 +2486,9 @@ CHAPTER:
                 log(f"  Bible alias: '{flagged}' -> '{key}' (one spelling "
                     "apart - the script's name now resolves to this entry)", 1)
                 break
-        CHAR_BIBLE["characters"][key] = clean
+        # setdefault: a fresh install's bible may not exist yet ({}), and
+        # learning the first character must not crash on the missing key.
+        CHAR_BIBLE.setdefault("characters", {})[key] = clean
         added.append(key)
     if not added:
         log("  [WARN] character learning described nobody new; "
@@ -7747,8 +7749,16 @@ def _file_fingerprint(path):
 
 def _tts_fingerprint(text, speed):
     ref_path = Path(CONFIG.get("tts_ref_file", ROOT / "cosy-server" / "ref.json"))
-    ref = json.loads(ref_path.read_text(encoding="utf-8"))
-    wav = Path(ref["wav"])
+    # ponytail: a missing/unreadable ref.json (fresh install, voice not
+    # set up yet) fingerprints as "missing" instead of crashing the
+    # caller — same pattern as the narration_direction hash below.
+    # Installing a ref changes the hashes, which retires stale cached
+    # wavs by itself.
+    try:
+        ref = json.loads(ref_path.read_text(encoding="utf-8"))
+    except Exception:
+        ref = {}
+    wav = Path(ref.get("wav") or "")
     if not wav.is_absolute():
         wav = ref_path.parent / wav
     # Weights live in the HF hub cache, not a local dir, so there is no
@@ -7772,8 +7782,9 @@ def _tts_fingerprint(text, speed):
     # when the behaviour changes.
     _dir = Path(__file__).parent / "pipeline" / "narration_direction.py"
     _dir_fp = _file_fingerprint(_dir)["sha256"] if _dir.is_file() else "missing"
-    return {"text": text, "speed": speed, "reference": _file_fingerprint(ref_path),
-            "wav": _file_fingerprint(wav),
+    return {"text": text, "speed": speed,
+            "reference": _file_fingerprint(ref_path) if ref_path.is_file() else "missing",
+            "wav": _file_fingerprint(wav) if wav.is_file() else "missing",
             "model_id": CONFIG.get("tts_model", "Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
             "x_vector_only": bool(ref.get("x_vector_only", True)),
             "language": ref.get("language") or "English",
