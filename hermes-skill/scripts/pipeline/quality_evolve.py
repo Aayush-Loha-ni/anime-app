@@ -264,7 +264,7 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
             # sharp ~34); a true black/flat frame still scores far lower
             # (contrast/sharpness 0). Score comparability breaks here.
             b_ok = 100 - min(100, abs(im["brightness"] - 25) * 1.5)
-            c_ok = min(100, im["contrast"] * 1.8)
+            c_ok = min(100, im["contrast"] * 1.5)
             s_ok = min(100, im["sharpness"] * 1.6)
             img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
         else:

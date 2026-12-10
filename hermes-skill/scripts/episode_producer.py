@@ -2295,6 +2295,14 @@ def _bible_alias_map():
     return out
 
 
+def _canonical_char_key(char_key):
+    """Alias -> canonical bible key (identity), for file naming/seeds so
+    an alias ("dunn") and its canonical entry ("dunn_smith") never fork
+    into two pages/sheets/datasets."""
+    key = str(char_key or "").lower().replace(" ", "_")
+    return _bible_alias_map().get(key, key)
+
+
 def _bible_entry(char_key):
     """The bible entry for a character key, following aliases."""
     bible = CHAR_BIBLE.get("characters", {}) if isinstance(CHAR_BIBLE, dict) else {}
@@ -3314,10 +3322,11 @@ def free_comfyui_vram():
     allocation, which surfaced as connection-refused and downgraded every
     remaining scene to a still-pan. Measured here: 10654 MiB -> 318 MiB.
 
-    Note the reading is BOARD total, not ComfyUI's share. Per-process VRAM is
-    "[N/A]" on Windows WDDM drivers, so attribution is impossible here; a
-    reading taken while TTS is up therefore counts TTS's ~3GB too, and this
-    reports that honestly instead of blaming ComfyUI for it.
+    Note the reading is BOARD total, not ComfyUI's share. Per-process VRAM
+    is often "[N/A]" on Windows WDDM drivers, so when the per-process
+    figure is unavailable the warn line says "unknown" rather than
+    blaming ComfyUI for another resident's memory (e.g. TTS's ~3GB);
+    this reports both figures honestly instead of conflating them.
     """
     body = json.dumps({"unload_models": True, "free_memory": True}).encode()
     best = None
@@ -5413,6 +5422,7 @@ SHEET_DENOISE = {"front": 0.6, "threequarter": 0.6, "profile": 0.75, "back": 0.7
 
 
 def sheet_seed(char_key):
+    char_key = _canonical_char_key(char_key)
     keys = list((CHAR_BIBLE.get("characters", {}) or {}).keys())
     return 5000 + (keys.index(char_key) if char_key in keys else len(char_key)) * 17
 
@@ -5428,6 +5438,7 @@ def generate_character_sheet(char_key):
     trained on. Written to characters/sheets/ for the owner's reference and
     staged into dataset/<key>_lora/ for the training run.
     """
+    char_key = _canonical_char_key(char_key)
     sheets_dir = _asset("characters") / "sheets"
     sheets_dir.mkdir(parents=True, exist_ok=True)
     out = sheets_dir / f"{char_key}_sheet.png"
@@ -5610,6 +5621,7 @@ def _stage_character_card(char_key):
     views become the captioned images in dataset/<key>_lora/, which is the
     exact recipe the 40 shipped character LoRAs were trained on.
     """
+    char_key = _canonical_char_key(char_key)
     card = generate_character_sheet(char_key)
     if not card:
         return False
@@ -5850,6 +5862,7 @@ def ensure_cast_loras(char_keys):
 def build_character_page(char_key):
     """Single dossier page: bio + prompt tags + voice."""
     import html as _h
+    char_key = _canonical_char_key(char_key)
     data = _bible_entry(char_key) or {}
     if not data:
         return None
@@ -5907,7 +5920,8 @@ def build_character_page(char_key):
     out.write_text(page, encoding="utf-8")
 
     _cards = []
-    for ck, cd in chars.items():
+    _all_chars = (CHAR_BIBLE.get("characters", {}) or {})
+    for ck, cd in _all_chars.items():
         _cards.append(
             f'<a href="{ck}.html" style="text-decoration:none;color:inherit">'
             f"<div style='border:1px solid #3a3348;border-radius:8px;padding:12px'>"
@@ -8192,6 +8206,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         if k:
             _new_s = max(cues[k]["s"],
                          math.ceil((cues[k - 1]["e"] + _gap) * 100.0) / 100.0)
+            # A pushed start never crosses its own scene's slot end
+            # (minus min duration): drift stays inside the scene, so an
+            # infeasible scene's debt is reported by the post-pass count
+            # below instead of compounding into every following cue.
+            # In an infeasible scene this can leave a bounded overlap
+            # with the previous cue — visible and reported, not silent.
+            _se0 = cues[k].get("_scene_e")
+            if _se0 is not None:
+                _new_s = min(_new_s,
+                             math.floor((math.ceil(_se0 * 100.0) / 100.0
+                                         - CAP_MIN_DUR) * 100.0) / 100.0)
+
             # Shift the END with a pushed start: delaying only the start
             # silently converts the extension phase's 17-CPS achievement
             # into a breach on the following cue (ch010: 29.2 CPS max
@@ -8205,17 +8231,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
         if cues[k]["e"] - cues[k]["s"] > CAP_MAX_DUR:
             cues[k]["e"] = cues[k]["s"] + CAP_MAX_DUR
-        # Never export drift past the scene's own slot: an infeasible
-        # scene's debt is reported by the post-pass count below, not
-        # silently charged to every following cue's sync.
+        # Never export drift past the scene's own slot: ends clamp to the
+        # slot end (starts were already clamped above, so the min-duration
+        # restore can never spill past it either — no cumulative drift).
         _scene_e = cues[k].get("_scene_e")
         if _scene_e is not None:
             cues[k]["e"] = min(cues[k]["e"],
                                math.ceil(_scene_e * 100.0) / 100.0)
-            # Min duration wins over the scene clamp when a pushed start
-            # lands within CAP_MIN_DUR of the slot end: bounded spill
-            # (< CAP_MIN_DUR past the slot), contained per scene by the
-            # next scene's own clamp — never cumulative drift.
             if cues[k]["e"] < cues[k]["s"] + CAP_MIN_DUR:
                 cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
     # Count ceiling breaches AFTER the forward pass (the pass above can
@@ -10091,13 +10113,12 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # So: demand an identity source only for characters the bible can actually
     # describe. An incidental unnamed character then renders from its tags
     # alone, which is an identity-drift risk stated plainly rather than a crash.
-    _bible_keys = set((CHAR_BIBLE.get("characters", {}) or {}))
     _need_id, _no_bible = [], []
     for c in list(_cast) + list(_new_cast or []):
         _key = c.lower().replace(" ", "_")
         if _key in _need_id or _key in _no_bible:
             continue
-        (_need_id if _key in _bible_keys else _no_bible).append(c)
+        (_need_id if _bible_entry(_key) is not None else _no_bible).append(c)
     if _no_bible:
         log(f"  [WARN] {len(_no_bible)} character(s) not in the bible: "
             f"{', '.join(_no_bible)} - no prompt tags, identity may drift "

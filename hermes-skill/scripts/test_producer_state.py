@@ -1409,6 +1409,27 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
             self.assertTrue(ep._character_identity_ready("Dunn Smith"))
             self.assertFalse(ep._character_identity_ready("nobody"))
 
+    def test_build_character_page_alias_canonical_and_index(self):
+        # Regression: the alias lookup must not break the index block
+        # (NameError on `chars`), and alias calls write the CANONICAL
+        # page so index links resolve.
+        import tempfile
+        bible = {"characters": {
+            "dunn_smith": {"full_name": "Dunn Smith", "role": "Captain",
+                           "danbooru_tags": "1man, tired",
+                           "aliases": ["dunn"]},
+            "klein": {"full_name": "Klein", "danbooru_tags": "1man"}}}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with patch.object(ep, "CHAR_BIBLE", bible), \
+                    patch.object(ep, "_asset", lambda kind: root / kind):
+                out = ep.build_character_page("dunn")
+                self.assertIsNotNone(out)
+                self.assertTrue((root / "characters" / "pages"
+                                 / "dunn_smith.html").is_file())
+                self.assertTrue((root / "characters" / "pages"
+                                 / "index.html").is_file())
+
     def test_director_warnings_log_but_never_raise(self):
         bible = {"characters": {"edvyn_crael": {"danbooru_tags": "1boy"}}}
         scenes = [{"characters": ["Maret Ovrik"],
