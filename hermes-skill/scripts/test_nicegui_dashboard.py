@@ -158,7 +158,10 @@ class NiceGUIDashboardTests(unittest.TestCase):
 
     def test_preset_bundles_and_status_text(self):
         import nicegui_dashboard as v3
-        self.assertEqual(v3._SETTING_PRESETS, {
+        # Preset bundles are single-sourced in pipeline_server (served via
+        # GET /api/settings); the dashboard only renders/post them.
+        import pipeline_server as ps
+        self.assertEqual(ps.SETTINGS_PRESETS, {
             "Fast draft": {"quality": "fast", "encode_crf": 23, "burn_crf": 21, "voice_speed": 1.1},
             "Balanced": {"quality": "fast", "encode_crf": 20, "burn_crf": 18, "voice_speed": 1.0},
             "Best quality": {"quality": "final", "encode_crf": 18, "burn_crf": 16, "voice_speed": 1.0},

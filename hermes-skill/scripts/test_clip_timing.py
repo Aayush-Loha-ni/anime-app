@@ -8,6 +8,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 import episode_producer as ep
@@ -28,6 +29,15 @@ def _h3_frames(seconds, fps=None):
 
 
 class TestClipLengthFollowsAudio(unittest.TestCase):
+    def setUp(self):
+        # Pin the slot cap to the default (12): machine-local config may
+        # set max_scene_clip_sec lower, which would silently shorten
+        # every expectation below. The assertions encode the default-cap
+        # contract ("9s line -> 9s clip", grid coverage up to 12s).
+        _p = mock.patch.dict(ep.CONFIG, {"max_scene_clip_sec": 12.0})
+        _p.start()
+        self.addCleanup(_p.stop)
+
     def test_short_line_gets_a_short_clip(self):
         self.assertLessEqual(ep.scene_clip_seconds({"_dur": 2.4}), 2.4)
 
