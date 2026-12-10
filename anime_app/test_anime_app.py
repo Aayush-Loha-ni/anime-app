@@ -1788,6 +1788,26 @@ class ComparisonTests(AnimeAppCase):
             with zipfile.ZipFile(io.BytesIO(r.content)) as z:
                 self.assertIn("Second Title", z.read("copy.txt").decode())
 
+    def test_kit_range_request_preserves_kit(self):
+        with mock.patch.object(clients, "llm_publish_copy",
+                               return_value=None), \
+             self.make_client() as client:
+            job_id = client.post("/api/jobs", json={
+                "novel": "testnovel", "chapter": 1}).json()["job_id"]
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if client.get(f"/api/jobs/{job_id}").json()["status"] == "completed":
+                    break
+                time.sleep(0.3)
+            kit = self.tmp / "kits" / f"{job_id}.zip"
+            r = client.get(f"/api/jobs/{job_id}/kit",
+                           headers={"Range": "bytes=0-3"})
+            self.assertEqual(r.status_code, 206, r.text)
+            self.assertTrue(kit.exists(), "range probe must not consume the kit")
+            r = client.get(f"/api/jobs/{job_id}/kit")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertFalse(kit.exists(), "plain GET consumes the one-shot kit")
+
     def test_kit_head_probe_does_not_build(self):
         with mock.patch.object(clients, "llm_publish_copy",
                                return_value=None) as copy_mock, \
