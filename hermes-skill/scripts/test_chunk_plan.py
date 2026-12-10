@@ -5,6 +5,7 @@ Pure planner + signature + the ffmpeg hold-chunk renderer. No GPU or
 network: generation itself reuses generate_h3_clip unchanged.
 """
 
+import inspect
 import shutil
 import subprocess
 import tempfile
@@ -262,6 +263,19 @@ class ChunkRenderTests(unittest.TestCase):
     def test_chunk_render_gen_failure_returns_none(self):
         out = self._render(gen_side_effect=Exception("boom"))
         self.assertIsNone(out)
+
+
+class ChunkStillPlacementTests(unittest.TestCase):
+    def test_chunk_stills_resolved_after_reroll_gates(self):
+        # Regression: chunk stills were resolved BEFORE the black-still
+        # and duplicate re-roll gates, pinning chunk 0 to a rejected
+        # still file (the re-roll keeps the old file on disk).
+        src = inspect.getsource(ep._produce_inner)
+        chunk_idx = src.index("_chunk_stills_by_scene = {}")
+        self.assertGreater(chunk_idx,
+                           src.index("_still_black = find_black_stills"))
+        self.assertGreater(chunk_idx,
+                           src.index("_dupes = find_duplicate_stills"))
 
 
 if __name__ == "__main__":
