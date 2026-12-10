@@ -2849,7 +2849,9 @@ class ParityTests(AnimeAppCase):
             r = client.post("/api/jobs", json={
                 "novel": "testnovel", "chapter": 1, "platform": "reels"})
             self.assertEqual(r.status_code, 202)
-            self.assertEqual(r.json()["platform"], "reels")
+            # Stored canonical: vertical aliases normalize to tiktok
+            # (producer output naming + dedupe key share the suffix).
+            self.assertEqual(r.json()["platform"], "tiktok")
             reels_job = r.json()["job_id"]
             r = client.post("/api/jobs", json={
                 "novel": "testnovel", "chapter": 1, "platform": "bogus"})
@@ -2906,7 +2908,7 @@ class ParityTests(AnimeAppCase):
         self.assertEqual(deduped, [])
         self.assertEqual([(j["platform"], j["kind"]) for j in jobs],
                          [("youtube", "render"), ("tiktok", "render"),
-                          ("reels", "continue")])
+                          ("tiktok", "continue")])  # reels canonicalizes to tiktok
 
     def test_two_arg_injected_callables_still_work(self):
         # Pre-platform fakes take (novel, chapter) only for command_fn,
