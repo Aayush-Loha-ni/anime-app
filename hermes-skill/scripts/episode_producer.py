@@ -6665,7 +6665,14 @@ def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
     except (TypeError, ValueError):
         cap = 5.0
     cap = min(15.0, max(2.0, cap))
+    # ponytail: chunked/limited plans use the UNCAPPED narration slot.
+    # scene_clip_seconds caps at max_scene_clip_sec (default 12s) — a
+    # guard for one long generation that no longer applies to 5s chunks,
+    # and capping here made chunks sum short of the voice, so assembly
+    # looped the tail. Native keeps the capped slot, as before.
     slot = float(scene_clip_seconds(scene) or 0.0)
+    if strat != "native":
+        slot = float(scene.get("_dur") or 0.0) or slot
     fps = int(CONFIG.get("h3_fps", 24) or 24)
     scene_num = int(scene.get("scene_number", 1) or 1)
     has_cast = bool(scene.get("characters"))
@@ -6771,7 +6778,10 @@ def _resolve_chunk_still(scene, scene_num, chapter_num, images_dir, chunk,
     """
     copy, suffix = _chunk_still_copy(scene, chunk)
     pattern = f"ch{chapter_num:03d}_s{scene_num:02d}{suffix}_*.png"
-    picked = _pick_cached_still(images_dir, pattern, copy)
+    try:
+        picked = _pick_cached_still(images_dir, pattern, copy)
+    except Exception:
+        picked = None
     if picked is not None:
         return picked
     log(f"  Scene {scene_num}: chunk {chunk['index']} still ({chunk['angle']})...", 2)
@@ -6947,13 +6957,21 @@ def _render_chunked_scene_clip(scene, scene_num, chapter_num, temp_dir,
             out_all.unlink(missing_ok=True)
             return None
         _d = video_fps_duration(out_all)[1]
-        _want = scene_clip_seconds(scene)
+        _want = sum(float(c.get("duration") or 0) for c in plan) \
+            or scene_clip_seconds(scene)
         if _d > 0 and (_want - _d) > 2.0:
             log(f"  Scene {scene_num}: chunked clip {_d:.1f}s is >2s short "
                 f"of the {_want:.1f}s slot", 1)
             out_all.unlink(missing_ok=True)
             return None
         return out_all
+    except Exception as e:
+        # ponytail: chunking is an optimization over the single-clip
+        # path; any chunk failure (grading crash, staging error, hold
+        # timeout) must degrade to that path, never kill the render.
+        log(f"  Scene {scene_num}: chunked render error "
+            f"({str(e)[:120]}) - single-clip fallback", 1)
+        return None
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -10989,28 +11007,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
          and len(scene_images) == len(scenes)),
     ])
 
-    # Endpoint-planned chunk stills (chunked/limited strategies): every
-    # chunk after the first starts from its OWN still at the planned
-    # angle, so the angle change is decided in a still (cheap to re-roll,
-    # sidecar-gated) instead of invented mid-motion by the video model.
-    # Chunk 0 always starts from the scene's main still.
-    _chunk_stills_by_scene = {}
-    if _clip_strategy() != "native":
-        for _si, _scene in enumerate(scenes):
-            _plan = _clip_chunk_plan(_scene)
-            if len(_plan) <= 1 or scene_images[_si] is None:
-                _chunk_stills_by_scene[_si] = [scene_images[_si]]
-                continue
-            _snum = _scene.get("scene_number", _si + 1)
-            _stills = [scene_images[_si]]
-            for _ch in _plan[1:]:
-                _stills.append(_resolve_chunk_still(
-                    _scene, _snum, chapter_num, images_dir, _ch,
-                    scene_images[_si]))
-            _chunk_stills_by_scene[_si] = _stills
-            log(f"  Scene {_snum}: chunk plan {len(_plan)}x"
-                f"~{_plan[0]['duration']:.1f}s "
-                f"({', '.join(c['angle'] for c in _plan)})", 2)
+    # Chunk stills are resolved after the black/duplicate re-roll gates
+    # below (Phase 3 tail): those gates may replace scene_images entries,
+    # and chunk 0 must start from the final still, not a rejected one.
 
     # A file that EXISTS is not a file with PICTURE in it. A real ch900 render
     # produced 3 near-black stills (mean luma 0.09/0.36/2.70) that sailed past
@@ -11099,6 +11098,32 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             log(f"  [BLOCKER] {_msg}", 1)
             raise RuntimeError(_msg)
         log(f"  [WARN] {_msg}", 1)
+
+    # Endpoint-planned chunk stills (chunked/limited strategies): every
+    # chunk after the first starts from its OWN still at the planned
+    # angle, so the angle change is decided in a still (cheap to re-roll,
+    # sidecar-gated) instead of invented mid-motion by the video model.
+    # Chunk 0 always starts from the scene's main still. Resolved here,
+    # AFTER the black/duplicate re-roll gates above replaced any bad
+    # scene_images entries — resolving earlier pinned chunk 0 to a
+    # rejected (black/duplicate) still file, which _reroll_still keeps.
+    _chunk_stills_by_scene = {}
+    if _clip_strategy() != "native":
+        for _si, _scene in enumerate(scenes):
+            _plan = _clip_chunk_plan(_scene)
+            if len(_plan) <= 1 or scene_images[_si] is None:
+                _chunk_stills_by_scene[_si] = [scene_images[_si]]
+                continue
+            _snum = _scene.get("scene_number", _si + 1)
+            _stills = [scene_images[_si]]
+            for _ch in _plan[1:]:
+                _stills.append(_resolve_chunk_still(
+                    _scene, _snum, chapter_num, images_dir, _ch,
+                    scene_images[_si]))
+            _chunk_stills_by_scene[_si] = _stills
+            log(f"  Scene {_snum}: chunk plan {len(_plan)}x"
+                f"~{_plan[0]['duration']:.1f}s "
+                f"({', '.join(c['angle'] for c in _plan)})", 2)
 
     # Phase 4: Clips (real video for motion + majority fill, cinematic rest)
     note_phase("4")

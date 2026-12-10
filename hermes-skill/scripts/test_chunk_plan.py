@@ -64,6 +64,17 @@ class ChunkPlanTests(_CapPatch, unittest.TestCase):
                                    chunk_seconds=5.0)
         self.assertEqual(len(plan), 1)
 
+    def test_chunked_uses_uncapped_slot_native_capped(self):
+        # _CapPatch pins max_scene_clip_sec=12. Chunked plans must sum to
+        # the raw 13.5s narration (the 12s cap guarded one long
+        # generation; capping chunks made assembly loop the tail).
+        # Native keeps the capped slot, as before.
+        chunked = ep._clip_chunk_plan(_scene(13.5), strategy="chunked",
+                                      chunk_seconds=5.0)
+        self.assertAlmostEqual(sum(c["duration"] for c in chunked), 13.5)
+        native = ep._clip_chunk_plan(_scene(13.5), strategy="native")
+        self.assertAlmostEqual(native[0]["duration"], 12.0)
+
     def test_frames_on_h3_grid(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
                                    chunk_seconds=5.0)
@@ -133,6 +144,124 @@ class HoldChunkTests(unittest.TestCase):
             self.assertTrue(ok)
             dur = ep.video_fps_duration(out)[1]
             self.assertTrue(0.7 <= dur <= 1.4, f"hold duration {dur}")
+
+
+class ResolveChunkStillTests(_CapPatch, unittest.TestCase):
+    def _plan1(self):
+        return ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
+                                    chunk_seconds=5.0)[1]
+
+    def test_pick_hit_skips_generation(self):
+        sentinel = Path("picked.png")
+        with mock.patch.object(ep, "_pick_cached_still",
+                               return_value=sentinel), \
+                mock.patch.object(ep, "generate_image") as gen:
+            got = ep._resolve_chunk_still(_scene(10.0), 1, 1, Path("imgs"),
+                                          self._plan1(), Path("main.png"))
+        self.assertEqual(got, sentinel)
+        gen.assert_not_called()
+
+    def test_generation_failure_falls_back_to_main(self):
+        with mock.patch.object(ep, "_pick_cached_still", return_value=None), \
+                mock.patch.object(ep, "generate_image", return_value=None):
+            got = ep._resolve_chunk_still(_scene(10.0), 1, 1, Path("imgs"),
+                                          self._plan1(), Path("main.png"))
+        self.assertEqual(got, Path("main.png"))
+
+    def test_pick_exception_falls_back_to_generation(self):
+        with mock.patch.object(ep, "_pick_cached_still",
+                               side_effect=RuntimeError("glob boom")), \
+                mock.patch.object(ep, "generate_image", return_value=None):
+            got = ep._resolve_chunk_still(_scene(10.0), 1, 1, Path("imgs"),
+                                          self._plan1(), Path("main.png"))
+        self.assertEqual(got, Path("main.png"))
+
+
+class ChunkRenderTests(unittest.TestCase):
+    """_render_chunked_scene_clip with the video generator mocked out:
+    real ffmpeg concat/decode, fake chunk files from lavfi."""
+
+    def setUp(self):
+        ff = ep.CONFIG.get("ffmpeg") or shutil.which("ffmpeg")
+        if not ff or (not Path(str(ff)).exists()
+                      and not shutil.which(str(ff))):
+            self.skipTest("ffmpeg not available")
+        self.ff = str(ff)
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.dir = Path(self.td.name)
+        self.fakes, self.fake_map = [], {}
+        for i in range(2):
+            f = self.dir / f"fake{i}.mp4"
+            r = subprocess.run(
+                [self.ff, "-y", "-f", "lavfi", "-i",
+                 "color=c=blue:s=320x240:r=24:d=2", "-c:v", "libx264",
+                 "-preset", "veryfast", "-pix_fmt", "yuv420p", str(f)],
+                capture_output=True, timeout=60)
+            if r.returncode != 0:
+                self.skipTest("ffmpeg lavfi unavailable")
+            self.fakes.append(f)
+            self.fake_map[f.name] = f
+        self.stills = [self.dir / "a.png", self.dir / "b.png"]
+        for s in self.stills:
+            s.write_bytes(b"x")
+        self.plan = [
+            {"index": 0, "duration": 2.0, "frames": 48, "kind": "gen",
+             "angle": "front", "still_kind": "main", "side": "",
+             "prompt_extra": ""},
+            {"index": 1, "duration": 2.0, "frames": 48, "kind": "gen",
+             "angle": "close-up", "still_kind": "closeup", "side": "",
+             "prompt_extra": "EXTRA"},
+        ]
+        self.scene = _scene(4.0)
+        self.calls = []
+
+    def _fake_gen(self, staged, scene, chapter_num, **kw):
+        self.calls.append(kw)
+        return f"fake{len(self.calls) - 1}.mp4"
+
+    def _render(self, grade_side_effect=None, gen_side_effect=None):
+        patches = [
+            mock.patch.object(ep, "stage_comfy_input",
+                              return_value="staged.png"),
+            mock.patch.object(ep, "find_comfy_file",
+                              side_effect=lambda n: self.fake_map.get(n)),
+            mock.patch.object(ep, "still_drift", return_value=None),
+        ]
+        if gen_side_effect is not None:
+            patches.append(mock.patch.object(
+                ep, "generate_h3_clip", side_effect=gen_side_effect))
+        else:
+            patches.append(mock.patch.object(
+                ep, "generate_h3_clip", side_effect=self._fake_gen))
+        if grade_side_effect is not None:
+            patches.append(mock.patch.object(
+                ep, "grade_clip", side_effect=grade_side_effect))
+        else:
+            patches.append(mock.patch.object(
+                ep, "grade_clip", return_value=(True, [])))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return ep._render_chunked_scene_clip(
+            self.scene, 1, 1, self.dir / "tmp", self.stills, self.plan,
+            relay0=None)
+
+    def test_chunk_render_concats_and_threads_prompt_extra(self):
+        out = self._render()
+        self.assertIsNotNone(out)
+        self.assertTrue(Path(out).exists())
+        self.assertEqual(self.calls[1].get("prompt_extra"), "EXTRA")
+        dur = ep.video_fps_duration(out)[1]
+        self.assertTrue(3.7 <= dur <= 4.3, dur)
+
+    def test_chunk_render_grade_crash_returns_none_not_raise(self):
+        out = self._render(grade_side_effect=RuntimeError("grade boom"))
+        self.assertIsNone(out)
+
+    def test_chunk_render_gen_failure_returns_none(self):
+        out = self._render(gen_side_effect=Exception("boom"))
+        self.assertIsNone(out)
 
 
 if __name__ == "__main__":
