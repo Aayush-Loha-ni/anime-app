@@ -37,6 +37,9 @@ if defined WITHTTS (
   rem whole install failing on one index outage.
   .venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128 || echo [warn] CUDA torch install failed - falling back to the default torch ^(may be slow CPU^); re-run with --tts to retry the CUDA build
   .venv\Scripts\python -m pip install -r requirements-tts.txt || goto :fail
+  rem The fall-through above can land the CPU wheel: verify CUDA actually
+  rem landed, or the install "succeeds" with voice minutes-per-line.
+  .venv\Scripts\python -c "import torch; exit(0 if torch.cuda.is_available() else 1)" || (echo [error] TTS torch installed WITHOUT CUDA - voice generation will be extremely slow. & echo Re-run install.bat --tts when the cu128 index is reachable, or install manually: & echo   .venv\Scripts\python -m pip install torch --index-url https://download.pytorch.org/whl/cu128 & goto :fail)
 )
 
 where ffmpeg >nul 2>&1 || echo [warn] ffmpeg is not on PATH - video assembly needs it. Install with: winget install Gyan.FFmpeg.Shared

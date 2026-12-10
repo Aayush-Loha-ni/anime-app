@@ -1828,20 +1828,15 @@ async function refreshSettings() {
 // ---- Native Studio view (readiness / problems / settings) -----------------
 // Talks to the pipeline server API through this app's /api/pipeline proxy —
 // the same endpoints the old embedded dashboard used, no iframe needed.
-const EXPERT_KEYS = new Set(["still_width", "still_height", "encode_crf", "burn_crf", "h3_steps",
-  "image_cfg", "image_seed_base", "face_check_enabled", "face_check_max_reframes",
-  "caption_safe_margin_v", "lufs_target"]);
+// Expert-section membership + presets come from the settings payload
+// (single source: pipeline_server) — no local copies to drift.
 const SETTING_LABELS = {
   animation_style: {cinematic: "Cinematic anime", "retro-cel": "Retro 90s cel", painterly: "Painterly light", gothic: "Dark gothic", noir: "Ink noir", soft: "Soft watercolor", chibi: "Chibi cute", pixar3d: "Pixar-style 3D", stickman: "Stickman", "flat-vector": "Flat vector explainer", claymation: "Claymation", pixel: "Pixel art 16-bit"},
   platform: {youtube: "YouTube (wide)", landscape: "Wide screen (16:9)", tiktok: "TikTok (tall)", reels: "Reels (tall)", shorts: "Shorts (tall)", vertical: "Tall phone video"},
   lipsync_engine: {echo: "Animate a still picture so it talks", latentsync: "Adjust the lips in an existing clip", s2v: "Speech-to-video fallback"},
   quality: {fast: "Fast draft", final: "Final (best quality)"},
 };
-const SETTING_PRESETS = {
-  "Fast draft": {quality: "fast", encode_crf: 23, burn_crf: 21, voice_speed: 1.1},
-  "Balanced": {quality: "fast", encode_crf: 20, burn_crf: 18, voice_speed: 1.0},
-  "Best quality": {quality: "final", encode_crf: 18, burn_crf: 16, voice_speed: 1.0},
-};
+let SETTING_PRESETS = {}; // filled from the settings payload in loadSettings()
 let musicTracks = null;
 async function pipeJson(path, opts, timeoutMs) {
   const ms = timeoutMs || 60000;
@@ -1921,7 +1916,7 @@ function renderSettings(schema, values) {
   const groups = new Map(), expert = [];
   for (const spec of schema || []) {
     if (!spec || !spec.key) continue;
-    if (EXPERT_KEYS.has(spec.key)) expert.push(spec);
+    if (spec.expert) expert.push(spec);
     else {
       const g = spec.group || "Other";
       if (!groups.has(g)) groups.set(g, []);
@@ -2048,6 +2043,7 @@ async function loadSettings() {
     ]);
     musicTracks = Array.isArray(tracksRes.tracks) ? tracksRes.tracks : null;
     renderSettings(data.schema || [], data.values || {});
+    if (data.presets && typeof data.presets === "object") SETTING_PRESETS = data.presets;
     updateVsCurrent(data.values && data.values.voice_speeds);
     updateTtsCurrent(data.values && data.values.tts_replacements);
     const f = $("settings-form");
@@ -2063,14 +2059,16 @@ async function loadSettings() {
 }
 async function applyPreset(name) {
   const st = $("settings-status");
+  const preset = SETTING_PRESETS[name];
+  if (!preset) { const t = "Preset not applied: presets not loaded yet - reload settings first."; if (st) st.textContent = t; toast(t, "err"); return; }
   try {
-    const res = await pipeJson("/api/pipeline/settings/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values: SETTING_PRESETS[name] }) });
+    const res = await pipeJson("/api/pipeline/settings/batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ values: preset }) });
     let t = `Preset applied: ${name} — settings saved.`;
     if (res && res.clamped) t += " Some values were adjusted to the nearest safe value.";
     if (res && res.live_applied === false) t += " It applies to the next episode you start — the one rendering now keeps its old settings.";
     if (st) st.textContent = t;
     toast(t, "ok");
-    syncCreateFromSettings("quality", SETTING_PRESETS[name].quality);
+    syncCreateFromSettings("quality", preset.quality);
     await loadSettings();
   } catch (e) {
     const t = `Preset not applied: ${e.message}${pipelineDown(e)}`;

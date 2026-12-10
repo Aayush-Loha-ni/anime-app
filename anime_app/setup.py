@@ -145,6 +145,17 @@ def detect(root=None, cfg=None, home=None):
         except Exception:
             return False
 
+    def torch_cuda():
+        # CUDA build check WITHOUT importing torch (status is polled):
+        # the wheel version string carries it ("2.x+cu128" vs "2.x+cpu").
+        # A CPU wheel passes the presence check above while making voice
+        # generation minutes-per-line — say so in the status payload.
+        try:
+            from importlib.metadata import version as _pkg_version
+            return "+cu" in _pkg_version("torch")
+        except Exception:
+            return None
+
     cfg_path = pipeline_scripts_dir(root) / "config.json"
     if not cfg_path.is_file():
         cfg_state = "missing"
@@ -232,7 +243,7 @@ def detect(root=None, cfg=None, home=None):
         "comfy_launch_cache": (root / ".comfy_launch.json").is_file(),
         "comfy_headless": comfy_headless,
         "tts_deps": {"torch": spec("torch"), "qwen_tts": spec("qwen_tts"),
-                     "soundfile": spec("soundfile")},
+                     "soundfile": spec("soundfile"), "cuda": torch_cuda()},
         "tts_ref_ready": ref_ready,
         "tts_ref_reason": ref_reason,
         "ffmpeg": shutil.which(str(cfg.get("ffmpeg") or "ffmpeg")) or "",

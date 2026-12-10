@@ -206,21 +206,10 @@ async def _load_music_tracks(client, base=BASE):
     return await _api_get(client, base, "/api/music/tracks")
 
 
-# Settings keys that only make sense to someone who already knows the
-# pipeline; they render flat in the final "Expert settings" section.
-EXPERT_KEYS = {
-    "still_width", "still_height", "encode_crf", "burn_crf", "h3_steps",
-    "image_cfg", "image_seed_base", "face_check_enabled",
-    "face_check_max_reframes", "caption_safe_margin_v", "lufs_target",
-}
-
-# One-click bundles posted to /api/settings/batch. Values are the raw stored
-# keys/values the server already accepts; labels are dashboard-only.
-_SETTING_PRESETS = {
-    "Fast draft": {"quality": "fast", "encode_crf": 23, "burn_crf": 21, "voice_speed": 1.1},
-    "Balanced": {"quality": "fast", "encode_crf": 20, "burn_crf": 18, "voice_speed": 1.0},
-    "Best quality": {"quality": "final", "encode_crf": 18, "burn_crf": 16, "voice_speed": 1.0},
-}
+# Expert-section membership ("expert" flag) and preset bundles come from
+# the GET /api/settings payload — single source in pipeline_server, no
+# local copies to drift. _SETTINGS_PRESETS_CACHE is filled on each load.
+_SETTINGS_PRESETS_CACHE = {}
 
 _VOICE_SPEED_OPTIONS = {0.9: "Slower", 1.0: "Normal", 1.1: "A bit faster", 1.25: "Faster"}
 
@@ -525,6 +514,10 @@ async def _load_settings_ui(els, state, base, save_setting, announce=True):
         if isinstance(got, list):
             tracks = [t for t in got if isinstance(t, str) and t]
     values = res.get("values") or {}
+    _presets = res.get("presets")
+    if isinstance(_presets, dict):
+        _SETTINGS_PRESETS_CACHE.clear()
+        _SETTINGS_PRESETS_CACHE.update(_presets)
     vs = values.get("voice_speeds") or {}
     speeds = [f"{k} {v}×" for k, v in vs.items()] if isinstance(vs, dict) else []
     els["vs_current"].set_text("Character speeds: " + ", ".join(speeds) if speeds else "Character speeds: none set")
@@ -538,7 +531,7 @@ async def _load_settings_ui(els, state, base, save_setting, announce=True):
     for spec in res.get("schema") or []:
         if not (isinstance(spec, dict) and spec.get("key")):
             continue
-        if spec["key"] in EXPERT_KEYS:
+        if spec.get("expert"):
             expert_specs.append(spec)
         else:
             groups.setdefault(spec.get("group") or "Other", []).append(spec)
@@ -954,8 +947,14 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
             await _load_settings_ui(els, state, base, _save_setting_ui, announce=False)
 
         async def _apply_preset(name):
+            _preset = _SETTINGS_PRESETS_CACHE.get(name)
+            if not _preset:
+                text = "Settings presets not loaded yet - reload settings first."
+                els["settings_status"].set_text(text)
+                ui.notify(text)
+                return
             async with httpx.AsyncClient() as client:
-                res = await _save_settings_batch(client, base, dict(_SETTING_PRESETS[name]))
+                res = await _save_settings_batch(client, base, dict(_preset))
             text = _preset_status_text(name, res)
             els["settings_status"].set_text(text)
             ui.notify(text)

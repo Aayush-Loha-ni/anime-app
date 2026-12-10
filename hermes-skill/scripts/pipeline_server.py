@@ -1677,6 +1677,20 @@ def _redact_secret_values(values):
             for k, v in values.items()}
 
 
+# Single source for both settings UIs: which keys render in the Expert
+# section, and the one-click preset bundles. Frontends read both from
+# GET /api/settings instead of keeping private copies that drift.
+_EXPERT_KEYS = {"still_width", "still_height", "encode_crf", "burn_crf",
+                "h3_steps", "image_cfg", "image_seed_base",
+                "face_check_enabled", "face_check_max_reframes",
+                "caption_safe_margin_v", "lufs_target"}
+SETTINGS_PRESETS = {
+    "Fast draft": {"quality": "fast", "encode_crf": 23, "burn_crf": 21, "voice_speed": 1.1},
+    "Balanced": {"quality": "fast", "encode_crf": 20, "burn_crf": 18, "voice_speed": 1.0},
+    "Best quality": {"quality": "final", "encode_crf": 18, "burn_crf": 16, "voice_speed": 1.0},
+}
+
+
 @app.get("/api/settings")
 async def api_settings_get():
     disk = _read_disk_config()
@@ -1684,7 +1698,10 @@ async def api_settings_get():
     values["voice_speeds"] = disk.get("voice_speeds", ep.CONFIG.get("voice_speeds", {}))
     values["tts_replacements"] = disk.get(
         "tts_replacements", ep.CONFIG.get("tts_replacements", {}))
-    return {"schema": SETTINGS_SCHEMA, "values": _redact_secret_values(values)}
+    return {"schema": [{**s, "expert": s["key"] in _EXPERT_KEYS}
+                        for s in SETTINGS_SCHEMA],
+            "values": _redact_secret_values(values),
+            "presets": SETTINGS_PRESETS}
 
 
 class SettingsReq(BaseModel):

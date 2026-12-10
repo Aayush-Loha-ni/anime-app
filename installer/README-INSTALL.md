@@ -16,11 +16,24 @@ You need on the machine:
 - llama.cpp (the `llama-server.exe` build) with a script-model GGUF in
   `~/llama-server/models/`
 - ComfyUI (Comfy Desktop recommended) with the pipeline's model files
-  (Qwen-Image-2.1 stills, MiniMax H3 Ref2VA video, EchoMimic lip-sync)
+  (Qwen-Image-2.1 stills, MiniMax H3 Ref2VA video)
 - Optional, for voice: `install.bat --tts` (torch Qwen3-TTS stack, several
   GB) + your reference clip/transcript in `cosy-server/ref.json`
   (copy from `ref.json.example`, and put the clip at `cosy-server/ref.wav`
   — the example's `wav` path is relative to the install root)
+- Optional, for lip-synced talking heads (EchoMimic): NOT installed by
+  this package — the app skips talking heads when it is absent. To enable
+  it, clone https://github.com/BadToBest/ComfyUI_EchoMimic into ComfyUI's
+  `custom_nodes`, install `librosa decord pyloudnorm facenet-pytorch
+  accelerate` into ComfyUI's venv, and place these ~12 GB from the
+  [BadToBest/EchoMimic](https://huggingface.co/BadToBest/EchoMimic) repo
+  into `models/echo_mimic/`: `unet/config.json`,
+  `unet/diffusion_pytorch_model.bin`, `audio_processor/whisper_tiny.pt`,
+  `reference_unet.pth`, `face_locator.pth`, `motion_module_acc.pth`,
+  `denoising_unet_acc.pth` (the pack's own downloader points at a dead
+  repo and fails). Also put `sd-vae-ft-mse.safetensors` in `models/vae/`
+  (from `stabilityai/sd-vae-ft-mse`, file
+  `diffusion_pytorch_model.safetensors`, renamed).
 
 ## Install
 

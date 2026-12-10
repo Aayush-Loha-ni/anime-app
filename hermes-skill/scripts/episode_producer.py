@@ -6357,8 +6357,10 @@ def _adopt_cached_clip(scene, scene_num, existing_video, still_path, relay,
     _ev = _newest(existing_video)
     if not _h3_cache_valid(_ev, scene, still_path=still_path,
                            relay=relay, plan_sig=plan_sig):
+        _why = ("clip plan changed" if plan_sig is not None
+                else "still/prompt/tier changed")
         log(f"  Scene {scene_num}: cached clip has no matching H3 "
-            "sidecar (still/prompt/tier changed) - regenerating; "
+            f"sidecar ({_why}) - regenerating; "
             "kept as fallback if regeneration fails", 2)
         return None, _ev
     # ponytail: a cached clip is only reusable if it is the right LENGTH.
