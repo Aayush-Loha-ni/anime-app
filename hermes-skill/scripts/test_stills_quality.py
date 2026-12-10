@@ -478,7 +478,8 @@ class ClipUniquenessTests(unittest.TestCase):
                 self.assertTrue(item.get(key), f"missing {key}")
 
     def test_narration_drives_the_clip_prompt(self):
-        src = inspect.getsource(ep._h3_prompt)
+        # Base prompt (fingerprint) carries it; _h3_prompt wraps base.
+        src = inspect.getsource(ep._h3_prompt_base)
         self.assertIn("narration_visuals", src,
                       "the director's narration_visuals must reach H3")
         self.assertIn("depicting:", src,
@@ -599,6 +600,22 @@ class H3CacheSidecarTests(unittest.TestCase):
             self.assertFalse(ep._h3_fallback_usable(None, want_sec=5.0))
             self.assertFalse(ep._h3_fallback_usable(
                 Path(td) / "nope.mp4", want_sec=5.0))
+
+    def test_fingerprint_deterministic_with_motion_extend_on(self):
+        # The LLM extension re-rolls per call; fingerprints must use the
+        # deterministic base prompt or adoption could never match.
+        import itertools
+        from unittest.mock import patch
+        scene = dict(BASE, scene_number=1)
+        calls = itertools.count()
+        with patch.dict(ep.CONFIG, {"motion_prompt_extend": True}), \
+                patch.object(ep, "llm_chat",
+                             side_effect=lambda *a, **k: f"extended variant {next(calls)} with plenty of physical detail here"):
+            fp1 = ep._h3_cache_fingerprint(scene)
+            fp2 = ep._h3_cache_fingerprint(scene)
+            self.assertEqual(fp1, fp2)
+            self.assertNotEqual(ep._h3_prompt(scene), ep._h3_prompt(scene),
+                                "generation prompt still gets the extension")
 
     def test_produce_inner_wires_sidecar_check_write_and_fallback(self):
         src = inspect.getsource(ep._produce_inner)

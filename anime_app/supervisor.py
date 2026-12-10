@@ -65,24 +65,10 @@ def port_open(port, host="127.0.0.1", timeout=1.0):
 
 
 def _process_rows(name_filter):
-    """CIM rows (ProcessId/Name/CommandLine) matching a WQL name filter.
+    """CIM rows matching a WQL name filter, via setup's canonical fetch.
     [] on any failure -- kill decisions on unknown rows must be 'kill
     nothing', never 'kill by port alone'."""
-    if os.name != "nt":
-        return []
-    ps = ("(Get-CimInstance Win32_Process -Filter \"%s\")"
-          " | Select-Object ProcessId, Name, CommandLine"
-          " | ConvertTo-Json -Compress") % name_filter
-    try:
-        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
-                            "-Command", ps],
-                           capture_output=True, text=True, timeout=30)
-        data = json.loads(r.stdout or "[]")
-        if isinstance(data, dict):
-            return [data]
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
+    return setup_mod._python_process_rows(name_filter)
 
 
 def _posix_process_rows():

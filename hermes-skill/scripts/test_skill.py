@@ -21,7 +21,11 @@ REQUIRED_DIR_KEYS = ("chapters_dir", "images_dir", "scenes_dir", "output_dir")
 class PrerequisiteTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(CONFIG_FILE, encoding="utf-8") as f:
+        # Live config.json is machine-local/untracked: on a fresh clone
+        # fall back to the tracked seed (CI seeds it via staging-smoke).
+        _path = CONFIG_FILE if CONFIG_FILE.exists() \
+            else CONFIG_FILE.with_name("config.example.json")
+        with open(_path, encoding="utf-8") as f:
             cls.config = json.load(f)
 
     def test_config_has_every_required_key(self):

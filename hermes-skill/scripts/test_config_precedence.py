@@ -20,11 +20,19 @@ from pipeline import config_loader as cl
 YAML_PATH = Path(__file__).parent / "pipeline" / "config.yaml"
 
 
+def _read_user_config():
+    """Live config.json if present, else the tracked example seed
+    (fresh clones have no live config — it is machine-local)."""
+    p = ep.CONFIG_FILE if ep.CONFIG_FILE.exists() \
+        else ep.CONFIG_FILE.with_name("config.example.json")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
 class ConfigPrecedenceTests(unittest.TestCase):
     def test_json_wins_on_shared_keys(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "config.json"
-            user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
+            user = _read_user_config()
             user["h3_steps"] = 33     # YAML declares 4
             user["h3_frames"] = 250   # YAML declares 124
             p.write_text(json.dumps(user), encoding="utf-8")
@@ -38,7 +46,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
     def test_drift_is_warned_not_silent(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "config.json"
-            user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
+            user = _read_user_config()
             user["h3_steps"] = 33
             p.write_text(json.dumps(user), encoding="utf-8")
             err = io.StringIO()
@@ -51,7 +59,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
 
     def test_shipped_configs_do_not_drift(self):
         """The two files currently agree; a silent future edit must fail here."""
-        user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
+        user = _read_user_config()
         eng = cl.get_active_engine_config(cl.load_config())
         drift = {}
         for k, v in eng.items():
@@ -71,7 +79,7 @@ class ConfigPrecedenceTests(unittest.TestCase):
 
     def test_tier_keys_present_in_json(self):
         """Keys the YAML introduced must also live in config.json now."""
-        user = json.loads(ep.CONFIG_FILE.read_text(encoding="utf-8"))
+        user = _read_user_config()
         for k in ("quality", "video_engine"):
             self.assertIn(k, user,
                           f"{k} was YAML-only; config.json is authoritative")

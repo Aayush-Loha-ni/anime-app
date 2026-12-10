@@ -2,7 +2,10 @@
 # The producer runs under the same venv python (jobs spawn sys.executable),
 # so its imports live here too: numpy/Pillow/PyYAML, plus slowapi
 # for the bundled :8000 dashboard. (requests dropped 2026-12-09 audit:
-# last users migrated to httpx.)
+# last users migrated to httpx.) NOTE: pipeline/captioner.py (BLIP) and
+# pipeline/passage.py (Whisper) need transformers/torch/whisper from
+# requirements-tts.txt; without them those two features degrade
+# gracefully (logged once) instead of failing.
 # Caps tested through fastapi 0.165 / httpx 0.28 / pydantic 2.13 / numpy 2.5
 # resolutions; raise after re-running suites in a fresh venv.
 fastapi>=0.110,<0.200

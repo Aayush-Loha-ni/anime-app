@@ -933,6 +933,13 @@ def analyze(url, include_frames=False, runner=None, workdir=None):
                                     if _CLASSIFY_COUNT <= 0:
                                         break
                                 time.sleep(5)
+                            # A classify that outlived the wait (or a new
+                            # one that started after it) must not lose its
+                            # model mid-flight: leave the VLM resident for
+                            # the next render's ensure_llm to swap back.
+                            with _CLASSIFY_LOCK:
+                                if _CLASSIFY_COUNT > 0:
+                                    return
                             if _ep._sibling_render_live() or not _ep.vlm_available():
                                 return
                             _ep.ensure_llm()

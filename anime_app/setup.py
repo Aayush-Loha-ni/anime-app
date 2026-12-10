@@ -345,15 +345,16 @@ def _apply_unlocked(root=None, fields=None, home=None):
     return cfg, warnings
 
 
-def _python_process_rows():
-    """CIM rows (ProcessId/Name/CommandLine) for python* processes.
+def _python_process_rows(name_filter="Name LIKE 'python%'"):
+    """CIM rows (ProcessId/Name/CommandLine) matching a WQL name filter.
     [] on any failure -- callers must treat that as 'unknown', never as
-    proof a process exists."""
+    proof a process exists. (Canonical CIM fetch: supervisor delegates
+    here instead of keeping a copy.)"""
     if os.name != "nt":
         return []
-    ps = ("(Get-CimInstance Win32_Process -Filter \"Name LIKE 'python%'\")"
+    ps = ("(Get-CimInstance Win32_Process -Filter \"%s\")"
           " | Select-Object ProcessId, Name, CommandLine"
-          " | ConvertTo-Json -Compress")
+          " | ConvertTo-Json -Compress") % name_filter
     try:
         r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
                             "-Command", ps],

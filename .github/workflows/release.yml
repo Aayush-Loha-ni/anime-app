@@ -93,7 +93,7 @@ jobs:
 
       - name: Build Tauri shell (no bundle; Inno stages it)
         shell: powershell
-        run: cargo build --release --manifest-path desktop-tauri/src-tauri/Cargo.toml
+        run: cargo build --release --locked --manifest-path desktop-tauri/src-tauri/Cargo.toml
 
       - name: Build installer and portable ZIP
         shell: powershell

@@ -35,12 +35,20 @@ class MutatingEndpointTests(unittest.TestCase):
         cls.client = TestClient(srv.app)
 
     def setUp(self):
-        self._cfg_text = ep.CONFIG_FILE.read_text(encoding="utf-8")
+        # Live config.json is machine-local/untracked: on a fresh clone
+        # seed from the tracked example (and don't leave one behind).
+        self._had_cfg = ep.CONFIG_FILE.exists()
+        _src = ep.CONFIG_FILE if self._had_cfg \
+            else ep.CONFIG_FILE.with_name("config.example.json")
+        self._cfg_text = _src.read_text(encoding="utf-8")
         self._cfg = json.loads(self._cfg_text)
         self._live = dict(ep.CONFIG)
 
     def tearDown(self):
-        ep.CONFIG_FILE.write_text(self._cfg_text, encoding="utf-8")
+        if self._had_cfg:
+            ep.CONFIG_FILE.write_text(self._cfg_text, encoding="utf-8")
+        else:
+            ep.CONFIG_FILE.unlink(missing_ok=True)
         ep.CONFIG.clear()
         ep.CONFIG.update(self._live)
 
@@ -57,6 +65,22 @@ class MutatingEndpointTests(unittest.TestCase):
         self.assertEqual(r.status_code, 500, r.text)
         self.assertIn("ledger is locked by pid 4", r.text,
                       "the 500 must name why the ledger could not be written")
+
+    def test_mutating_requests_require_local_host_and_origin(self):
+        # Mirror of the :8010 guard: a web page visited during a render
+        # must not be able to simple-request POST this server.
+        r = self.client.post("/api/tokens/grant",
+                             json={"n": 5, "reason": "x"},
+                             headers={"Origin": "https://evil.example.com"})
+        self.assertEqual(r.status_code, 403, r.text)
+        r = self.client.post("/api/tokens/grant",
+                             json={"n": 5, "reason": "x"},
+                             headers={"Host": "evil.example.com"})
+        self.assertEqual(r.status_code, 403, r.text)
+        # GETs untouched.
+        r = self.client.get("/api/chapters",
+                            headers={"Origin": "https://evil.example.com"})
+        self.assertIn(r.status_code, (200, 404), r.text)
 
     def test_a_successful_grant_reports_the_new_balance(self):
         # against a scratch ledger: a real grant writes the real one

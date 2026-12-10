@@ -58,6 +58,48 @@ _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "::1", "tauri.localhos
 _CLONE_ANALYZE_LOCK = threading.Lock()  # 1-slot: one yt-dlp analysis at a time
 
 
+def _bare_host(host):
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        return host[1:host.find("]")] if "]" in host else host
+    return host.split(":")[0]
+
+
+def _host_allowed(hostname):
+    h = _bare_host(hostname).rstrip(".")
+    return h in _ALLOWED_HOSTS or h == "127.1" or h.endswith(".localhost")
+
+
+def _cross_site_get_blocked(request):
+    """Side-effect GETs (kit build/delete, board producer spawn) must
+    not be triggerable cross-site via <img>/link: block when the
+    browser marks the fetch cross-site or sends a foreign Origin."""
+    if request.headers.get("sec-fetch-site") == "cross-site":
+        return True
+    origin = request.headers.get("origin")
+    return bool(origin) and not _host_allowed(urlparse(origin).hostname or "")
+
+
+# Kit serve refcount: concurrent GETs of the same one-shot kit must not
+# let the first finisher's background delete yank the file from peers.
+_KIT_SERVE_LOCK = threading.Lock()
+_KIT_SERVES = {}  # str(path) -> [active_serves, plain_get_seen]
+
+
+def _kit_serve_done(path, consume):
+    with _KIT_SERVE_LOCK:
+        st = _KIT_SERVES.get(str(path))
+        if not st:
+            return
+        st[0] -= 1
+        if consume:
+            st[1] = True
+        if st[0] <= 0:
+            del _KIT_SERVES[str(path)]
+            if st[1]:
+                _unlink_quiet(path)
+
+
 class _LocalOnlyMiddleware:
     """Pure-ASGI guard: mutating requests must be same-site/local --
     Host (port stripped) and any Origin hostname must be in
@@ -75,18 +117,11 @@ class _LocalOnlyMiddleware:
             for k, v in scope.get("headers", []):
                 headers[k.decode("latin-1").lower()] = v.decode("latin-1")
 
-            def _bare(host):
-                host = (host or "").strip().lower()
-                if host.startswith("["):
-                    return host[1:host.find("]")] if "]" in host else host
-                return host.split(":")[0]
-
             detail = None
-            if _bare(headers.get("host")) not in _ALLOWED_HOSTS:
+            if not _host_allowed(headers.get("host")):
                 detail = "Host header not allowed (local app only)"
-            elif headers.get("origin") and (
-                    urlparse(headers["origin"]).hostname or "") \
-                    not in _ALLOWED_HOSTS:
+            elif headers.get("origin") and not _host_allowed(
+                    urlparse(headers["origin"]).hostname or ""):
                 detail = "Origin not allowed (local app only)"
             if detail:
                 body = json.dumps({"detail": detail}).encode()
@@ -198,6 +233,8 @@ def validate_overrides(raw):
                 w, s = str(written), str(spoken)
                 if not w.strip():
                     raise HTTPException(422, f"Bad tts_replacements entry for {written!r}")
+                if len(w) > 200:
+                    raise HTTPException(422, f"tts_replacements key for {written!r} is too long (max 200 characters)")
                 if len(s) > 200:
                     raise HTTPException(422, f"tts_replacements value for {w!r} is too long (max 200 characters)")
                 sub[w.strip()] = s
@@ -567,7 +604,11 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
                     "utf-8", errors="replace")
             # Line-anchored: a prompt mentioning "missing:" mid-line in
             # the LLM copy must not force a rebuild on every request.
-            if not re.search(r"^missing:", cached_copy, flags=re.MULTILINE):
+            # But a missing cover on a machine with NO ffmpeg can never
+            # heal -- rebuilding every request would just re-pay the zip;
+            # reuse the cached kit until ffmpeg exists.
+            if not re.search(r"^missing:", cached_copy, flags=re.MULTILINE) \
+                    or shutil.which("ffmpeg") is None:
                 return dest
         except Exception:
             pass  # unreadable cache: rebuild below
@@ -989,7 +1030,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         target, _nroot = _project_resolve(novel, root, path)
         if not target.is_file():
             raise HTTPException(404, f"no such file in {novel_id}: {path!r}")
-        return FileResponse(target)
+        # Sandboxed: a downloaded novel pack's HTML/SVG must never run
+        # script in the app origin (it would pass the local-only guard).
+        return FileResponse(target, headers={
+            "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/projects/{novel_id}/open-folder")
     def project_open_folder(novel_id: str, path: str = ""):
@@ -1385,6 +1430,8 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         job = get_store().get(job_id)
         if job is None:
             raise HTTPException(404, f"unknown job: {job_id}")
+        if _cross_site_get_blocked(request):
+            raise HTTPException(403, "cross-site kit request blocked (local app only)")
         try:
             kit = build_kit(job, root=root, kit_dir=app.state.kit_dir,
                             refresh=refresh)
@@ -1396,9 +1443,12 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
         # compared to the disk it frees. Range probes are exempt:
         # they may be followed by more ranges of the same kit.
         _consume = "range" not in request.headers
+        _key = str(kit)
+        with _KIT_SERVE_LOCK:
+            _KIT_SERVES.setdefault(_key, [0, False])[0] += 1
         return FileResponse(kit, media_type="application/zip",
                             filename=f"{job['novel']}_ch{job['chapter']:03d}_kit.zip",
-                            background=Background(_unlink_quiet, kit) if _consume else None)
+                            background=Background(_kit_serve_done, kit, _consume))
 
     @app.get("/api/outputs")
     def outputs():
@@ -1595,9 +1645,11 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             return False
 
     @app.get("/api/novels/{novel_id}/chapters/{chapter}/board")
-    def chapter_board(novel_id: str, chapter: int):
+    def chapter_board(request: Request, novel_id: str, chapter: int):
         """Storyboard contact sheet (producer --board): regenerated from the
         chapter's stills into the novel's videos dir and served."""
+        if _cross_site_get_blocked(request):
+            raise HTTPException(403, "cross-site board request blocked (local app only)")
         novel = _get_novel_or_404(novel_id, root=root)
         sheet = novel.videos_dir() / f"ch{chapter:03d}_storyboard.jpg"
         if _sheet_fresh(sheet, novel, chapter):
@@ -2046,6 +2098,16 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             _stream(), status_code=resp.status_code,
             media_type=resp.headers.get("content-type"),
             headers=out_headers, background=Background(_close))
+
+    # Sweep trash stranded by a delete whose process died mid-rename:
+    # dot-folders are invisible to novel discovery, so without this they
+    # leak disk forever.
+    try:
+        _novels_root = novels_module().novels_dir(root)
+        for _stale in _novels_root.glob(".*.trash-*"):
+            shutil.rmtree(_stale, ignore_errors=True)
+    except Exception:
+        pass
 
     return app
 

@@ -706,7 +706,8 @@ def _visual_fingerprint(scene, still_path=None):
     # _cine_phrase + fx, time_of_day via mood phrases, focal via LoRA/identity)
     # but were absent from the key. Conditional feed (like derived:art above):
     # empty/absent adds nothing, so existing caches keep validating.
-    for _dk in ("effects", "lens", "lighting", "time_of_day", "focal_character"):
+    for _dk in ("effects", "lens", "lighting", "time_of_day", "focal_character",
+                "camera_lens", "camera_focal", "camera_aperture"):
         _dv = scene.get(_dk)
         if _dv and (not isinstance(_dv, str) or _dv.strip()):
             _feed(f"scene:{_dk}", _dv)
@@ -4783,6 +4784,17 @@ def _cine_phrase(scene):
     if not isinstance(scene, dict):
         return ""
     lens = str(scene.get("lens") or "").strip() or _CINE_LENS.get(_shot_norm(scene), "")
+    # Workbench camera presets (camera_lens/focal/aperture) were saved
+    # per scene but never read — wire them into the phrase they belong to.
+    try:
+        from pipeline.camera_presets import build_camera_modifiers
+        _cam = build_camera_modifiers(str(scene.get("camera_lens") or ""),
+                                      str(scene.get("camera_focal") or ""),
+                                      str(scene.get("camera_aperture") or ""))
+    except Exception:  # noqa: BLE001 - presets are enrichment, never fatal
+        _cam = ""
+    if _cam:
+        lens = f"{lens}, {_cam}" if lens else _cam
     light = str(scene.get("lighting") or "").strip()
     if not light:
         mood = str(scene.get("mood") or "").lower().strip()
@@ -6140,7 +6152,16 @@ def _h3_references(image_path, relay_frame=None):
 
 
 def _h3_prompt(scene):
+    """Generation prompt: base prompt plus the optional LLM extension."""
+    return extend_motion_prompt(_h3_prompt_base(scene), scene)
+
+
+def _h3_prompt_base(scene):
     """The ref2v prompt for one shot: scene description FIRST, then motion.
+
+    Deterministic (no LLM): cache fingerprints use THIS, because the
+    extension re-rolls per call — fingerprinting the extended text made
+    adoption impossible whenever motion_prompt_extend was on.
 
     The ref2v prompt is a FULL video description, not just a motion note.
     With motion words alone the model has no subject to hold and invents
@@ -6185,13 +6206,10 @@ def _h3_prompt(scene):
     _ident_chars = [] if _animation_style(scene) == "stickman" \
         else (scene.get("characters", []) or [])
     for char_name in _ident_chars:
-        key = str(char_name).lower().replace(" ", "_")
-        cd = (CHAR_BIBLE or {}).get("characters", {}).get(key, {})
-        tags = cd.get("danbooru_tags") or cd.get("prompt_tags") or ""
-        if not tags:
-            bits = [cd.get(k, "") for k in
-                    ("hair", "eyes", "clothing", "distinguishing_features")]
-            tags = ", ".join(b for b in bits if b)
+        # Alias-aware via _char_tags/_bible_entry (the still path's helper):
+        # a direct bible.get here missed alias-spelled cast ("dunn") and
+        # the clip invented a face the still got right.
+        tags = _char_tags(char_name)
         if tags:
             ident.append(str(tags).strip())
     _sheet_id = _sheet_identity_phrase(scene) \
@@ -6211,7 +6229,7 @@ def _h3_prompt(scene):
                                  (f"depicting: {narr_focus}" if narr_focus else ""),
                                  cine, fx] + ident if x)
     prompt = f"{lead}, {motion}" if lead else motion
-    return extend_motion_prompt(prompt, scene)
+    return prompt
 
 
 def _h3_fallback_usable(fallback_path, want_sec):
@@ -6272,7 +6290,7 @@ def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False):
     _cfg = _h3_cfg(_q)
     return {"v": 1,
             "still": _visual_fingerprint(scene, still_path=still_path),
-            "prompt": _h3_prompt(scene),
+            "prompt": _h3_prompt_base(scene),
             "tier": _q,
             "provider": str(CONFIG.get("video_provider", "comfyui") or "comfyui"),
             "relay": _relay_stamp(relay),
@@ -8222,6 +8240,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 _new_s = min(_new_s,
                              math.floor((math.ceil(_se0 * 100.0) / 100.0
                                          - CAP_MIN_DUR) * 100.0) / 100.0)
+                # Never pull a start BACKWARD before its original time:
+                # clamp only the push, so tiny scenes keep their onset
+                # (bounded overlap then only from the gap rule itself).
+                _new_s = max(_new_s, cues[k]["s"])
 
             # Shift the END with a pushed start: delaying only the start
             # silently converts the extension phase's 17-CPS achievement
@@ -8265,6 +8287,10 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         log(f"  [WARN] {len(_over)} cue(s) over {CAP_CPS_MAX:.0f} CPS "
             f"(max {max(_over):.0f}) - the narration is longer than its slot; "
             f"shorten the line in the script", 1)
+    _overlaps = sum(1 for a, b in zip(cues, cues[1:]) if b["s"] < a["e"] - 1e-6)
+    if _overlaps:
+        log(f"  [WARN] {_overlaps} overlapping caption pair(s) after timing "
+            f"pass (infeasible scenes clamped to their slots)", 1)
 
     events = []
     for c in cues:
@@ -8288,6 +8314,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         "cues": len(cues),
         "max_cps": round(_max_cps, 1),
         "over_cps_ceiling": len(_over),
+        "overlaps": _overlaps,
         "max_line_chars": max((len(l) for c in cues for l in c["lines"]), default=0),
         "cpl": CAP_CPL,
         "font": CAP_FONT,
@@ -10770,11 +10797,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         if _still_newer:
             log(f"  Scene {scene_num}: still was regenerated after the cached "
                 "clip - regenerating the clip too", 2)
-            for _old in existing_video:
-                try:
-                    _old.unlink()
-                except OSError:
-                    pass
+            # Keep as fallback (like the sidecar/length paths): if regen
+            # fails, a length/decode-checked cached clip beats failing.
+            _h3_fallback = _h3_fallback or _newest(existing_video)
             existing_video = []
         if existing_video:
             _ev = _newest(existing_video)
@@ -10946,6 +10971,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                                 # fallback, exactly like the first attempt.
                                 h3_src = generate_h3_clip(
                                     staged, scene, chapter_num,
+                                    length=math.ceil(
+                                        scene_clip_seconds(scene)
+                                        * int(CONFIG.get("h3_fps", 24))),
                                     seed_offset=(attempt * 977) + (_try * 337),
                                     relay_frame=relay)
                             except Exception as e2:
@@ -10953,6 +10981,31 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
                                     f"failed ({str(e2)[:90]})", 2)
                                 h3_src = None
                             if h3_src is not None:
+                                # Same grade gate as the normal loop: a
+                                # recovered clip must not ship ungraded.
+                                _hg = temp / f"h3repair_{scene_num:02d}"
+                                shutil.rmtree(_hg, ignore_errors=True)
+                                _hg.mkdir(parents=True, exist_ok=True)
+                                _grade_ok = True
+                                try:
+                                    subprocess.run(
+                                        [CONFIG["ffmpeg"], "-y", "-i", str(h3_src),
+                                         "-vf", "fps=1", str(_hg / "g%02d.png")],
+                                        capture_output=True, timeout=120)
+                                    _hframes = sorted(_hg.glob("g*.png"))
+                                    if len(_hframes) >= 2:
+                                        _passed, _why = grade_clip(_hframes)
+                                        if not _passed:
+                                            log(f"  Scene {scene_num}: recovered clip "
+                                                f"failed grade ({'; '.join(_why)}) - retrying", 2)
+                                            _grade_ok = False
+                                except Exception:
+                                    _grade_ok = False
+                                if not _decode_ok(h3_src):
+                                    _grade_ok = False
+                                if not _grade_ok:
+                                    h3_src = None
+                                    continue
                                 log(f"  Scene {scene_num}: recovered on retry "
                                     f"{_try + 1}", 1)
                                 break

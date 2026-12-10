@@ -21,10 +21,32 @@ _PIPELINE = None
 _LOAD_LOCK = threading.Lock()
 
 
+_UNAVAIL_WARNED = False
+
+
 def available() -> bool:
-    """True unless captioning is explicitly skipped."""
+    """True only when captioning is enabled AND its deps exist.
+
+    transformers/torch live in requirements-tts.txt, not the base
+    requirements, so shipped sidecar installs once returned True here
+    and failed per-call inside _load(). Probe instead (warn once)."""
+    global _UNAVAIL_WARNED
     from pipeline import config as _cfg
-    return not _cfg.skip_genai()
+    if _cfg.skip_genai():
+        return False
+    import importlib.util
+    if importlib.util.find_spec("transformers") is None \
+            or importlib.util.find_spec("torch") is None:
+        if not _UNAVAIL_WARNED:
+            _UNAVAIL_WARNED = True
+            try:
+                logger.warning("captioner unavailable: transformers/torch "
+                               "not installed (TTS venv only) - BLIP "
+                               "descriptions disabled")
+            except Exception:
+                pass
+        return False
+    return True
 
 
 def _load():

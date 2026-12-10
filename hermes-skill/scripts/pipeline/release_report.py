@@ -221,6 +221,10 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
     # because nothing read the count). Surface it as a review item:
     # readable captions are a release-quality property, not just a log line.
     caps = assembly_receipt.get("captions") or {}
+    if isinstance(caps.get("overlaps"), int) and caps["overlaps"] > 0:
+        _add("REVIEW", "captions",
+             f"{caps['overlaps']} overlapping caption pair(s) after the "
+             f"timing pass (infeasible scenes clamped to their slots)")
     over_cps = caps.get("over_cps_ceiling")
     if isinstance(over_cps, int) and over_cps > 0:
         _add("REVIEW", "captions",

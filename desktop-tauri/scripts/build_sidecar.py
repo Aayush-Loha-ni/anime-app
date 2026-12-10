@@ -9,7 +9,7 @@ src-tauri/binaries/anime-server-<triple>.exe (+ plain anime-server.exe) so
 Tauri's bundle.externalBin stays satisfied.
 
 Why embedded instead of PyInstaller-frozen: episode_producer imports
-cv2/requests/safetensors lazily at function level (not bundled by the old
+cv2/httpx/safetensors lazily at function level (not bundled by the old
 frozen build -> real renders failed), and the server spawns
 pipeline_server.py / episode_producer.py / launch_llm.py BY PATH via
 sys.executable (slowapi/nicegui missing from the frozen graph). A real
@@ -63,14 +63,11 @@ PBS_URL = ("https://github.com/astral-sh/python-build-standalone/releases/downlo
 # Official release digest (GitHub API asset digest for PBS_ASSET, tag
 # 20261201): the cached/downloaded tarball must match before extraction.
 PBS_SHA256 = "67d952ecde2c1e0b8d1ccc2912944e44399a7b6d67e5d23184d63c8ae6e8f4fa"
-GET_PIP_URL = "https://bootstrap.pypa.io/get-pip.py"
 
-# Extras on top of installer/requirements.txt (that file is NOT edited here):
-# all four are also declared in requirements.txt now (cv2/safetensors were
-# found missing there in the 2026-12 dep audit); repeated here so the
-# producer/pipeline deps stay explicit even if the txt is trimmed.
-# nicegui (pipeline_server studio UI) is already pinned in requirements.txt.
-EXTRA_DEPS = ["opencv-python-headless", "safetensors", "slowapi"]
+
+# No EXTRA_DEPS: every sidecar dep is declared (capped) in
+# installer/requirements.txt, which is the single install source below.
+# (An uncapped duplicate list here silently defeated those caps.)
 
 VERIFY_PORT = 18099
 
@@ -136,16 +133,14 @@ def install_deps(python_exe, py_dir, requirements):
         pip_ok = subprocess.run([str(python_exe), "-m", "pip", "--version"],
                                 capture_output=True).returncode == 0
     if not pip_ok:
-        print("ensurepip unavailable; bootstrapping with get-pip.py")
-        get_pip = py_dir.parent / "cache" / "get-pip.py"
-        download(GET_PIP_URL, get_pip)
-        run([str(python_exe), str(get_pip)])
-        pip_ok = subprocess.run([str(python_exe), "-m", "pip", "--version"],
-                                capture_output=True).returncode == 0
+        # No unverified bootstrap download: get-pip.py was fetched
+        # unpinned (size-only cache check). ensurepip is part of every
+        # CPython 3.12 build we support; if it's missing, fail loud.
+        raise SystemExit("pip unavailable and ensurepip missing in embedded "
+                         "interpreter -- cannot bootstrap unverified get-pip.py")
     if pip_ok:
         rc = run([str(python_exe), "-m", "pip", "install", "--upgrade",
-                  "--no-warn-script-location", "-r", str(requirements),
-                  *EXTRA_DEPS], check=False)
+                  "--no-warn-script-location", "-r", str(requirements)], check=False)
         if rc == 0:
             return
         print(f"pip install failed ({rc}); falling back to uv if present")
@@ -154,7 +149,7 @@ def install_deps(python_exe, py_dir, requirements):
         raise SystemExit("pip failed/unavailable and uv not on PATH")
     run([uv, "pip", "install", "--python", str(python_exe),
          "--target", str(py_dir / "Lib" / "site-packages"),
-         "-r", str(requirements), *EXTRA_DEPS])
+         "-r", str(requirements)])
 
 
 def copy_sources(app_src, app_dst):
@@ -168,8 +163,6 @@ def copy_sources(app_src, app_dst):
             p = rel / n
             if n in ("__pycache__", ".pytest_cache", "logs", "kits"):
                 out.append(n)
-            elif n == "desktop_server.py" and rel == Path("."):
-                out.append(n)  # superseded PyInstaller entry; real python runs server:app
             elif n.startswith("jobs.db"):
                 out.append(n)
             elif n.startswith("test_") and n.endswith(".py"):

@@ -252,9 +252,6 @@ def _token_enabled_in_config(root):
         return False
 
 
-PLATFORMS = ("youtube", "landscape", "tiktok", "vertical", "reels", "shorts")
-
-
 def _platform_file_suffix(platform):
     """Producer naming: assembly writes chNNN_{platform}.mp4 using CONFIG's
     platform verbatim, and the vertical aliases (vertical/reels/shorts) are
@@ -524,7 +521,7 @@ class JobStore:
         return (uuid.uuid4().hex[:12], novel, int(chapter), quality,
                 1 if quality_applied else 0, "queued", None, None, None,
                 None, None, None, "", now, now, None, None,
-                str(platform or "youtube").lower(), str(kind or "render"),
+                _platform_file_suffix(platform), str(kind or "render"),
                 overrides)
 
     # Explicit column lists, never positional VALUES: migration appends
@@ -555,7 +552,7 @@ class JobStore:
         its chapter reported -- instead of queueing a second hours-long
         render of the same episode (double-clicks, overlapping batches,
         client retries). Returns (jobs in input order, deduped chapters)."""
-        jobs, deduped = [], []
+        jobs, deduped, rows = [], [], []
         with self._lock, self._conn() as c:
             for item in items:
                 novel, chapter, quality = item[0], item[1], item[2]
@@ -565,6 +562,7 @@ class JobStore:
                 row = self._job_row(novel, chapter, quality,
                                     platform=platform, kind=kind,
                                     overrides=overrides)
+                rows.append(row)
                 cur = c.execute(self._INSERT_IF_ABSENT,
                                 (*row, novel, int(chapter), row[17], row[18]))
                 if cur.rowcount == 1:
@@ -580,10 +578,7 @@ class JobStore:
                         "AND status IN ('queued','running') "
                         "ORDER BY created_at, rowid LIMIT 1",
                         (items[i][0], int(items[i][1]),
-                         str(items[i][3] if len(items[i]) > 3 else
-                             "youtube").lower(),
-                         str(items[i][4] if len(items[i]) > 4 else
-                             "render"))).fetchone()["id"]
+                         rows[i][17], rows[i][18])).fetchone()["id"]
         return [self.get(j) for j in jobs], deduped
 
     def find_active(self, novel, chapter):

@@ -114,7 +114,9 @@ python -m unittest discover -s . -p "test_*.py"     # app tests
   local state (the app tolerates their absence — create a novel in the UI, or
   drop chapter `.txt` files into `chapters/`).
 - The repo-root `hermes-skill/` tree is the single source of truth for the pipeline
-  (it carries the test suites and the live `config.json`); there is no checked-in
+  (it carries the test suites; the live `config.json` is machine-local and
+  untracked — the tracked seed is `config.example.json`, which builds and the
+  loader fall back to); there is no checked-in
   copy inside `anime_app/` — builds stage one into their staging tree with
   `python hermes-skill/stage_pipeline.py <dest>` (the installer and sidecar
   builds do this automatically; depth lines for the staged location are applied
@@ -122,10 +124,10 @@ python -m unittest discover -s . -p "test_*.py"     # app tests
 - Pipeline internals: `hermes-skill/SKILL.md`.
 - Releases: tag `vX.Y.Z` → GitHub Actions runs the test suites, builds
   `AnimeApp-Setup.exe` + `AnimeApp-Portable.zip` + checksums, and publishes them.
-  Bump all four version stamps to match: `APP_VERSION` in `anime_app/server.py`,
+  Bump all five version stamps to match: `APP_VERSION` in `anime_app/server.py`,
   `desktop-tauri/src-tauri/tauri.conf.json`, `desktop-tauri/src-tauri/Cargo.toml`,
-  and the sidebar footer in `anime_app/static/index.html` (CI verifies the first,
-  second, and fourth).
+  the sidebar footer in `anime_app/static/index.html`, and `installer/AnimeApp.iss`
+  (CI verifies all five; keep `desktop-tauri/Cargo.lock` in sync too).
 
 ## License
 

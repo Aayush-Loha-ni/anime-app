@@ -102,14 +102,15 @@ verified zombie llama-servers. Disable with `ANIME_APP_SUPERVISOR=0`.
 (and `AnimeApp-Setup.exe` where Inno Setup is installed). The package is
 code-only — models are detected and connected on first run via the page's
 **Connect models** panel (`/api/setup/status`, `/api/setup/apply`,
-`/api/services/start`); see `installer/README-INSTALL.md`. Extract →
-`install.bat` → `run_app.bat` → Detect → Apply → Start services.
+`/api/services/start`); see `installer/README-INSTALL.md`. Portable zip:
+extract → `AnimeCreator.exe` (Desktop shell) or `install.bat` →
+`run_app.bat` → Detect → Apply → Start services.
 
 ## Tests
 
 ```bash
 cd anime_app
-python -m unittest test_anime_app -v
+python -m unittest discover -s . -p "test_*.py" -v
 ```
 
 Uses a fake producer (same progress/output contracts) — no GPU or services

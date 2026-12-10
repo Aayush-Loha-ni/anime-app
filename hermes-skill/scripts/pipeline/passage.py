@@ -81,7 +81,10 @@ def whisper_boundaries(wav_path, n_parts, model=None, device="cuda:0"):
     temperature=0 makes this deterministic, so the same passage always splits the
     same way and the cache stays meaningful.
     """
-    import whisper
+    try:
+        import whisper
+    except ImportError:
+        return None  # no whisper (non-TTS installs): caller falls back to energy cuts
     m = model if model is not None else whisper.load_model("small.en", device=device)
     res = m.transcribe(str(wav_path), language="en", temperature=0.0,
                        condition_on_previous_text=False)

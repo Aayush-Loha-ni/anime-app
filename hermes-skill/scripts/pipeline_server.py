@@ -77,6 +77,56 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 # Must come after the exception handler, per slowapi's documented setup.
 app.add_middleware(SlowAPIMiddleware)
 
+
+class _LocalOnlyMiddleware:
+    """Mirror of anime_app/server.py's guard (keep the two in step):
+    mutating requests must be same-site/local — Host and any Origin
+    hostname loopback only. Without it, any web page the user visits
+    during a render can simple-request POST settings/approve/start."""
+
+    _ALLOWED = {"127.0.0.1", "localhost", "testserver", "::1", "tauri.localhost"}
+
+    @staticmethod
+    def _bare(host):
+        host = (host or "").strip().lower()
+        if host.startswith("["):
+            return host[1:host.find("]")] if "]" in host else host
+        return host.split(":")[0]
+
+    @classmethod
+    def _allowed(cls, hostname):
+        h = cls._bare(hostname).rstrip(".")
+        return h in cls._ALLOWED or h == "127.1" or h.endswith(".localhost")
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("method") in (
+                "POST", "PUT", "PATCH", "DELETE"):
+            from urllib.parse import urlparse as _urlparse
+            headers = {}
+            for k, v in scope.get("headers", []):
+                headers[k.decode("latin-1").lower()] = v.decode("latin-1")
+            detail = None
+            if not self._allowed(headers.get("host")):
+                detail = "Host header not allowed (local app only)"
+            elif headers.get("origin") and not self._allowed(
+                    _urlparse(headers["origin"]).hostname or ""):
+                detail = "Origin not allowed (local app only)"
+            if detail:
+                body = json.dumps({"detail": detail}).encode()
+                await send({"type": "http.response.start", "status": 403,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length",
+                                         str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_LocalOnlyMiddleware)
+
 # Load YAML config (cascading: config.yaml → local.yaml → dev.yaml)
 YAML_CFG = yaml_config.load_config()
 # No global AssetLibrary: the library is per-novel now (each novel has its own

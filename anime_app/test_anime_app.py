@@ -1349,6 +1349,7 @@ class HardeningTests(AnimeAppCase):
         # an incomplete one rebuilds instead (see missing-cover test).
         (self.novel / "scenes" / "ch001.json").write_text("[]", encoding="utf-8")
         with mock.patch.object(clients, "llm_publish_copy", return_value=None), \
+             mock.patch.object(server_mod.shutil, "which", return_value="ffmpeg"), \
              mock.patch.object(server_mod.subprocess, "run",
                                side_effect=self._ffmpeg_ok), \
              self.make_client() as client:
@@ -1381,6 +1382,8 @@ class HardeningTests(AnimeAppCase):
                 {"title": "First Title", "description": "d1", "hashtags": ["a"]},
                 {"title": "Second Title", "description": "d2", "hashtags": ["b"]}])
             with mock.patch.object(clients, "llm_publish_copy", llm), \
+                 mock.patch.object(server_mod.shutil, "which",
+                                   return_value="ffmpeg"), \
                  mock.patch.object(
                      server_mod.subprocess, "run",
                      side_effect=subprocess.TimeoutExpired("ffmpeg", 120)):
@@ -1392,6 +1395,8 @@ class HardeningTests(AnimeAppCase):
             # ffmpeg is back; no input changed, but the cached kit's
             # "missing:" makes it stale -> rebuild picks up the cover.
             with mock.patch.object(clients, "llm_publish_copy", llm), \
+                 mock.patch.object(server_mod.shutil, "which",
+                                   return_value="ffmpeg"), \
                  mock.patch.object(server_mod.subprocess, "run",
                                    side_effect=self._ffmpeg_ok):
                 dest = server_mod.build_kit(
