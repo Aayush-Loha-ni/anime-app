@@ -2232,6 +2232,29 @@ class GradeFailureSafetyTests(unittest.TestCase):
         self.assertTrue(any("Loudness range 17.3" in i["message"] for i in audio),
                         [i["message"] for i in r["issues"]])
 
+    def test_release_report_surfaces_caption_cps_breaches(self):
+        # ch11 shipped PASS with 10 cues over the 20 CPS ceiling because
+        # the receipt count was never read here. It must surface now.
+        from pipeline.release_report import create_release_report
+        receipt = {
+            "promoted": True,
+            "streams": {"fps": 24.0, "width": 1920, "height": 1080, "channels": 2},
+            "scenes": [{"clip": "a.mp4"}],
+            "captions": {"cues": 69, "max_cps": 50.0, "over_cps_ceiling": 10},
+        }
+        r = create_release_report(1, [{"clip": "a.mp4"}], receipt,
+                                  expect_fps=24.0, expect_dims=(1920, 1080))
+        caps = [i for i in r["issues"] if i["category"] == "captions"]
+        self.assertEqual(len(caps), 1, r["issues"])
+        self.assertEqual(caps[0]["severity"], "REVIEW")
+        self.assertIn("10 caption cue(s) over", caps[0]["message"])
+        self.assertEqual(r["verdict"], "NEEDS_REVIEW")
+        # Clean captions stay quiet.
+        receipt["captions"] = {"cues": 40, "max_cps": 17.0, "over_cps_ceiling": 0}
+        r2 = create_release_report(1, [{"clip": "a.mp4"}], receipt,
+                                   expect_fps=24.0, expect_dims=(1920, 1080))
+        self.assertNotIn("captions", {i["category"] for i in r2["issues"]})
+
 
 class VoicePreflightRobustnessTests(unittest.TestCase):
     """Two real bugs found only by running preflight against live services:

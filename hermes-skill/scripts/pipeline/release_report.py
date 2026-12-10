@@ -216,6 +216,18 @@ def create_release_report(chapter_num, scenes, assembly_receipt,
              "Continuity relay enabled but never applied - no adjacent pair of "
              "generated clips, or the previous clip had no readable last frame")
 
+    # Caption reading speed: the receipt now counts breaches AFTER the
+    # timing pass (ch11: 10 cues over 20 CPS shipped under a clean PASS
+    # because nothing read the count). Surface it as a review item:
+    # readable captions are a release-quality property, not just a log line.
+    caps = assembly_receipt.get("captions") or {}
+    over_cps = caps.get("over_cps_ceiling")
+    if isinstance(over_cps, int) and over_cps > 0:
+        _add("REVIEW", "captions",
+             f"{over_cps} caption cue(s) over the 20 CPS reading ceiling "
+             f"(max {caps.get('max_cps')} CPS) - hard to read; shorten the "
+             f"script lines or slow the voice")
+
     dupes = assembly_receipt.get("duplicate_stills") or []
     if dupes:
         _add("REVIEW", "stills",
