@@ -175,8 +175,10 @@ class TestCueEnforcement(unittest.TestCase):
         # A scene spoken at exactly the CPS target splits into pieces at
         # ~target CPS; the forward gap pass must not squeeze the later
         # pieces over the ceiling (ends shift with pushed starts).
-        # Short clauses: gap pushes accumulate across many pieces, so
-        # squeeze-without-shift (pre-fix) takes the last piece to ~2x CPS.
+        # (_cap_split packs these clauses into 2 pieces; the squeeze
+        # regression this pins is the pre-end-shift pass, which took the
+        # second piece to ~19 CPS. The scene-end clamp itself is pinned
+        # by test_cues_never_cross_their_scene_slot_end below.)
         text = ("The mill burned. Nobody came. He stood alone. "
                 "The beams fell. Smoke rose slowly. Dawn approached.")
         dur = len(text) / ep.CAP_CPS_TARGET
@@ -253,12 +255,12 @@ class TestCueEnforcement(unittest.TestCase):
     # leave a bounded overlap INSIDE that scene (reported via the CPS
     # count) instead of exporting unbounded drift past the slot. Pairs
     # wholly inside scene 3 are exempt from the gap/overlap invariants.
-    def _in_infeasible_scene(self, s):
-        return 7.33 - 1e-6 <= s < 10.96
+    def _pair_in_infeasible_scene(self, s1, s2):
+        return (7.33 - 1e-6 <= s1 < 10.96) and (7.33 - 1e-6 <= s2 < 10.96)
 
     def test_cues_do_not_overlap(self):
         for (s1, e1, _a, t1), (s2, _e2, _b, t2) in zip(self.cues, self.cues[1:]):
-            if self._in_infeasible_scene(s2):
+            if self._pair_in_infeasible_scene(s1, s2):
                 continue
             self.assertGreaterEqual(s2, e1 - 1e-6,
                                     "%r overlaps %r" % (t1, t2))
@@ -266,7 +268,7 @@ class TestCueEnforcement(unittest.TestCase):
     def test_gaps_are_at_least_two_frames(self):
         fps = int(ep.CONFIG.get("fps", 24))
         for (s1, e1, _a, _t1), (s2, _e2, _b, _t2) in zip(self.cues, self.cues[1:]):
-            if self._in_infeasible_scene(s2):
+            if self._pair_in_infeasible_scene(s1, s2):
                 continue
             gap = (s2 - e1) * fps
             self.assertGreaterEqual(gap + 1e-6, ep.CAP_GAP_FRAMES,

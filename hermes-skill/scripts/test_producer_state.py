@@ -1408,6 +1408,9 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
             self.assertTrue(ep._character_identity_ready("dunn"))
             self.assertTrue(ep._character_identity_ready("Dunn Smith"))
             self.assertFalse(ep._character_identity_ready("nobody"))
+            self.assertEqual(ep._canonical_char_key(" Dunn "), "dunn_smith")
+            self.assertEqual(ep.sheet_seed("dunn"),
+                             ep.sheet_seed("dunn_smith"))
 
     def test_build_character_page_alias_canonical_and_index(self):
         # Regression: the alias lookup must not break the index block

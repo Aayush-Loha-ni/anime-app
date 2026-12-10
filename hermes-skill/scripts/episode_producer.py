@@ -2299,7 +2299,7 @@ def _canonical_char_key(char_key):
     """Alias -> canonical bible key (identity), for file naming/seeds so
     an alias ("dunn") and its canonical entry ("dunn_smith") never fork
     into two pages/sheets/datasets."""
-    key = str(char_key or "").lower().replace(" ", "_")
+    key = str(char_key or "").strip().lower().replace(" ", "_")
     return _bible_alias_map().get(key, key)
 
 
@@ -3352,7 +3352,7 @@ def free_comfyui_vram():
     _best_txt = f"{best} MiB" if best is not None else "an unknown amount"
     log(f"  [WARN] {_best_txt} still in use board-wide after 3 free attempts "
         f"(incl. other residents e.g. TTS; ComfyUI itself: "
-        f"{_comfy_only if _comfy_only is not None else 'unknown'} MiB)")
+        f"{f'{_comfy_only} MiB' if _comfy_only is not None else 'unknown'})")
     return False
 
 
@@ -3447,14 +3447,15 @@ def _h3_vram_gate():
             " - no restart needed", 1)
         return
     shown = freed if freed is not None else resident
-    log(f"  [MEM] {shown} MiB still held by ComfyUI after /free - restarting"
+    log(f"  [MEM] {shown} MiB still resident after /free (ComfyUI process "
+        "figure when measurable, else board total) - restarting"
         " for a clean allocator", 1)
     # Fail loudly. The measurement says H3 will not fit, and proceeding
     # walks straight into comfy-aimdo, which aborts the process and
     # downgrades every remaining scene. That is the 14/25 still-pan run.
     if not restart_comfyui(why="clip phase VRAM"):
         raise RuntimeError(
-            f"clip phase cannot fit H3: {shown} MiB held by ComfyUI "
+            f"clip phase cannot fit H3: {shown} MiB still resident "
             f"after TTS evict, a /free, and a failed ComfyUI restart "
             f"(need <= {_H3_HEADROOM_MIN_MIB} MiB)")
 
@@ -4760,7 +4761,10 @@ def _sheet_identity_phrase(scene):
         cast = scene.get("characters") or []
         if len(cast) == 1:
             key = str(cast[0]).strip().lower().replace(" ", "_")
-    if not key or _qwen_lora_installed(key):
+    if not key:
+        return ""
+    key = _canonical_char_key(key)
+    if _qwen_lora_installed(key):
         return ""
     txt = _asset("characters") / "sheets" / f"{key}_identity.txt"
     try:
@@ -5754,8 +5758,9 @@ def train_character_lora(char_key):
     the folder listing (which lora_name is validated against) includes it for
     phase 3.
     """
+    char_key = _canonical_char_key(char_key)
     cfg = CONFIG.get("lora_training") or {}
-    bible = (CHAR_BIBLE.get("characters", {}) or {}).get(char_key) or {}
+    bible = _bible_entry(char_key) or {}
     tags = str(bible.get("danbooru_tags", "") or "").strip()
     name = f"{char_key}_qwen21_v1"
     # Training images are STAGED, not generated: drop captioned PNGs into
@@ -5837,7 +5842,7 @@ def ensure_cast_loras(char_keys):
     for key in char_keys or []:
         if should_stop():
             return
-        key = (key or "").lower().replace(" ", "_")
+        key = _canonical_char_key(key)
         if not key or _lora_installed(key):
             continue
         staged = list((_asset("dataset") / f"{key}_lora").glob("*.png"))
@@ -8234,6 +8239,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         # Never export drift past the scene's own slot: ends clamp to the
         # slot end (starts were already clamped above, so the min-duration
         # restore can never spill past it either — no cumulative drift).
+        # Exceptions, both bounded by CAP_MIN_DUR: a scene shorter than
+        # CAP_MIN_DUR itself (its first cue keeps minimum duration and
+        # spills), and long feasible scenes where gap accumulation is
+        # absorbed by the clamp, leaving cues between target and ceiling
+        # CPS (reported only above the ceiling — by design).
         _scene_e = cues[k].get("_scene_e")
         if _scene_e is not None:
             cues[k]["e"] = min(cues[k]["e"],
@@ -10114,11 +10124,13 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
     # describe. An incidental unnamed character then renders from its tags
     # alone, which is an identity-drift risk stated plainly rather than a crash.
     _need_id, _no_bible = [], []
+    _seen_canon = set()
     for c in list(_cast) + list(_new_cast or []):
-        _key = c.lower().replace(" ", "_")
-        if _key in _need_id or _key in _no_bible:
+        _canon = _canonical_char_key(c)
+        if not _canon or _canon in _seen_canon:
             continue
-        (_need_id if _bible_entry(_key) is not None else _no_bible).append(c)
+        _seen_canon.add(_canon)
+        (_need_id if _bible_entry(_canon) is not None else _no_bible).append(c)
     if _no_bible:
         log(f"  [WARN] {len(_no_bible)} character(s) not in the bible: "
             f"{', '.join(_no_bible)} - no prompt tags, identity may drift "
