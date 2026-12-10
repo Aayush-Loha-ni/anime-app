@@ -98,10 +98,10 @@ _IMAGE_METRICS_WARNED = False
 def _image_metrics(img_path):
     """Brightness / contrast / sharpness of a reference image (0..100-ish).
 
-    On ANY failure return neutral 50s (the same defaults _num uses for
-    missing history) and warn once: zeros poison the episode score and
-    feed the auto-tuner phantom inputs (ch9 logged image 9.1 while the
-    VLM passed every clip)."""
+    On ANY failure return neutral anchors matched to the recalibrated
+    score scale (a failure must not outscore a typical real still) and
+    warn once: zeros poison the episode score and feed the auto-tuner
+    phantom inputs (ch9 logged image 9.1 while the VLM passed every clip)."""
     global _IMAGE_METRICS_WARNED
     try:
         from PIL import Image, ImageFilter, ImageStat
@@ -119,10 +119,10 @@ def _image_metrics(img_path):
             _IMAGE_METRICS_WARNED = True
             try:
                 _log(f"  [WARN] image metrics failed ({type(e).__name__}: {e}); "
-                     "using neutral 50s", 1)
+                     "using neutral anchors", 1)
             except Exception:
                 pass
-        return {"brightness": 50.0, "contrast": 50.0, "sharpness": 50.0}
+        return {"brightness": 25.0, "contrast": 22.0, "sharpness": 18.0}
 
 
 _AUDIO_METRICS_WARNED = False
@@ -261,11 +261,11 @@ def rate_episode(chapter_num, scenes, scene_clips, dialogue_audios, novel=None):
             # the old scales floored every real episode at ~33 while the
             # VLM graded the same stills A. Targets now anchor on the
             # observed distribution (98-episode medians: bright ~15,
-            # sharp ~34); a true black/flat frame still scores near 0
-            # via contrast/sharpness. Score comparability breaks here.
+            # sharp ~34); a true black/flat frame still scores far lower
+            # (contrast/sharpness 0). Score comparability breaks here.
             b_ok = 100 - min(100, abs(im["brightness"] - 25) * 1.5)
-            c_ok = min(100, im["contrast"] * 2.2)
-            s_ok = min(100, im["sharpness"] * 2.0)
+            c_ok = min(100, im["contrast"] * 1.8)
+            s_ok = min(100, im["sharpness"] * 1.6)
             img_score = round(0.32 * b_ok + 0.27 * c_ok + 0.31 * s_ok + 0.10 * align, 1)
         else:
             img_score = 0.0

@@ -121,6 +121,7 @@ class RatingNeutralTests(unittest.TestCase):
             with patch.object(ep, "CONFIG", self._cfg(td, imgdir)), \
                  patch.object(ep, "ROOT", Path(td)), \
                  patch.object(ep, "log", lambda m, i=0: None), \
+                 patch.object(ep, "vlm_available", return_value=False), \
                  patch.object(qe, "_ep_get", return_value=ep):
                 entry = qe.rate_episode(900, scenes, [None, None], [None, None])
             s1, s2 = entry["scenes"]

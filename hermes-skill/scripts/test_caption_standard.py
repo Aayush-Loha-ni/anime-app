@@ -194,8 +194,24 @@ class TestCueEnforcement(unittest.TestCase):
             "scene should split into pieces")
         for s, e, _st, tx in cues:
             cps = len(tx) / max(0.01, e - s)
-            self.assertLessEqual(cps, ep.CAP_CPS_MAX + 0.5,
+            # At exactly-feasible speech rate, end-shifting must PRESERVE
+            # the target CPS (not merely stay under the 20 ceiling).
+            self.assertLessEqual(cps, ep.CAP_CPS_TARGET + 0.5,
                                  "%r ran %.1f CPS in a feasible scene" % (tx, cps))
+            if s < dur:
+                self.assertLessEqual(e, dur + 0.11,
+                                     "cue %r spilled past its scene slot" % (tx,))
+
+    def test_cues_never_cross_their_scene_slot_end(self):
+        # The infeasible scene 3 must not export its debt: no cue ends
+        # past its own scene's slot end by more than the minimum-duration
+        # spill allowance (a pushed start within CAP_MIN_DUR of the slot
+        # end keeps its minimum, spilling < CAP_MIN_DUR, contained).
+        bounds = [(0.0, 3.58), (3.58, 7.33), (7.33, 10.96), (10.96, 13.46)]
+        for s, e, _st, tx in self.cues:
+            slot_end = next(hi for lo, hi in bounds if lo - 1e-6 <= s < hi)
+            self.assertLessEqual(e, slot_end + ep.CAP_MIN_DUR + 0.11,
+                                 "%r ends %.2fs past its scene slot" % (tx, e - slot_end))
 
     def test_over_speed_cue_is_reported_not_hidden(self):
         """The scene that cannot meet the ceiling must log a WARN.

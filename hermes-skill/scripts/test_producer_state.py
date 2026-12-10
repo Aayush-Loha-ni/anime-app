@@ -1401,6 +1401,14 @@ class ScenesCacheMetaAndDirectorWarnTests(unittest.TestCase):
         self.assertFalse(ep._carry_director_approval(
             {}, {"owner_approved": True}))
 
+    def test_character_identity_ready_follows_aliases(self):
+        bible = {"characters": {"dunn_smith": {
+            "danbooru_tags": "1man, tired", "aliases": ["dunn"]}}}
+        with patch.object(ep, "CHAR_BIBLE", bible):
+            self.assertTrue(ep._character_identity_ready("dunn"))
+            self.assertTrue(ep._character_identity_ready("Dunn Smith"))
+            self.assertFalse(ep._character_identity_ready("nobody"))
+
     def test_director_warnings_log_but_never_raise(self):
         bible = {"characters": {"edvyn_crael": {"danbooru_tags": "1boy"}}}
         scenes = [{"characters": ["Maret Ovrik"],

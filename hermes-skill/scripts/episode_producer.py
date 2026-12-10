@@ -3339,8 +3339,9 @@ def free_comfyui_vram():
         if used <= 2048:
             log(f"  VRAM freed ({used} MiB in use across the board)")
             return True
-    _comfy_only = _measured_resident_mib()
-    log(f"  [WARN] {best} MiB still in use board-wide after 3 free attempts "
+    _comfy_only = _comfy_vram_mib()
+    _best_txt = f"{best} MiB" if best is not None else "an unknown amount"
+    log(f"  [WARN] {_best_txt} still in use board-wide after 3 free attempts "
         f"(incl. other residents e.g. TTS; ComfyUI itself: "
         f"{_comfy_only if _comfy_only is not None else 'unknown'} MiB)")
     return False
@@ -5432,7 +5433,7 @@ def generate_character_sheet(char_key):
     out = sheets_dir / f"{char_key}_sheet.png"
     if out.exists():
         return out
-    char_data = (CHAR_BIBLE.get("characters", {}) or {}).get(char_key, {})
+    char_data = _bible_entry(char_key) or {}
     # ponytail: BOTH tag sets (prompt_tags alone drops age/body words the
     # model needs; danbooru alone drops costume detail). Never say
     # "reference/model sheet" — the image model renders collages instead.
@@ -5633,7 +5634,7 @@ def _character_identity_ready(char_key):
     key = (char_key or "").lower().replace(" ", "_")
     if not key:
         return False
-    entry = (CHAR_BIBLE.get("characters", {}) or {}).get(key) or {}
+    entry = _bible_entry(key) or {}
     return bool(str(entry.get("danbooru_tags") or "").strip()
                 or str(entry.get("prompt_tags") or "").strip())
 
@@ -5849,8 +5850,7 @@ def ensure_cast_loras(char_keys):
 def build_character_page(char_key):
     """Single dossier page: bio + prompt tags + voice."""
     import html as _h
-    chars = (CHAR_BIBLE.get("characters", {}) or {})
-    data = chars.get(char_key, {})
+    data = _bible_entry(char_key) or {}
     if not data:
         return None
     pages = _asset("characters") / "pages"
@@ -8150,7 +8150,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     e0 = win_start + window * (_done + share)
                     cues.append({"s": s0, "e": e0,
                                  "lines": _cap_wrap(tx.split()),
-                                 "style": _style})
+                                 "style": _style,
+                                 "_scene_e": current_time + scene_dur})
                     _done += share
         current_time += scene_dur + bridge_len
 
@@ -8198,12 +8199,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             # the post-pass ceiling count below reports any residue.
             _delta = _new_s - cues[k]["s"]
             if _delta > 0:
-                cues[k]["e"] = math.ceil((cues[k]["e"] + _delta) * 100.0) / 100.0
+                cues[k]["e"] = round((cues[k]["e"] + _delta) * 100.0) / 100.0
             cues[k]["s"] = _new_s
         if cues[k]["e"] < cues[k]["s"] + CAP_MIN_DUR:
             cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
         if cues[k]["e"] - cues[k]["s"] > CAP_MAX_DUR:
             cues[k]["e"] = cues[k]["s"] + CAP_MAX_DUR
+        # Never export drift past the scene's own slot: an infeasible
+        # scene's debt is reported by the post-pass count below, not
+        # silently charged to every following cue's sync.
+        _scene_e = cues[k].get("_scene_e")
+        if _scene_e is not None:
+            cues[k]["e"] = min(cues[k]["e"],
+                               math.ceil(_scene_e * 100.0) / 100.0)
+            # Min duration wins over the scene clamp when a pushed start
+            # lands within CAP_MIN_DUR of the slot end: bounded spill
+            # (< CAP_MIN_DUR past the slot), contained per scene by the
+            # next scene's own clamp — never cumulative drift.
+            if cues[k]["e"] < cues[k]["s"] + CAP_MIN_DUR:
+                cues[k]["e"] = math.ceil((cues[k]["s"] + CAP_MIN_DUR) * 100.0) / 100.0
     # Count ceiling breaches AFTER the forward pass (the pass above can
     # both create and cure them; counting before it reported 0 while the
     # shipped file ran 29.2 CPS). A narration longer than its slot allows
