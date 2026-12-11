@@ -208,6 +208,8 @@
   #cancel:hover, #cancel-all:hover, #cancel-current:hover { background:rgba(230,106,92,.10); }
   a.dlbtn { display:block; text-align:center; text-decoration:none; }
   .row { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; } .row > * { flex:1; }
+  .autoshutdown-row > * { flex:none; }
+  #job-clock:empty, #job-phases:empty, #job-detail:empty, #job-error:empty { display:none; }
   .barrow { display:flex; gap:var(--sp-2); align-items:center; margin:var(--sp-2) 0; }
   .barrow .bar { flex:1; }
   .bar { height:8px; border:1px solid var(--line); border-radius:999px; overflow:hidden; background:var(--inset); }
@@ -476,7 +478,7 @@
       <div id="job-detail" class="dim"></div>
       <p id="job-error" class="err"></p>
       <div style="text-align:right"><button type="button" id="log-toggle" class="small btn-ghost" aria-expanded="true">Log ▾</button></div>
-      <div class="row" style="align-items:center;margin-top:8px">
+      <div class="row autoshutdown-row" style="align-items:center;margin-top:8px">
         <input type="checkbox" id="autoshutdown-enabled" class="autoshutdown-enabled" aria-label="Shut down after N completed renders">
         <label for="autoshutdown-enabled" style="margin:0">Shut down after</label>
         <input id="autoshutdown-after" class="autoshutdown-after" type="number" min="1" max="99" value="1" style="width:64px;flex:none" aria-label="Completed renders before shutdown">
@@ -537,7 +539,7 @@
         <button id="studio-check" class="small btn-ghost">Check readiness</button>
       </div>
       <p id="studio-ready-mini" class="dim" style="margin-top:8px">Readiness: not checked yet for this selection.</p>
-      <div class="row" style="align-items:center;margin-top:8px">
+      <div class="row autoshutdown-row" style="align-items:center;margin-top:8px">
         <input type="checkbox" id="autoshutdown-enabled-studio" class="autoshutdown-enabled" aria-label="Shut down after N completed renders">
         <label for="autoshutdown-enabled-studio" style="margin:0">Shut down after</label>
         <input id="autoshutdown-after-studio" class="autoshutdown-after" type="number" min="1" max="99" value="1" style="width:64px;flex:none" aria-label="Completed renders before shutdown">
