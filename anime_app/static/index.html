@@ -360,7 +360,7 @@
       <div class="svc" id="svc-tts"><span class="sdot"></span><span class="sname">TTS :5003</span></div>
       <div class="svc" id="svc-ffmpeg"><span class="sdot"></span><span class="sname">ffmpeg</span></div>
     </div>
-    <div class="side-foot">Local pipeline · v2.6.0 <a id="update-note" href="#" target="_blank" rel="noopener" style="display:none;color:var(--acc2);text-decoration:none"></a></div>
+    <div class="side-foot">Local pipeline · <span id="app-version" title="Check for updates" style="cursor:pointer">v2.6.1</span> <a id="update-note" href="#" target="_blank" rel="noopener" style="display:none;color:var(--acc2);text-decoration:none"></a> <button type="button" id="update-install" class="small" style="display:none">Install update &amp; restart</button></div>
   </aside>
   <div class="mainwrap">
     <div class="topbar">
@@ -2948,7 +2948,7 @@ async function loadMusicTracks(preselect) {
     if (sel && !sel.options.length) sel.innerHTML = '<option value="">(music unavailable — dashboard down?)</option>';
   }
 }
-async function checkForUpdate() {
+async function checkForUpdate(manual) {
   try {
     const r = await fetch("/api/update/check");
     if (!r.ok) return;
@@ -2957,9 +2957,29 @@ async function checkForUpdate() {
       const a = $("update-note");
       a.href = d.release_url || "#";
       a.style.display = "inline";
-      a.textContent = " · update v" + d.latest + " ↗";
+      a.textContent = "· update v" + d.latest + " available";
+      if (d.installable) $("update-install").style.display = "";
+      if (manual) toast("Update v" + d.latest + " is available (see sidebar).", "ok");
+    } else if (manual) {
+      toast(d.latest ? ("You're up to date (v" + d.current + ").")
+                     : ("Update check unavailable: " + (d.reason || "GitHub unreachable.")), "err");
     }
-  } catch (e) {}
+  } catch (e) { if (manual) toast("Update check failed: " + e.message, "err"); }
+}
+async function installUpdate() {
+  const btn = $("update-install");
+  if (!confirm("Download the update and restart the app into it? The app will close and reopen.")) return;
+  btn.disabled = true; btn.textContent = "Downloading update…";
+  try {
+    const r = await fetch("/api/update/install", { method: "POST" });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    btn.textContent = "Restarting…";
+    toast("Update v" + d.version + " downloading — the app will close and reopen.", "ok");
+  } catch (e) {
+    btn.disabled = false; btn.textContent = "Install update & restart";
+    toast("Update failed: " + e.message, "err");
+  }
 }
 
 async function loadDownloads() {
@@ -3048,6 +3068,8 @@ document.addEventListener("visibilitychange", () => {
   refreshSettings();
   loadDownloads();
   checkForUpdate();
+  $("app-version").addEventListener("click", () => checkForUpdate(true));
+  $("update-install").addEventListener("click", installUpdate);
   const jobs = await refreshJobs();
   setInterval(() => { if (document.hidden) return; refreshJobs(); refreshOutputs(); }, 15000);
   attachActiveJob(jobs);  // resume showing a render already in progress

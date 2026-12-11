@@ -285,6 +285,95 @@ class Wave2Tests(AnimeAppCase):
             self.assertFalse(r.json()["update_available"])
             self.assertEqual(r.json()["current"], server_mod.APP_VERSION)
 
+    def test_update_check_with_release_assets(self):
+        release = {
+            "tag_name": "v9.9.9", "html_url": "https://example.test/r",
+            "assets": [
+                {"name": "AnimeApp-Setup.exe",
+                 "browser_download_url": "https://example.test/s.exe",
+                 "size": 12345},
+                {"name": "SHA256SUMS.txt",
+                 "browser_download_url": "https://example.test/sums"},
+                {"name": "AnimeApp-Portable.zip",
+                 "browser_download_url": "https://example.test/p.zip",
+                 "size": 999},
+            ]}
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return release
+
+        class FakeClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def get(self, url, headers=None):
+                self.url, self.headers = url, headers
+                return FakeResp()
+
+        with mock.patch.object(server_mod.httpx, "AsyncClient",
+                               lambda **kw: FakeClient()), \
+             self.make_client() as client:
+            r = client.get("/api/update/check")
+            self.assertEqual(r.status_code, 200)
+            d = r.json()
+            self.assertEqual(d["latest"], "9.9.9")
+            self.assertTrue(d["update_available"])
+            self.assertEqual(d["asset"], {
+                "name": "AnimeApp-Setup.exe",
+                "url": "https://example.test/s.exe", "size": 12345})
+            self.assertIn("installable", d)
+
+    def test_update_install_guards_and_happy_path(self):
+        upd = server_mod.updater_mod
+        active = server_mod.jobs.JobStore.has_active
+        with self.make_client() as client:
+            # Mid-render: refused before anything downloads.
+            with mock.patch.object(server_mod.jobs.JobStore, "has_active",
+                                   lambda self: True):
+                r = client.post("/api/update/install")
+                self.assertEqual(r.status_code, 409)
+            # Dev layout: install only exists in the packaged app.
+            with mock.patch.object(server_mod.jobs.JobStore, "has_active",
+                                   lambda self: False), \
+                 mock.patch.object(upd, "packaged_app_dir", lambda: None):
+                r = client.post("/api/update/install")
+                self.assertEqual(r.status_code, 400)
+            # Happy path delegates to updater.install_latest.
+            with mock.patch.object(server_mod.jobs.JobStore, "has_active",
+                                   lambda self: False), \
+                 mock.patch.object(upd, "packaged_app_dir",
+                                   lambda: Path("C:/fake/AnimeApp")), \
+                 mock.patch.object(upd, "install_latest",
+                                   return_value={"version": "9.9.9"}) as inst:
+                r = client.post("/api/update/install")
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertEqual(r.json(), {"ok": True, "version": "9.9.9",
+                                            "restarting": True})
+                inst.assert_called_once_with()
+        self.assertEqual(server_mod.jobs.JobStore.has_active, active)
+
+    def test_updater_pure_helpers(self):
+        upd = server_mod.updater_mod
+        info = upd.parse_release({
+            "tag_name": "v1.2.3", "html_url": "u",
+            "assets": [{"name": "SHA256SUMS.txt",
+                        "browser_download_url": "sums"}]})
+        self.assertEqual(info["version"], "1.2.3")
+        self.assertIsNone(info["setup"])  # no Setup.exe asset
+        self.assertEqual(info["sums_url"], "sums")
+        sums = ("a" * 64 + "  AnimeApp-Portable.zip\n"
+                + "B" * 64 + " *AnimeApp-Setup.exe\n")
+        self.assertEqual(upd.expected_sha(sums, "AnimeApp-Setup.exe"), "b" * 64)
+        self.assertIsNone(upd.expected_sha(sums, "nope.exe"))
+        self.assertIn("/VERYSILENT", upd.helper_script(
+            Path("C:/t/AnimeApp-Setup.exe"), Path("C:/app")))
+
     def test_costs_endpoint(self):
         (self.root / "cost_log.json").write_text(json.dumps([
             {"chapter": 1, "timestamp": "2026-09-30T19:08:10", "scenes": 25,

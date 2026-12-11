@@ -42,6 +42,7 @@ import clients
 import keepawake
 import ledger as ledger_mod
 import setup as setup_mod
+import updater as updater_mod
 import voice as voice_mod
 import jobs
 from jobs import (SCRIPTS, JobStore, chapter_numbers, find_output,
@@ -53,7 +54,7 @@ HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
-APP_VERSION = "2.6.0"  # bump at release time; /api/update/check compares against this
+APP_VERSION = "2.6.1"  # bump at release time; /api/update/check compares against this
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "::1", "tauri.localhost"}
 _CLONE_ANALYZE_LOCK = threading.Lock()  # 1-slot: one yt-dlp analysis at a time
@@ -1958,14 +1959,14 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             parts = [int(x) for x in re.findall(r"\d+", str(t))[:3]]
             return (parts + [0, 0, 0])[:3]
 
-        base = {"current": APP_VERSION, "latest": None, "update_available": False}
+        base = {"current": APP_VERSION, "latest": None, "update_available": False,
+                "asset": None,
+                "installable": updater_mod.packaged_app_dir() is not None}
         try:
             async with httpx.AsyncClient(
                     timeout=httpx.Timeout(10, connect=5)) as cl:
-                r = await cl.get(
-                    "https://api.github.com/repos/Aayush-Loha-ni/anime-creator"
-                    "/releases/latest",
-                    headers={"Accept": "application/vnd.github+json"})
+                r = await cl.get(updater_mod.API_LATEST,
+                                 headers=updater_mod.auth_headers())
         except httpx.HTTPError as e:
             return {**base, "reason": f"GitHub unreachable: {e}"}
         if r.status_code != 200:
@@ -1975,10 +1976,29 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             data = r.json()
         except ValueError:
             return {**base, "reason": "GitHub returned an unexpected response"}
-        latest = str(data.get("tag_name") or "").lstrip("v")
+        info = updater_mod.parse_release(data)
+        latest = info["version"]
         return {**base, "latest": latest,
                 "update_available": bool(latest) and _vt(latest) > _vt(APP_VERSION),
-                "release_url": data.get("html_url")}
+                "release_url": info["release_url"],
+                "asset": info["setup"]}
+
+    @app.post("/api/update/install")
+    def update_install():
+        """Download the latest release's Setup.exe (hash-verified), then
+        restart into it. Refused mid-render: installing kills this process."""
+        if get_store().has_active():
+            raise HTTPException(409, "a render is in progress -- let it "
+                                     "finish or cancel it, then update")
+        if updater_mod.packaged_app_dir() is None:
+            raise HTTPException(400, "update install is only available in "
+                                     "the installed app -- dev builds "
+                                     "update via git pull")
+        try:
+            info = updater_mod.install_latest()
+        except updater_mod.UpdateError as e:
+            raise HTTPException(502, f"update failed: {e}")
+        return {"ok": True, "version": info["version"], "restarting": True}
 
     @app.post("/api/issues/resolve-native")
     def resolve_issues_native(request: Request):
