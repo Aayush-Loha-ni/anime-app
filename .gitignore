@@ -13,13 +13,9 @@ music/
 # (see the personal-voice section at the bottom). They cannot be regenerated.
 # A new install supplies its own reference clip or uses the narrator preset voice.
 #
-# The LIVE reference is cosy-server/ref35.wav, NOT qwen_ref_24k.wav (which was a
-# cut of the pop song "Little Things", kept only as history). ref35.wav is
-# kept local only (not committed): the local cosy-server/ref.json points at it
-# for every episode's voicing, and it cannot be regenerated from the repo. It is a sentence-
-# bounded cut from OneDrive\Documents\Sound recordings\Recording (33).m4a.
-# Recording (35) is cleaner but measurably WORSE as a reference - see the
-# TTS bullets in memory.md.
+# The LIVE voice reference (cosy-server/ref35.wav) is kept local only
+# (not committed): the local cosy-server/ref.json points at it for every
+# episode's voicing, and it cannot be regenerated from the repo.
 #
 # Stale data on disk, not part of the config:
 cosy-server/train_data*/

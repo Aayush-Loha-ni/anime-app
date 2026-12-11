@@ -21,8 +21,8 @@ paths:
   voice: "voice"
   music: "music"
   sfx: "sfx"
-  comfyui_input: "C:/Users/aayus/AppData/Local/Comfy-Desktop/ComfyUI-Shared/input"
-  comfyui_output: "C:/Users/aayus/AppData/Local/Comfy-Desktop/ComfyUI-Shared/output"
+  comfyui_input: "__HOME__/AppData/Local/Comfy-Desktop/ComfyUI-Shared/input"
+  comfyui_output: "__HOME__/AppData/Local/Comfy-Desktop/ComfyUI-Shared/output"
   ffmpeg: "ffmpeg"
 
 models:

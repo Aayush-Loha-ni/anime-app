@@ -3748,7 +3748,7 @@ class SupervisorTests(AnimeAppCase):
             {"ProcessId": 9, "Name": "python.exe",
              "CommandLine": r"python some_pipeline_server.py"},
             {"ProcessId": 13, "Name": "python.exe",
-             "CommandLine": r'python.exe "C:\Users\aayus\Videos\Anime Series\hermes-skill\scripts\pipeline_server.py"'},
+             "CommandLine": r'python.exe "C:\Users\tester\Videos\Anime Series\hermes-skill\scripts\pipeline_server.py"'},
         ]
         self.assertEqual(sup_mod._matching_pids(dash, "dashboard", 8000), [7, 13])
         llama = [

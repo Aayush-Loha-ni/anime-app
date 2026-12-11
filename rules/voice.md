@@ -38,20 +38,18 @@
   **-0.053**. It is a generative vocoder — it invents plausible high frequencies
   rather than recovering yours, so the spectrum widens while the voice drifts.
   `experiments/compare_refs.py` is the gate that caught it.
-- **Recording quality, not volume, is the ceiling.** Recording (33) is 34 min /
-  26.7 min voiced at 16 kHz 37 kbps AAC with Whisper small.en transcripts.
-  Training on 178 s and on 1188 s both failed to beat zero-shot ICL
-  (+0.0031 and -0.0007). A studio mic would help; more minutes on a phone mic
-  will not. NOTE the previous reference below, kept for history.
-  `OneDrive\Documents\Sound recordings\Recording (32).m4a` — 4:17 of the user
-  READING THE SERIES SCRIPT), with a machine transcript in `cosy-server/ref.json`.
+- **Recording quality, not volume, is the ceiling.** Training on short and
+  long phone-mic cuts both failed to beat zero-shot ICL (+0.0031 and
+  -0.0007). A studio mic would help; more minutes on a phone mic will not.
+  The live reference is a local-only recording with its machine transcript
+  in `cosy-server/ref.json` (never committed; see .gitignore).
   Rebuild it with `python cosy-server/build_sft.py "<recording>"` (dev-machine
   script, not shipped), which rewrites
   the wav, `ref.json`, and every training row's `ref_audio` in one pass so they
   cannot drift.
 - **The reference must be SPEECH, not singing** (2026-10-03). The previous ref
-  was an 8.63 s cut of "Little Things" — the entire 41.77 s source recording was
-  that pop song. Cloning a singer transfers sustained vowels, vibrato and
+  was a short cut of a pop song — the entire source recording was
+  that song. Cloning a singer transfers sustained vowels, vibrato and
   musical dynamics instead of conversational prosody, and with ICL conditioning
   the model *continued the lyric*: four words of it were prefixed to every
   generated line. `x_vector_only_mode=True` had been set to hide that, which is
