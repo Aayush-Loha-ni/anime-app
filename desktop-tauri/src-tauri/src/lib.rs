@@ -399,6 +399,9 @@ pub fn run() {
             .title("Anime Creator")
             .inner_size(1320.0, 860.0)
             .min_inner_size(900.0, 600.0)
+            // Open maximized like the browser window would, so layout
+            // breakpoints and scroll behavior match the webpage exactly.
+            .maximized(true)
             .build()?;
             Ok(())
         })

@@ -90,8 +90,14 @@ def main(argv=None) -> int:
 
     def open_window(url: str) -> int:
         try:
-            webview.create_window("Anime Creator", url,
-                                  width=1320, height=860, min_size=(900, 600))
+            window = webview.create_window("Anime Creator", url,
+                                           width=1320, height=860, min_size=(900, 600))
+            # Open maximized like the browser window would, so layout
+            # breakpoints and scroll behavior match the webpage exactly.
+            try:
+                window.maximize()
+            except Exception:
+                pass
             webview.start()
         except Exception as e:
             print(f"error: could not open desktop window ({e!r}).\n"
