@@ -74,6 +74,13 @@ jobs:
       - name: Stage pipeline smoke test
         uses: ./.github/actions/staging-smoke
 
+      # Same parity step as ci.yml: pipeline tests shell out to
+      # ffmpeg/ffprobe throughout (grading, loudness, voice-ref gate);
+      # the runner image does not ship them on PATH.
+      - name: Install ffmpeg
+        shell: powershell
+        run: choco install ffmpeg -y --no-progress
+
       - name: Run app tests
         shell: powershell
         run: |
