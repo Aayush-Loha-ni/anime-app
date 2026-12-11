@@ -1,6 +1,6 @@
 [package]
 name = "anime-creator"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
 description = "Anime Creator desktop shell"
 authors = ["Anime Creator"]

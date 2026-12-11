@@ -53,7 +53,7 @@ HERE = Path(__file__).resolve().parent
 STATIC_INDEX = HERE / "static" / "index.html"
 KIT_DIR = HERE / "kits"
 POLL_AFTER_SEC = 3
-APP_VERSION = "2.5.0"  # bump at release time; /api/update/check compares against this
+APP_VERSION = "2.6.0"  # bump at release time; /api/update/check compares against this
 
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "testserver", "::1", "tauri.localhost"}
 _CLONE_ANALYZE_LOCK = threading.Lock()  # 1-slot: one yt-dlp analysis at a time
