@@ -285,7 +285,8 @@ class IntegrationTests(unittest.TestCase):
         path = Path(__file__).with_name("pipeline_server.py")
         tree = ast.parse(path.read_text(encoding="utf-8"))
         want = {"api_scenes_status", "api_workbench", "api_scene_update",
-                "_read_pins", "_live_render", "_canonical_videos"}
+                "_read_pins", "_live_render", "_canonical_videos",
+                "_scene_num", "_mtime_or_0"}
         nodes = [n for n in tree.body
                  if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
                  and getattr(n, "name", "") in want]
@@ -474,7 +475,7 @@ class IntegrationTests(unittest.TestCase):
         self.write_json("scenes/ch001_director.json",
                         {"version": "1.0", "owner_approved": False})
         ns = server_functions(
-            "api_preflight", "_approval_hints", "_preflight_reason", "_lip_sync_hint",
+            "api_preflight", "_approval_hints", "_preflight_reason",
             ROOT=self.root,
             ep=SimpleNamespace(preflight=lambda ch, novel=None: True),
             DEFAULT_NOVEL_ID="sinners_world",
@@ -493,26 +494,5 @@ class IntegrationTests(unittest.TestCase):
         ns["ep"] = SimpleNamespace(preflight=lambda ch, novel=None: False)
         r2 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
         self.assertTrue(any("approve below" in h for h in r2["hints"]), r2["hints"])
-        # Lip-sync honesty: cached probe said the pack is missing and the
-        # setting is on -> exactly one plain hint; probed-ok -> no hint.
-        ns["ep"] = SimpleNamespace(
-            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
-            _echo_node_cache={"ok": False})
-        r3 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
-        lip = [h for h in r3["hints"] if "lip-sync" in h]
-        self.assertEqual(len(lip), 1, r3["hints"])
-        self.assertIn("still clips", lip[0])
-        ns["ep"] = SimpleNamespace(
-            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
-            _echo_node_cache={"ok": True})
-        r4 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
-        self.assertFalse(any("lip-sync" in h for h in r4["hints"]), r4["hints"])
-        # Unprobed (no cache entry) -> unknown -> no hint, no probing.
-        ns["ep"] = SimpleNamespace(
-            preflight=lambda ch, novel=None: True, CONFIG={"echo_enabled": True},
-            _echo_node_cache={})
-        r5 = asyncio.run(ns["api_preflight"](SimpleNamespace(), chapter=1))
-        self.assertFalse(any("lip-sync" in h for h in r5["hints"]), r5["hints"])
-
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,6 @@ eye-test. No speculation, no cargo-cult.
 | `images.md` | Stills: Qwen-Image-2.1, DNA, pure T2I, seeds |
 | `motion.md` | Motion: H3 Ref2VA int8 only (fast/final tiers), gate, grading |
 | `voice.md` | TTS: Qwen3-TTS direction, reference transcript, sidecar cache |
-| `lipsync.md` | Talking heads: EchoMimic, grader, fail-markers |
 | `assembly.md` | Assembly v2, music bed, loudness, captions, EDL |
 | `qa.md` | Quality gates: thresholds, what blocks shipment |
 | `ops.md` | Machine safety: VRAM order, heat, services, power |

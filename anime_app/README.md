@@ -22,7 +22,7 @@ Qwen3-TTS :5003) are the pipeline's own — start them with the repo-root
 ## How rendering connects (no re-implementation)
 
 `episode_producer.py` already owns script breakdown, cache fingerprints,
-LoRA/identity gates, ComfyUI stills+H3 clips+EchoMimic, TTS, FFmpeg assembly
+LoRA/identity gates, ComfyUI stills+H3 clips, TTS, FFmpeg assembly
 and QA — so a job runs it as a subprocess:
 
 ```

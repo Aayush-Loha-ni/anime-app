@@ -35,7 +35,7 @@ EXCLUDE_NAMES = {"config.json", "config.template.json", "config.example.json",
                  # included: the cascade's first scripts-dir name.
                  "app.config", "local.config", "dev.config", ".env",
                  "local.yaml", "dev.yaml"}
-EXCLUDE_SUFFIXES = (".bak-animeapp", ".pyc", ".pyo")
+EXCLUDE_SUFFIXES = (".bak-animeapp", ".pyc", ".pyo", ".lock")
 
 # Exact-string depth transforms, root form -> staged form. Each must occur
 # exactly once in its file; the script fails loudly otherwise.

@@ -476,6 +476,13 @@
       <div id="job-detail" class="dim"></div>
       <p id="job-error" class="err"></p>
       <div style="text-align:right"><button type="button" id="log-toggle" class="small btn-ghost" aria-expanded="true">Log ▾</button></div>
+      <div class="row" style="align-items:center;margin-top:8px">
+        <input type="checkbox" id="autoshutdown-enabled" class="autoshutdown-enabled" aria-label="Shut down after N completed renders">
+        <label for="autoshutdown-enabled" style="margin:0">Shut down after</label>
+        <input id="autoshutdown-after" class="autoshutdown-after" type="number" min="1" max="99" value="1" style="width:64px;flex:none" aria-label="Completed renders before shutdown">
+        <span class="dim">completed render(s)</span>
+      </div>
+      <p class="hint autoshutdown-note" id="autoshutdown-note" hidden></p>
       <pre id="log" class="log">Log will appear here while rendering…</pre>
       <video id="player" class="hidden" controls></video>
       <div class="row" style="margin-top:10px">
@@ -530,6 +537,13 @@
         <button id="studio-check" class="small btn-ghost">Check readiness</button>
       </div>
       <p id="studio-ready-mini" class="dim" style="margin-top:8px">Readiness: not checked yet for this selection.</p>
+      <div class="row" style="align-items:center;margin-top:8px">
+        <input type="checkbox" id="autoshutdown-enabled-studio" class="autoshutdown-enabled" aria-label="Shut down after N completed renders">
+        <label for="autoshutdown-enabled-studio" style="margin:0">Shut down after</label>
+        <input id="autoshutdown-after-studio" class="autoshutdown-after" type="number" min="1" max="99" value="1" style="width:64px;flex:none" aria-label="Completed renders before shutdown">
+        <span class="dim">completed render(s)</span>
+      </div>
+      <p class="hint autoshutdown-note" id="autoshutdown-note-studio" hidden></p>
     </section>
     <section class="panel" id="panel-studio-progress" style="margin-top:16px">
       <h2>Progress</h2>
@@ -933,6 +947,93 @@ if ($("theme-toggle")) $("theme-toggle").addEventListener("click", () => {
     } finally { syncBusy = false; }
   });
 })();
+// Auto-shutdown: preference persists client-side and syncs to the server
+// (which owns the completed-render count + OS shutdown command). Two
+// instances (Create render card, Studio episode panel) share one state.
+(function initAutoShutdown() {
+  const chks = [...document.querySelectorAll(".autoshutdown-enabled")];
+  const inps = [...document.querySelectorAll(".autoshutdown-after")];
+  const notes = [...document.querySelectorAll(".autoshutdown-note")];
+  if (!chks.length || !inps.length) return;
+  let savedOn = null, savedAfter = null;
+  try {
+    savedOn = localStorage.getItem("anime-app-autoshutdown");
+    savedAfter = localStorage.getItem("anime-app-autoshutdown-after");
+  } catch (e) {}
+  let on = savedOn === "1";
+  let afterN = Math.max(1, parseInt(savedAfter || "1", 10) || 1);
+  let pending = false;
+  function apply(v, n, p) {
+    on = !!v; pending = !!p;
+    if (n) afterN = n;
+    chks.forEach(c => { c.checked = on; });
+    inps.forEach(i => { i.value = String(afterN); i.disabled = !on; });
+    notes.forEach(note => {
+      note.hidden = !pending;
+      note.style.color = pending ? "var(--warn-txt)" : "";
+      if (pending) note.textContent = "Shutdown scheduled - uncheck to cancel";
+    });
+  }
+  function persist() {
+    try {
+      localStorage.setItem("anime-app-autoshutdown", on ? "1" : "0");
+      localStorage.setItem("anime-app-autoshutdown-after", String(afterN));
+    } catch (e) {}
+  }
+  async function sync(v, n) {
+    const r = await api("/api/settings/autoshutdown", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: !!v, after: Math.max(1, parseInt(n, 10) || 1) }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (typeof d.enabled !== "boolean") throw new Error("unexpected auto-shutdown response");
+    return d;
+  }
+  apply(on, afterN, false);
+  let loadGen = 0, userInteracted = false, syncBusy = false;
+  async function pullServerState() {
+    const gen = ++loadGen;
+    try {
+      const r = await api("/api/settings/autoshutdown");
+      const d = await r.json().catch(() => ({}));
+      if (gen !== loadGen || userInteracted) return;
+      if (typeof d.enabled === "boolean") { apply(d.enabled, d.after, d.pending); persist(); }
+    } catch (e) { /* server unreachable: keep the persisted local state */ }
+  }
+  pullServerState();
+  window.addEventListener("storage", e => {
+    if (e.key === "anime-app-autoshutdown" || e.key === "anime-app-autoshutdown-after") pullServerState();
+  });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pullServerState(); });
+  chks.forEach(chk => chk.addEventListener("change", async () => {
+    if (syncBusy) return;
+    syncBusy = true; userInteracted = true;
+    try {
+      if (pending && !chk.checked) {
+        const r = await api("/api/settings/autoshutdown/cancel", { method: "POST" });
+        const d = await r.json().catch(() => ({}));
+        apply(d.enabled, d.after, d.pending); persist();
+        toast("Automatic shutdown cancelled");
+      } else {
+        apply(chk.checked, afterN, false); persist();
+        const d = await sync(chk.checked, afterN);
+        apply(d.enabled, d.after, d.pending); persist();
+        toast(chk.checked ? `Will shut down after ${afterN} completed render(s) (2-minute warning, cancellable)`
+                          : "Automatic shutdown off");
+      }
+    } catch (e) {
+      pullServerState();
+      toast("Could not update auto-shutdown setting: " + (e.message || e), "err");
+    } finally { syncBusy = false; }
+  }));
+  inps.forEach(inp => inp.addEventListener("change", async () => {
+    const n = Math.max(1, parseInt(inp.value || "1", 10) || 1);
+    afterN = n; persist();
+    if (!on) { apply(on, n, pending); return; }
+    try { const d = await sync(true, n); apply(d.enabled, d.after, d.pending); persist(); }
+    catch (e) { toast("Could not update auto-shutdown setting: " + (e.message || e), "err"); }
+  }));
+})();
 // Command palette (Ctrl/Cmd+K).
 const COMMANDS = [
   { label: "Go to Create", hint: "1", run: () => showView("create", true) },
@@ -1092,8 +1193,7 @@ async function refreshStoryboard() {
       : "No scenes in the script yet.";
     grid.innerHTML = data.scenes.map(s => {
       const dots = [["still", s.has_still], ["clip", s.has_clip], ["voice", s.has_voice]]
-        .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("")
-        + (s.no_face ? `<span class="dot warn">no-face</span>` : "");
+        .map(([k, v]) => `<span class="dot ${v ? "yes" : ""}">${k}</span>`).join("");
       const img = s.still
         ? `<img alt="" loading="lazy" decoding="async" src="/api/novels/${encodeURIComponent(novel)}/media/images/${encodeURIComponent(s.still)}">`
         : `<div class="nophoto"></div>`;
@@ -1833,7 +1933,6 @@ async function refreshSettings() {
 const SETTING_LABELS = {
   animation_style: {cinematic: "Cinematic anime", "retro-cel": "Retro 90s cel", painterly: "Painterly light", gothic: "Dark gothic", noir: "Ink noir", soft: "Soft watercolor", chibi: "Chibi cute", pixar3d: "Pixar-style 3D", stickman: "Stickman", "flat-vector": "Flat vector explainer", claymation: "Claymation", pixel: "Pixel art 16-bit"},
   platform: {youtube: "YouTube (wide)", landscape: "Wide screen (16:9)", tiktok: "TikTok (tall)", reels: "Reels (tall)", shorts: "Shorts (tall)", vertical: "Tall phone video"},
-  lipsync_engine: {echo: "Animate a still picture so it talks", latentsync: "Adjust the lips in an existing clip", s2v: "Speech-to-video fallback"},
   quality: {fast: "Fast draft", final: "Final (best quality)"},
 };
 let SETTING_PRESETS = {}; // filled from the settings payload in loadSettings()
@@ -2302,7 +2401,7 @@ if ($("problems-resolve")) $("problems-resolve").onclick = async () => {
 // using this app's scenes endpoint + the pipeline scene-update route.
 const STUDIO_STEPS = [["starting", "Start"], ["script", "Script"], ["characters", "Characters"],
   ["voice", "Voice"], ["images", "Pictures"], ["clips", "Clips"], ["cooling", "Cooling"],
-  ["talking", "Talking heads"], ["assembly", "Assemble"]];
+  ["assembly", "Assemble"]];
 const STUDIO_ANIM_STYLES = ANIM_STYLES.map(s => [s.k, s.label]);
 let studioScenes = [];
 function renderStudioSteps(currentIdx, doneAll) {

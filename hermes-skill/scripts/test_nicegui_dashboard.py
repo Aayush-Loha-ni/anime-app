@@ -224,7 +224,7 @@ class NiceGUIDashboardTests(unittest.TestCase):
         errs = [
             "21:17:04   [WARN] voice speed 1.1 applied once by synthesis; assembly uses natural WAV timing",
             "21:17:06   [WARN] voice speed 1.1 applied once by synthesis; assembly uses natural WAV timing",
-            "21:18:31   [WARN] lip-sync disabled: EchoMimic pack not installed",
+            "21:18:31   [WARN] VRAM still in use board-wide",
             "22:48:27   [QA] audio sync: PASS; checked=37, skipped=[], violations=[], errors=[]",
             "22:48:54   [RULES] phase qa: gate OK: av-sync receipt present",
             "22:49:38   Release report: PASS_WITH_WARNINGS",
@@ -273,7 +273,7 @@ class NiceGUIDashboardTests(unittest.TestCase):
         self.assertEqual(v3._log_key("[WARN] x"), "[WARN] x")
         self.assertNotEqual(v3._log_key("[WARN] x"), v3._log_key("[ERROR] x"))
         self.assertFalse(v3._is_problem_line("22:48:27 [QA] audio sync: PASS; errors=[]"))
-        self.assertTrue(v3._is_problem_line("21:18:31 [WARN] lip-sync disabled"))
+        self.assertTrue(v3._is_problem_line("21:18:31 [WARN] something broken"))
 
     def test_light_theme_css_present(self):
         import nicegui_dashboard as v3

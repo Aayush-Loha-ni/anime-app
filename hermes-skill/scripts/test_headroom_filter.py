@@ -93,7 +93,7 @@ class NarrationGapTests(unittest.TestCase):
                          if not l.lstrip().startswith("#"))
         # The per-line chain is the ONLY place this matters. episode_producer
         # legitimately uses apad elsewhere - apad[music] for a music bed, and
-        # adelay+apad for lip-sync alignment - so grepping the whole module would
+        # adelay+apad for voice alignment elsewhere - so grepping the whole module would
         # flag correct code.
         chain = live[live.index('"-af", "areverse'):]
         chain = chain[:chain.index("trimmed)")]

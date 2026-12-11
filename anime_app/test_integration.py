@@ -288,9 +288,9 @@ class Wave2Tests(AnimeAppCase):
     def test_costs_endpoint(self):
         (self.root / "cost_log.json").write_text(json.dumps([
             {"chapter": 1, "timestamp": "2026-09-30T19:08:10", "scenes": 25,
-             "h3_clips": 14, "echo_clips": 0, "output_mb": 149.4},
+             "h3_clips": 14, "output_mb": 149.4},
             {"chapter": 2, "timestamp": "2026-10-01T10:00:00", "scenes": 9,
-             "h3_clips": 3, "echo_clips": 0, "output_mb": 40.0},
+             "h3_clips": 3, "output_mb": 40.0},
         ]), encoding="utf-8")
         with self.make_client() as client:
             r = client.get("/api/costs?chapter=1")
@@ -365,7 +365,8 @@ class DownloadTests(AnimeAppCase):
 
         class FakeResp:
             status_code = 206
-            headers = {"content-length": "3"}
+            # Proven offset: only then may the resume append.
+            headers = {"content-length": "3", "content-range": "bytes 3-5/6"}
 
             def iter_bytes(self, n):
                 return [b"def"]

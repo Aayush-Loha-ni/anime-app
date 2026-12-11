@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # anime_app/ on path
 
-from supervisor import Supervisor  # noqa: E402
+from supervisor import Supervisor, _matching_pids  # noqa: E402
 
 
 class SupervisorStandDownTests(unittest.TestCase):
@@ -90,6 +90,27 @@ class SupervisorStandDownTests(unittest.TestCase):
         self.assertEqual(set(want), {"llama", "tts", "comfyui", "dashboard"})
         self.assertEqual(len(starts), 1)
         self.assertEqual(starts[0], want)
+
+
+class MatchingPidsTests(unittest.TestCase):
+    def _row(self, pid, cmd):
+        return {"ProcessId": pid, "Name": "python.exe", "CommandLine": cmd}
+
+    def test_script_must_be_the_launched_program(self):
+        rows = [
+            # Mentioned later in another tool's argv: not an owner.
+            self._row(1, "python watcher.py pipeline_server.py"),
+            self._row(2, r"python C:\app\hermes-skill\scripts\pipeline_server.py"),
+            # Launched but on the wrong port: excluded by the port check.
+            self._row(3, "python -u C:/app/pipeline_server.py --port 9000"),
+            # Launcher flag before the script: still the launched program.
+            self._row(4, "python -u C:/app/pipeline_server.py"),
+        ]
+        self.assertEqual(_matching_pids(rows, "dashboard", 8000), [2, 4])
+
+    def test_tts_script_tail(self):
+        rows = [self._row(5, r"python C:\app\cosy-server\server.py")]
+        self.assertEqual(_matching_pids(rows, "tts", 5003), [5])
 
 
 if __name__ == "__main__":

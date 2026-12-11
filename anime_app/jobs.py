@@ -29,6 +29,7 @@ from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 
+import autoshutdown
 import keepawake
 
 HERE = Path(__file__).resolve().parent
@@ -116,24 +117,35 @@ def _pid_alive(pid):
     return mod.pid_alive(pid)
 
 
-def foreign_render_alive(root=None, pid_alive_fn=None):
-    """True if a render outside this store looks live under `root`:
-    render.pid then render.lock naming a live pid -- the first two checks
-    of episode_producer.render_alive(), mirrored so has_active() sees a
-    same-root dashboard/CLI render. (The producer's third check, a fresh
-    progress heartbeat, is deliberately not mirrored: progress_file is
-    per-store config here and a stale-but-fresh file would over-block.)
+def _producer_cmdline(pid):
+    """argv of `pid` via psutil; [] when it cannot be read. PIDs get
+    reused by the OS, so a bare liveness check is not identity proof."""
+    import psutil
+    return psutil.Process(pid).cmdline()
 
-    Cross-install limitation (#9): render.pid/render.lock live at the
-    render's OWN root, so a render under a different install root is
-    invisible here. v1.2 is detection-only -- no lock relocation."""
+
+def foreign_render_alive(root=None, pid_alive_fn=None, cmdline_fn=None):
+    """True if a render outside this store looks live under `root`:
+    render.pid then render.lock naming a live pid whose command line
+    actually is the producer. Identity-unverifiable pids (recycled,
+    unreadable) do NOT count: they would otherwise block every job
+    until the unrelated process exits. (The producer's own lock is
+    still the ultimate guard if a foreign render is missed here.)"""
     base = Path(root) if root else ROOT
     alive = pid_alive_fn or _pid_alive
+    cmdline = cmdline_fn or _producer_cmdline
     for name in ("render.pid", "render.lock"):
         try:
             txt = (base / name).read_text(encoding="utf-8",
                                           errors="ignore").strip()
-            if txt and alive(int(txt)):
+            pid = int(txt)
+            if not txt or not alive(pid):
+                continue
+            try:
+                tokens = cmdline(pid) or []
+            except Exception:
+                continue
+            if any("episode_producer" in t for t in tokens):
                 return True
         except Exception:
             continue
@@ -538,12 +550,21 @@ class JobStore:
         "AND platform=? AND kind=? "
         "AND status IN ('queued','running'))")
 
+    def _cancel_autoshutdown(self):
+        # New work always wins over a pending shutdown: without this the
+        # machine would force-shut mid-render during the grace window.
+        try:
+            autoshutdown.cancel_pending()
+        except Exception:
+            pass
+
     def create(self, novel, chapter, quality="fast", quality_applied=False,
                platform="youtube", kind="render", overrides=None):
         row = self._job_row(novel, chapter, quality, quality_applied,
                             platform, kind, overrides)
         with self._lock, self._conn() as c:
             c.execute(self._INSERT, row)
+        self._cancel_autoshutdown()
         return self.get(row[0])
 
     def create_many(self, items):
@@ -553,6 +574,7 @@ class JobStore:
         render of the same episode (double-clicks, overlapping batches,
         client retries). Returns (jobs in input order, deduped chapters)."""
         jobs, deduped, rows = [], [], []
+        _inserted = False
         with self._lock, self._conn() as c:
             for item in items:
                 novel, chapter, quality = item[0], item[1], item[2]
@@ -567,6 +589,7 @@ class JobStore:
                                 (*row, novel, int(chapter), row[17], row[18]))
                 if cur.rowcount == 1:
                     jobs.append(row[0])
+                    _inserted = True
                 else:
                     deduped.append(int(chapter))
                     jobs.append(None)
@@ -579,6 +602,8 @@ class JobStore:
                         "ORDER BY created_at, rowid LIMIT 1",
                         (items[i][0], int(items[i][1]),
                          rows[i][17], rows[i][18])).fetchone()["id"]
+        if _inserted:
+            self._cancel_autoshutdown()
         return [self.get(j) for j in jobs], deduped
 
     def find_active(self, novel, chapter):
@@ -818,6 +843,11 @@ class JobStore:
                     except Exception:
                         pass  # keepalive must never affect the job
 
+    def _queue_empty(self):
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()
+            return not row or row[0] == 0
+
     def _claim_next(self):
         with self._lock, self._conn() as c:
             row = c.execute("SELECT id FROM jobs WHERE status='queued' "
@@ -999,6 +1029,21 @@ class JobStore:
                          finished_at=time.time(),
                          only_status=("running",))
             return
+
+        def _refund_once():
+            # Spend is already persisted; every pre-launch exit from here
+            # must grant it back exactly once, and a failed grant is
+            # logged (never silently swallowed while claiming success).
+            nonlocal bucket
+            if bucket is None:
+                return True
+            b, bucket = bucket, None
+            try:
+                b.grant(token_cost)
+                return True
+            except Exception as e:
+                logger.warning("token refund failed for job %s: %s", job_id, e)
+                return False
         # Cancel/stop landing during quality-apply or the spend: status
         # may already be 'cancelled' (stop.requested written), but no
         # producer exists yet to honour
@@ -1009,17 +1054,13 @@ class JobStore:
         _foreign_now = foreign_render_alive(self.root)
         if cur is None or cur["status"] == "cancelled" \
                 or self._stop.is_set() or _foreign_now:
-            if bucket is not None:
-                try:
-                    bucket.grant(token_cost)
-                except Exception:
-                    pass
+            refunded = _refund_once()
             if _foreign_now and cur is not None \
                     and cur["status"] != "cancelled":
                 self._update(job_id, status="failed",
                              error="another render (dashboard/CLI) started "
                                    "on this machine - job not launched, "
-                                   "token refunded",
+                                   f"token {'refunded' if refunded else 'REFUND FAILED (see log)'}",
                              finished_at=time.time(),
                              only_status=("running",))
             elif cur is not None:
@@ -1037,13 +1078,20 @@ class JobStore:
         except Exception:
             _pre_out, _pre_mtime = None, None
         _launched_at = time.time()
-        self._update(job_id, stage="starting", progress=0,
-                     only_status=("running",))
-        halt = threading.Event()
-        sync = threading.Thread(target=self._sync_progress,
-                                args=(job_id, halt, time.time()), daemon=True)
-        with open(log_path, "w", encoding="utf-8") as lf:
+        try:
+            self._update(job_id, stage="starting", progress=0,
+                         only_status=("running",))
+            halt = threading.Event()
+            sync = threading.Thread(target=self._sync_progress,
+                                    args=(job_id, halt, time.time()), daemon=True)
+            lf = open(log_path, "w", encoding="utf-8")
             lf.write("$ " + " ".join(str(c) for c in cmd) + "\n")
+        except Exception:
+            # Anything failing between the spend and Popen (DB locked,
+            # disk full on the log) must refund: the render never started.
+            _refund_once()
+            raise
+        with lf:
             try:
                 pop_kw = {}
                 if os.name == "nt":
@@ -1060,12 +1108,9 @@ class JobStore:
                 # the charge bought a render that never started. The
                 # exception still propagates to the worker's handler,
                 # which marks the job failed as before.
-                if bucket is not None:
-                    try:
-                        bucket.grant(token_cost)
-                    except Exception:
-                        pass
+                _refund_once()
                 raise
+            bucket = None  # launched: the spend now stands
             self._procs[job_id] = proc
             try:
                 self._keepawake_held = bool(keepawake.acquire())
@@ -1137,6 +1182,10 @@ class JobStore:
                          detail="", output=str(out) if out else None,
                          finished_at=time.time(),
                          only_status=("running",))
+            try:
+                autoshutdown.record_completed(can_trigger=self._queue_empty())
+            except Exception:
+                pass  # shutdown scheduling must never affect the job
         elif rc == 0:
             self._update(job_id, status="failed",
                          error="producer exited without writing a new episode "

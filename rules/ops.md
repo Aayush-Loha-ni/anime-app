@@ -25,7 +25,7 @@ of refusing with "press Start first".
   cooling. Normal render band is 46–68°C. AC power + open lid, always.
   `TIME_BUDGET_S = 5400` (~90 min) per episode — over budget switches
    H3 final tier to fast tier single pass, never to silent failure. Observed full
-   runs take ~3h (H3+echo); budget gates the final tier path only.
+   runs take ~3h (H3); budget gates the final tier path only.
 
 ## Services & power (learned the hard way)
 

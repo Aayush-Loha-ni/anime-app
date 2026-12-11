@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # anime_app/ on path
 
+import autoshutdown
 import clients
 import jobs as jobs_mod
 import keepawake
@@ -202,11 +203,15 @@ class JobLifecycleTests(AnimeAppCase):
                 "Origin": "https://evil.example.com"})
             self.assertEqual(r.status_code, 403, r.text)
             self.assertTrue(self.novel.is_dir())  # blocked before the route
-            # GETs are untouched by the guard.
+            # GETs are guarded too (DNS rebinding would otherwise read
+            # local files same-origin): foreign Host or Origin -> 403.
             r = client.get("/api/novels", headers={
                 "Origin": "https://evil.example.com",
                 "Host": "evil.example.com"})
-            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.status_code, 403, r.text)
+            r = client.get("/api/novels", headers={
+                "Origin": "https://evil.example.com"})
+            self.assertEqual(r.status_code, 403, r.text)
             # IPv6 loopback and Tauri's webview origin are local too.
             r = client.post("/api/jobs", json=payload, headers={
                 "Host": "[::1]:8010"})
@@ -375,12 +380,95 @@ class JobLifecycleTests(AnimeAppCase):
         finally:
             keepawake.set_enabled(True)  # global state: never pollute others
 
+    def test_autoshutdown_disabled_noops_and_reconfigure_resets(self):
+        cmds = []
+        with mock.patch.object(autoshutdown, "_run_cmd", cmds.append):
+            autoshutdown.configure(False, 1)
+            self.assertFalse(autoshutdown.record_completed())
+            self.assertEqual(cmds, [])
+            autoshutdown.configure(True, 3)
+            self.assertFalse(autoshutdown.record_completed())
+            autoshutdown.configure(True, 5)  # reconfigure resets the count
+            st = autoshutdown.state()
+            self.assertEqual((st["enabled"], st["after"], st["completed"]),
+                             (True, 5, 0))
+        autoshutdown.configure(False, 1)  # global state: never pollute others
+
+    def test_autoshutdown_triggers_at_threshold_and_cancels(self):
+        cmds = []
+        with mock.patch.object(autoshutdown, "_run_cmd", cmds.append), \
+                mock.patch.object(autoshutdown, "_DELAY_S", 3600):
+            autoshutdown.configure(True, 2)
+            self.assertFalse(autoshutdown.record_completed())
+            self.assertTrue(autoshutdown.record_completed())
+            self.assertEqual(len(cmds), 1)
+            self.assertIn("shutdown", cmds[0][0])
+            # A further completion while pending must not re-schedule.
+            self.assertFalse(autoshutdown.record_completed())
+            self.assertEqual(len(cmds), 1)
+            self.assertTrue(autoshutdown.cancel_pending())
+            autoshutdown.configure(False, 1)
+        self.assertFalse(autoshutdown.state()["pending"])
+
+    def test_autoshutdown_deferred_until_queue_empty(self):
+        cmds = []
+        with mock.patch.object(autoshutdown, "_run_cmd", cmds.append), \
+                mock.patch.object(autoshutdown, "_DELAY_S", 3600):
+            autoshutdown.configure(True, 2)
+            # Threshold reached while renders are still queued: count only.
+            self.assertFalse(autoshutdown.record_completed(can_trigger=False))
+            self.assertFalse(autoshutdown.record_completed(can_trigger=False))
+            self.assertEqual(cmds, [])
+            self.assertEqual(autoshutdown.state()["completed"], 2)
+            # A later completion with an empty queue fires.
+            self.assertTrue(autoshutdown.record_completed(can_trigger=True))
+            self.assertEqual(len(cmds), 1)
+            autoshutdown.configure(False, 1)
+        self.assertFalse(autoshutdown.state()["pending"])
+
+    def test_autoshutdown_reconfigure_cancels_pending(self):
+        cmds = []
+        with mock.patch.object(autoshutdown, "_run_cmd", cmds.append), \
+                mock.patch.object(autoshutdown, "_DELAY_S", 3600):
+            autoshutdown.configure(True, 1)
+            self.assertTrue(autoshutdown.record_completed())
+            self.assertTrue(autoshutdown.state()["pending"])
+            # Raising the count while pending must cancel the schedule.
+            autoshutdown.configure(True, 5)
+            st = autoshutdown.state()
+            self.assertFalse(st["pending"])
+            self.assertEqual((st["after"], st["completed"]), (5, 0))
+            autoshutdown.configure(False, 1)
+
+    def test_autoshutdown_settings_endpoint_and_job_completion(self):
+        cmds = []
+        with mock.patch.object(autoshutdown, "_run_cmd", cmds.append), \
+                mock.patch.object(autoshutdown, "_DELAY_S", 3600), \
+                mock.patch.object(clients, "llm_publish_copy", return_value=None), \
+                self.make_client() as client:
+            r = client.post("/api/settings/autoshutdown",
+                            json={"enabled": True, "after": 1})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertTrue(r.json()["enabled"])
+            self.assertEqual(client.post("/api/settings/autoshutdown",
+                                         json={"enabled": True, "after": 0}).status_code, 422)
+            self.run_completed_via_api(client)
+            self.assertTrue(cmds, "completed job must schedule the shutdown")
+            self.assertIn("shutdown", cmds[0][0])
+            st = client.get("/api/settings/autoshutdown").json()
+            self.assertEqual(st["completed"], 1)
+            r = client.post("/api/settings/autoshutdown/cancel")
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertFalse(r.json()["pending"])
+        autoshutdown.configure(False, 1)  # global state: never pollute others
+
     @unittest.skipUnless(sys.platform == "win32", "Windows thread semantics")
     def test_keepawake_foreign_thread_cannot_leak_inhibition(self):
         import threading as _threading
         saved = (keepawake._enabled, keepawake._count, keepawake._active,
                  keepawake._os_on, keepawake._owner_tid, keepawake._home_tid,
-                 keepawake._pending, keepawake._kernel32, keepawake._proc)
+                 keepawake._pending, keepawake._kernel32, keepawake._proc,
+                 keepawake._pending_stop)
 
         class FakeK:
             def __init__(self):
@@ -412,6 +500,7 @@ class JobLifecycleTests(AnimeAppCase):
             keepawake._kernel32 = fake
             keepawake._home_tid = None
             keepawake._pending = False
+            keepawake._pending_stop = False
             keepawake._os_on = False
             keepawake._active = False
             keepawake._count = 0
@@ -424,12 +513,15 @@ class JobLifecycleTests(AnimeAppCase):
             self.assertTrue(keepawake._os_on)
             wt = worker_tid[0]
             main_tid = _threading.get_ident()
-            # Foreign disable: logical off, OS inhibition deferred to owner.
+            # Foreign disable: stop deferred to the owner thread - state
+            # stays truthfully active until the worker applies it.
             keepawake.set_enabled(False)
-            self.assertFalse(keepawake._active)
+            self.assertTrue(keepawake._active)
+            self.assertTrue(keepawake._pending_stop)
             self.assertTrue(keepawake._os_on)
             # Foreign enable: deferred (pending), no OS call from this thread.
             keepawake.set_enabled(True)
+            self.assertFalse(keepawake._pending_stop)
             self.assertEqual([c for c in fake.calls if c[0] == main_tid], [])
             release_evt.set()
             self.assertTrue(worker_done.wait(5))
@@ -447,7 +539,7 @@ class JobLifecycleTests(AnimeAppCase):
             (keepawake._enabled, keepawake._count, keepawake._active,
              keepawake._os_on, keepawake._owner_tid, keepawake._home_tid,
              keepawake._pending, keepawake._kernel32,
-             keepawake._proc) = saved
+             keepawake._proc, keepawake._pending_stop) = saved
 
 
 class StoreAndClientTests(AnimeAppCase):
@@ -504,7 +596,7 @@ class HostedApiWiringTests(AnimeAppCase):
         strings = ["llm_url", "llm_model", "llm_api_key", "vlm_api_model",
                    "image_api_url", "image_api_key", "image_api_model",
                    "video_api_url", "video_api_key", "video_api_model",
-                   "video_lipsync_model", "tts_api_url", "tts_api_key",
+                   "tts_api_url", "tts_api_key",
                    "tts_api_model", "tts_voice"]
         for key in list(selects) + strings:
             self.assertIn(key, by_key, key)
@@ -522,7 +614,6 @@ class HostedApiWiringTests(AnimeAppCase):
         self.assertIn("queue.fal.run", by_key["video_api_url"]["hint"])
         self.assertIn("image_api_key", by_key["video_api_key"]["hint"])
         self.assertIn("minimax/h3/image-to-video", by_key["video_api_model"]["hint"])
-        self.assertIn("fal-ai/echomimic-v3", by_key["video_lipsync_model"]["hint"])
         self.assertIn("voice", by_key["tts_voice"]["hint"].lower())
 
     def test_health_comfy_required_only_for_comfyui_providers(self):
@@ -1183,13 +1274,18 @@ class SingletonAndForeignRenderTests(AnimeAppCase):
         # Dead pid file: stale pid files must not read as a live render.
         (self.root / "render.pid").write_text("999999999", encoding="utf-8")
         self.assertFalse(self.store.has_active())
-        # Live pid (ours stands in for the foreign producer): active,
-        # even with zero jobs in this store.
+        # Live pid whose cmdline verifies as the producer (ours stands in
+        # for the foreign producer): active, even with zero jobs here.
+        # A live pid belonging to anything else is NOT a render (PID
+        # reuse must not wedge every job forever).
         (self.root / "render.pid").write_text(str(os.getpid()), encoding="utf-8")
-        self.assertTrue(self.store.has_active())
-        (self.root / "render.pid").unlink()
-        (self.root / "render.lock").write_text(str(os.getpid()), encoding="utf-8")
-        self.assertTrue(self.store.has_active())
+        self.assertFalse(self.store.has_active())
+        with mock.patch.object(jobs_mod, "_producer_cmdline",
+                               return_value=["python", "episode_producer.py", "12"]):
+            self.assertTrue(self.store.has_active())
+            (self.root / "render.pid").unlink()
+            (self.root / "render.lock").write_text(str(os.getpid()), encoding="utf-8")
+            self.assertTrue(self.store.has_active())
         # Released lock = truncated to empty (producer's idle state).
         (self.root / "render.lock").write_text("", encoding="utf-8")
         self.assertFalse(self.store.has_active())
@@ -1918,7 +2014,7 @@ class ComparisonTests(AnimeAppCase):
             p = img / name
             p.write_bytes(b"png")
             os.utime(p, (mt, mt))
-        for name in ("ch001_scenean03.mp4", "ch001_echo04.mp4",
+        for name in ("ch001_scenean03.mp4", "ch001_h304.mp4",
                      "ch001_ltx05.mp4"):
             (img / name).write_bytes(b"mp4")
         with self.make_client() as client:
@@ -2636,7 +2732,7 @@ class SetupTests(AnimeAppCase):
 class ParityTests(AnimeAppCase):
     """Pipeline-parity surface: platform/continue jobs, cancel-all, schema
     migration, board sheet, new novel, pipeline proxy, supervisor rules,
-    scene grip/no_face."""
+    scene grip."""
 
     def test_platform_and_continue_jobs(self):
         seen = {}
@@ -2689,16 +2785,14 @@ class ParityTests(AnimeAppCase):
         self.assertEqual(job["platform"], "tiktok")
         self.assertEqual(job["kind"], "continue")
 
-    def test_scenes_grip_and_no_face(self):
+    def test_scenes_grip(self):
         (self.novel / "scenes" / "ch001.json").write_text(json.dumps([
             {"scene_number": 1, "narration": "A secret nobody knew was hidden here...",
              "shot_size": "close-up", "mood": "tense", "characters": []},
         ]), encoding="utf-8")
         (self.novel / "images").mkdir(exist_ok=True)
-        (self.novel / "images" / "ch001_echofail01.flag").write_text("x", encoding="utf-8")
         with self.make_client() as client:
             s = client.get("/api/novels/testnovel/chapters/1/scenes").json()["scenes"][0]
-            self.assertTrue(s["no_face"])
             self.assertIsInstance(s["grip"], str)
             self.assertTrue(s["grip"])
 
@@ -3633,11 +3727,11 @@ class SupervisorTests(AnimeAppCase):
         import supervisor as sup_mod
         rows = [
             {"ProcessId": 1, "Name": "python.exe",
-             "CommandLine": r"C:\proj\cosy-server\server.py"},
+             "CommandLine": r"python.exe C:\proj\cosy-server\server.py"},
             {"ProcessId": 2, "Name": "pythonw.exe",
-             "CommandLine": r"C:\proj\cosy-server/server.py --port 5003"},
+             "CommandLine": r"pythonw.exe C:\proj\cosy-server/server.py --port 5003"},
             {"ProcessId": 3, "Name": "python.exe",
-             "CommandLine": r"C:\proj\cosy-server\server.py --port 5004"},
+             "CommandLine": r"python.exe C:\proj\cosy-server\server.py --port 5004"},
             {"ProcessId": 4, "Name": "python.exe",
              "CommandLine": r"C:\proj\other\server.py"},
             {"ProcessId": 5, "Name": "notepad.exe",
@@ -3648,13 +3742,15 @@ class SupervisorTests(AnimeAppCase):
         self.assertEqual(sup_mod._matching_pids(rows, "tts", 5003), [1, 2])
         dash = [
             {"ProcessId": 7, "Name": "python.exe",
-             "CommandLine": r"C:\proj\hermes-skill\scripts\pipeline_server.py"},
+             "CommandLine": r"python.exe C:\proj\hermes-skill\scripts\pipeline_server.py"},
             {"ProcessId": 8, "Name": "python.exe",
              "CommandLine": r"python pipeline_server.py --port 9000"},
             {"ProcessId": 9, "Name": "python.exe",
              "CommandLine": r"python some_pipeline_server.py"},
+            {"ProcessId": 13, "Name": "python.exe",
+             "CommandLine": r'python.exe "C:\Users\aayus\Videos\Anime Series\hermes-skill\scripts\pipeline_server.py"'},
         ]
-        self.assertEqual(sup_mod._matching_pids(dash, "dashboard", 8000), [7])
+        self.assertEqual(sup_mod._matching_pids(dash, "dashboard", 8000), [7, 13])
         llama = [
             {"ProcessId": 10, "Name": "llama-server.exe",
              "CommandLine": "llama-server.exe --port 8080 -m m.gguf"},
@@ -3685,7 +3781,9 @@ class SupervisorTests(AnimeAppCase):
             starter_fn=lambda w: starts.append(dict(w)),
             port_open_fn=lambda p: False, comfy_exists_fn=lambda: False,
             now_fn=lambda: 5000.0)
-        self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})
+        with mock.patch.object(jobs_mod, "_producer_cmdline",
+                               return_value=["python", "episode_producer.py", "12"]):
+            self.assertEqual(sup.tick(), {"comfyui": True, "dashboard": True})
         # Foreign pid dead: the same tick shape now respawns llama/TTS.
         (self.root / "render.pid").write_text("999999999", encoding="utf-8")
         sup2 = Supervisor(

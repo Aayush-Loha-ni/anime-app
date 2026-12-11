@@ -89,10 +89,6 @@ generation:
   face_check_retry_offset: 50000
   face_check_max_reframes: 4
 
-  # Lip-sync
-  lipsync_engine: "echo"
-  echo_enabled: true
-
 # ponytail (2026-09-29): the `t2i:` block that used to live here was NEVER
 # merged into CONFIG and contradicted config.json (cfg 7.0 vs image_cfg 1.0,
 # steps 28 vs auto_tune.image_steps 25, euler_ancestral vs image_sampler

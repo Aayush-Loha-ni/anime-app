@@ -154,9 +154,22 @@ def _matching_pids(rows, svc, port):
         else:
             if not name.startswith("python"):
                 continue
-            tail = r"cosy-server[\\/]server\.py" if svc == "tts" \
-                else r"(?:^|[\s\"'])(?:[^\s\"']*[\\/])?pipeline_server\.py"
-            if not re.search(tail, cmd, re.I):
+            script = "cosy-server/server.py" if svc == "tts" \
+                else "pipeline_server.py"
+            # The script must be the launched program (first non-flag
+            # argv token), not merely mentioned in another tool's args
+            # ("python watcher.py pipeline_server.py" owns nothing).
+            import shlex
+            try:
+                tokens = [t.strip("\"'").replace("\\", "/")
+                          for t in shlex.split(cmd, posix=False)]
+            except ValueError:
+                tokens = re.findall(r'[^\s"\']+', cmd.replace("\\", "/"))
+            pos = 2 if len(tokens) > 1 and tokens[1].startswith("-") else 1
+            if len(tokens) <= pos:
+                continue
+            target = tokens[pos]
+            if target != script and not target.endswith("/" + script):
                 continue
             m = _PORT_ARG.search(cmd)
             if m and int(m.group(1)) != port:

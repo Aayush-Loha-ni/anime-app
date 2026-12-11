@@ -121,7 +121,7 @@ class AtempoBehaviourTests(unittest.TestCase):
 
 
 class VariableGapTests(unittest.TestCase):
-    """_concat_wavs is shared with the lip-sync and assembly paths, so the
+    """_concat_wavs is shared with the assembly path, so the
     variable-gap behaviour needs pinning rather than just a signature check."""
 
     def setUp(self):

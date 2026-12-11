@@ -31,7 +31,7 @@ from pathlib import Path
 # json_util is stdlib-only, so a top-level import cannot cycle back into
 # pipeline.* — unlike importing episode_producer, which the note above this
 # import block is about.
-from json_util import dump_json_atomic
+from json_util import FileLock, dump_json_atomic
 
 _ep = None
 
@@ -645,15 +645,18 @@ def evolve_quality():
         # recording a change that never reached config.json — and the
         # cooldown then suppressed the retry for the next 2 renders.
         try:
-            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                disk = json.load(f)
-            disk["auto_tune"] = tune
-            # Shared atomic writer. with_suffix(".tmp") replaced the LAST
-            # suffix, so any config named config.prod.json became
-            # config.prod.tmp — and, more importantly, this hand-rolled pair
-            # had no fsync and no raise, so a failed swap left the owner
-            # believing a new config was on disk.
-            dump_json_atomic(CONFIG_FILE, disk, indent=2)
+            # Same cross-process lock the dashboard saves use (config.lock):
+            # the read-modify-write window must not clobber a racing save.
+            with FileLock(CONFIG_FILE.with_suffix(".lock"), blocking=True, timeout=15):
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    disk = json.load(f)
+                disk["auto_tune"] = tune
+                # Shared atomic writer. with_suffix(".tmp") replaced the LAST
+                # suffix, so any config named config.prod.json became
+                # config.prod.tmp — and, more importantly, this hand-rolled pair
+                # had no fsync and no raise, so a failed swap left the owner
+                # believing a new config was on disk.
+                dump_json_atomic(CONFIG_FILE, disk, indent=2)
         except Exception as e:
             _log(f"  [WARN] Could not persist auto-tune: {e}")
             return

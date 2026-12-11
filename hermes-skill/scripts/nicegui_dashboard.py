@@ -16,14 +16,14 @@ _PHASE_PLAIN = {
     "starting": "Starting", "script": "Writing the script",
     "characters": "Drawing characters", "voice": "Recording voices",
     "images": "Making pictures", "clips": "Animating scenes",
-    "cooling": "Cooling down", "talking": "Talking heads",
+    "cooling": "Cooling down",
     "assembly": "Putting it together", "done": "Finished",
     "error": "Stopped with a problem", "stopped": "Stopped",
     "idle": "Nothing rendering yet",
 }
 
 _STEPPER_PHASES = ["starting", "script", "characters", "voice", "images",
-                   "clips", "cooling", "talking", "assembly"]
+                   "clips", "cooling", "assembly"]
 
 _SVC_PLAIN = {"llm": "Story writer", "comfyui": "Picture maker", "tts": "Voice maker"}
 
@@ -46,11 +46,6 @@ _SETTING_SELECT_LABELS = {
         "youtube": "YouTube (wide)", "landscape": "Wide screen (16:9)",
         "tiktok": "TikTok (tall)", "reels": "Reels (tall)",
         "shorts": "Shorts (tall)", "vertical": "Tall phone video",
-    },
-    "lipsync_engine": {
-        "echo": "Animate a still picture so it talks",
-        "latentsync": "Adjust the lips in an existing clip",
-        "s2v": "Speech-to-video fallback",
     },
     "quality": {"fast": "Fast draft", "final": "Final (best quality)"},
 }
@@ -806,7 +801,7 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                     _step_titles = {"starting": "Start", "script": "Script",
                                     "characters": "Characters", "voice": "Voice",
                                     "images": "Pictures", "clips": "Clips",
-                                    "cooling": "Cooling", "talking": "Talking heads",
+                                    "cooling": "Cooling",
                                     "assembly": "Assemble"}
                     with ui.stepper(value="starting").props("horizontal").classes("w-full") as _stepper:
                         for _ph in _STEPPER_PHASES:
@@ -1137,8 +1132,11 @@ def mount_v3(app, base=BASE, mount_path="/v3"):
                 start_dlg.close()
                 ov = _overrides_from_controls(els["ov_speed"].value, els["ov_style"].value)
                 async with httpx.AsyncClient() as client:
+                    # Server-side start awaits preflight + service start
+                    # (up to 120s); the 60s default would report failure
+                    # while the start is still in flight.
                     res = await _api_post(client, base, "/api/start",
-                                          _start_payload(ch, nid, ov))
+                                          _start_payload(ch, nid, ov), timeout=150)
                 if res.get("started"):
                     _switch_tab(tab_progress)
                 await _say(f"Rendering chapter {ch} — you can close this browser tab; rendering keeps going while the Studio server stays running."

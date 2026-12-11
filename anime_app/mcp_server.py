@@ -217,7 +217,9 @@ async def anime_download_kit(job_id: str,
             os.environ.get("ANIME_APP_KIT_DIR") or Path.cwd())
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / _kit_filename(resp, job_id)
-        dest.write_bytes(resp.content)
+        _tmp = dest.with_name(dest.name + ".tmp")
+        _tmp.write_bytes(resp.content)
+        _tmp.replace(dest)  # never truncate a good kit mid-write
         return {"path": str(dest), "size": len(resp.content)}
 
 

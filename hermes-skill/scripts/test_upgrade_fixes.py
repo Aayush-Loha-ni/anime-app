@@ -231,22 +231,6 @@ class FpsSingleSourceTests(unittest.TestCase):
         self.assertIn('CONFIG.get("fps"', body)
         self.assertNotIn("abs(fps - 24)", body)
 
-    def test_echo_fingerprint_tracks_echo_fps(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "_echo_fingerprint")
-        body = ast.get_source_segment(src, fn)
-        self.assertIn('CONFIG.get("echo_fps"', body)
-
-    def test_echo_frames_uses_echo_fps(self):
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef) and n.name == "_echo_frames")
-        body = ast.get_source_segment(src, fn)
-        self.assertIn('echo_fps', body)
-
     def test_no_bare_24_fps_literals_in_hot_paths(self):
         src = Path(ep.__file__).read_text(encoding="utf-8")
         # the concrete regressions we fixed
@@ -765,18 +749,6 @@ class CleanChapterTests(unittest.TestCase):
 
 class SecondPassFixTests(unittest.TestCase):
     """Bugs found by the quality pass after the first round."""
-
-    def test_echo_fingerprint_still_path_is_not_indexed(self):
-        """_newest() returns a str, so `[-1]` took the LAST CHARACTER.
-        This crashed every talking-head scene after all GPU spend."""
-        src = Path(ep.__file__).read_text(encoding="utf-8")
-        tree = ast.parse(src)
-        fn = next(n for n in ast.walk(tree)
-                  if isinstance(n, ast.FunctionDef)
-                  and n.name == "_produce_inner")
-        body = ast.get_source_segment(src, fn)
-        self.assertNotIn("_comp[-1]", body)
-        self.assertNotIn("_newest(...)[-1]", body)
 
     def test_no_still_pan_fallback_exists_anymore(self):
         """A ComfyUI outage produced still-pans and published them as a
@@ -1541,52 +1513,6 @@ class ColourConsistencyTests(unittest.TestCase):
         self.assertIn('"colour_grade"', body)
         self.assertIn("grade_applied", body)
         self.assertIn("grade_rejected", body)
-
-
-class InterpolationTests(unittest.TestCase):
-    """The gate was `fps < 20` where fps is the OUTPUT rate we ask the
-    encoder for (echo_fps, 24) — so RIFE never ran, ever."""
-
-    def _clip(self, tmp, name, rate, n=12):
-        out = tmp / name
-        proc = subprocess.run(
-            [ep.CONFIG["ffmpeg"], "-y", "-v", "error", "-f", "rawvideo",
-             "-pix_fmt", "rgb24", "-s", "64x64", "-r", str(rate), "-i", "-",
-             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
-             "-pix_fmt", "yuv420p", str(out)],
-            input=bytes((90, 90, 90)) * (64 * 64 * n), capture_output=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr[-200:])
-        return out
-
-    def test_video_fps_duration_reads_real_values(self):
-        tmp = Path(tempfile.mkdtemp())
-        try:
-            fps, dur = ep.video_fps_duration(self._clip(tmp, "a.mp4", 24))
-            self.assertAlmostEqual(fps, 24, delta=0.5)
-            self.assertAlmostEqual(dur, 0.5, delta=0.1)
-        finally:
-            _rmtree(tmp)
-
-    def test_video_fps_duration_zero_on_junk(self):
-        self.assertEqual(ep.video_fps_duration(Path("nope.mp4")), (0.0, 0.0))
-
-    def test_frames_to_clip_no_longer_gates_on_output_fps(self):
-        import ast as _ast
-        src = (HERE / "episode_producer.py").read_text(encoding="utf-8")
-        tree = _ast.parse(src)
-        fn = next(n for n in _ast.walk(tree)
-                  if isinstance(n, _ast.FunctionDef)
-                  and n.name == "frames_to_clip")
-        # check the CODE, not the comment that explains the old bug
-        assigned = {t.id for n in _ast.walk(fn)
-                    if isinstance(n, _ast.Assign)
-                    for t in n.targets if isinstance(t, _ast.Name)}
-        self.assertIn("needed", assigned)
-        self.assertIn("delivered", assigned)
-        self.assertNotIn("native_fps", assigned,
-                         "the self-referential native_fps gate is back")
-        body = _ast.get_source_segment(src, fn)
-        self.assertNotIn("if fps < 20 and rife_double", body)
 
 
 class TtsSegmentationTests(unittest.TestCase):
@@ -2473,7 +2399,7 @@ class FlowMatchSamplerTests(unittest.TestCase):
 
     def _ksamplers(self):
         """Every dict whose class_type is KSampler, unparsed. Node id "5" is
-        not enough — Echo_Sampler also lives at id 5."""
+        not enough — other samplers also live at id 5 in other graphs."""
         import ast as _ast
         src = Path(ep.__file__).read_text(encoding="utf-8")
         # still-workflow KSamplers moved to pipeline/comfy_workflows.py

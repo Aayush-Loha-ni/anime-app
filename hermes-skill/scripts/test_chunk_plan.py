@@ -90,6 +90,48 @@ class ChunkPlanTests(_CapPatch, unittest.TestCase):
             self.assertEqual(ep._clip_strategy(), "limited")
 
 
+def _sent_scene(dur, sentences, num=1):
+    word = " ".join(["word"] * 30)
+    scene = _scene(dur, num=num)
+    scene["narration"] = " ".join(f"{word}." for _ in range(sentences))
+    return scene
+
+
+class SentenceChunkTests(_CapPatch, unittest.TestCase):
+    def test_cuts_at_sentence_boundaries_not_the_clock(self):
+        # Three equal sentences over 12s: the old equal split cut at 6s
+        # (mid-sentence-2); boundaries put chunk 1 after sentence 1 (~4s).
+        plan = ep._clip_chunk_plan(_sent_scene(12.0, 3), strategy="chunked",
+                                   chunk_seconds=5.0)
+        self.assertEqual(len(plan), 2)
+        self.assertAlmostEqual(plan[0]["duration"], 4.0, places=1)
+        self.assertAlmostEqual(plan[1]["duration"], 8.0, places=1)
+        self.assertAlmostEqual(sum(c["duration"] for c in plan), 12.0)
+
+    def test_single_sentence_falls_back_to_equal_split(self):
+        # No internal boundary exists; the balanced split is unchanged.
+        plan = ep._clip_chunk_plan(_sent_scene(10.0, 1), strategy="chunked",
+                                   chunk_seconds=5.0)
+        self.assertEqual([c["duration"] for c in plan], [5.0, 5.0])
+
+    def test_no_text_falls_back_to_equal_split(self):
+        plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
+                                   chunk_seconds=5.0)
+        self.assertEqual([c["duration"] for c in plan], [5.0, 5.0])
+
+    def test_sentence_boundaries_off_restores_equal_split(self):
+        with mock.patch.dict(ep.CONFIG, {"clip_sentence_boundaries": False}):
+            plan = ep._clip_chunk_plan(_sent_scene(12.0, 3), strategy="chunked",
+                                       chunk_seconds=5.0)
+        self.assertEqual([c["duration"] for c in plan], [6.0, 6.0])
+
+    def test_limited_still_holds_odd_sentence_chunks(self):
+        plan = ep._clip_chunk_plan(_sent_scene(12.0, 3), strategy="limited",
+                                   chunk_seconds=3.0)
+        self.assertEqual([c["kind"] for c in plan], ["gen", "hold", "gen"])
+        self.assertAlmostEqual(sum(c["duration"] for c in plan), 12.0)
+
+
 class ChunkSignatureTests(_CapPatch, unittest.TestCase):
     def test_signature_tracks_still_content(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",

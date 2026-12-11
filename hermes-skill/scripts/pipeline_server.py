@@ -65,6 +65,7 @@ from pipeline.director_package import load_director_package, save_director_packa
 from pipeline.preflight import check_rights, check_director_package
 from pipeline.viral_narration import scene_grip
 from pipeline.novels import get_novel, list_novels, create_novel, DEFAULT_NOVEL_ID
+from json_util import FileLock
 
 app = FastAPI(title="Anime Creator Studio")
 limiter = Limiter(key_func=get_remote_address, default_limits=["60/minute"])
@@ -229,7 +230,9 @@ def _chapter_list(novel=None):
             nums.add(int(m.group(1)))
     out = []
     for n in sorted(nums):
-        vids = sorted(novel.videos_dir().glob(f"ch{n:03d}_*.mp4"))
+        vids = sorted(p for p in novel.videos_dir().glob(f"ch{n:03d}_*.mp4")
+                      if ".candidate." not in p.name
+                      and not re.search(r"\.v\d+\.mp4$", p.name))
         out.append({"chapter": n, "done": bool(vids),
                     "video": vids[-1].name if vids else None,
                     "novel": novel.id, "novel_title": novel.title})
@@ -256,28 +259,6 @@ def _approval_hints(novel, chapter: int):
     except Exception:
         pass
     return hints
-
-
-def _lip_sync_hint():
-    """One plain preflight hint when lip-sync is on but its pack is missing.
-
-    Only the CACHED probe result counts: _echo_nodes_available() probes
-    ComfyUI /object_info (60s timeout, multi-MB body) and preflight must
-    never add that latency — or fail because ComfyUI is down. Unprobed is
-    unknown, so no hint; the render itself still logs the pack warning.
-    """
-    try:
-        cfg = getattr(ep, "CONFIG", {}) or {}
-        if not cfg.get("echo_enabled", True):
-            return None
-        cache = getattr(ep, "_echo_node_cache", {}) or {}
-        if cache.get("ok") is False:
-            return ("Talking-head lip-sync is turned on but its pack isn't "
-                    "installed — dialogue scenes will use still clips. "
-                    "Install EchoMimic or turn it off in Settings.")
-    except Exception:
-        return None
-    return None
 
 
 def _preflight_reason(novel, chapter: int) -> str:
@@ -658,7 +639,7 @@ async def api_status(request: Request, novel: str = DEFAULT_NOVEL_ID):
 
     vids = sorted((p for p in novel_obj.videos_dir().glob("ch*.mp4")
                    if ".candidate." not in p.name and not re.search(r"\.v\d+\.mp4$", p.name)),
-                  key=lambda p: p.stat().st_mtime)
+                  key=lambda p: _mtime_or_0(p))
 
     # Active tasks
     active_tasks = [_task_dict(t) for t in tasks.active()]
@@ -787,7 +768,9 @@ async def api_tasks_cancel_all(request: Request):
 # ---------------------------------------------------------------------------
 
 def _validate_overrides(overrides):
-    """Clean per-render overrides: unknown key/invalid select -> 400, numeric clamped."""
+    """Clean per-render overrides: unknown keys skipped (stale tabs from
+    before a settings change must not fail a whole job), invalid select
+    for a known key -> 400, numeric clamped."""
     if overrides is None:
         return None
     if not isinstance(overrides, dict):
@@ -814,11 +797,13 @@ def _validate_overrides(overrides):
             clean[key] = merged
             continue
         spec = specs.get(key)
-        if not spec:
-            raise HTTPException(400, f"Unknown override key: {key!r}")
+        if not spec or spec.get("group") in ("APIs", "Publish"):
+            continue
         t = spec["type"]
         try:
             if t == "bool":
+                if isinstance(v, (dict, list)):
+                    raise ValueError("bool is not structured")
                 v = v.lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
             elif t == "int":
                 if isinstance(v, bool):
@@ -835,6 +820,8 @@ def _validate_overrides(overrides):
                 if v not in spec["options"]:
                     raise HTTPException(400, f"Must be one of {spec['options']} for {key}")
             elif t == "string":
+                if isinstance(v, (dict, list)):
+                    raise ValueError("string is not structured")
                 v = str(v)
         except HTTPException:
             raise
@@ -1335,8 +1322,6 @@ async def api_gallery(chapter: int = 1, scene: int = 1,
     # All clips
     clips = sorted(img_dir.glob(f"{ch}_{sn}*_an*.mp4"))
     if not clips:
-        clips = sorted(img_dir.glob(f"{ch}_echo{scene:02d}.mp4"))
-    if not clips:
         clips = sorted(img_dir.glob(f"{ch}_h3{scene:02d}.mp4"))
     if not clips:
         clips = sorted(img_dir.glob(f"{ch}_ltx{scene:02d}.mp4"))
@@ -1525,12 +1510,6 @@ SETTINGS_SCHEMA = [
     {"key": "narration_only", "group": "Voice", "label": "Single narrator voice",
      "hint": "ON = one narrator voice for the whole episode. OFF = a different voice for each character's dialogue.",
      "type": "bool"},
-    {"key": "lipsync_engine", "group": "Voice", "label": "Lip-sync engine",
-     "hint": "echo = a still portrait talks along with the voice (default). latentsync = syncs the lips on an existing video clip. s2v = speech-to-video backup.",
-     "type": "select", "options": ["echo", "latentsync", "s2v"]},
-    {"key": "echo_enabled", "group": "Voice", "label": "Animate talking heads",
-     "hint": "Takes a still close-up face + voice audio → talking video. Best for portrait shots. Skips automatically when no face detected.",
-     "type": "bool"},
     {"key": "music_volume", "group": "Audio", "label": "Music bed volume",
      "hint": "0 = silent tails (by design). 0.15 = gentle bed under voice.",
      "type": "float", "min": 0.0, "max": 0.5},
@@ -1615,9 +1594,6 @@ SETTINGS_SCHEMA = [
     {"key": "video_api_model", "group": "APIs", "label": "Video API model",
      "hint": "Default minimax/h3/image-to-video.",
      "type": "string"},
-    {"key": "video_lipsync_model", "group": "APIs", "label": "Lip-sync model",
-     "hint": "Default fal-ai/echomimic-v3.",
-     "type": "string"},
     {"key": "tts_provider", "group": "APIs", "label": "Voice (TTS) provider",
      "hint": "Local = the cloned-voice server on this machine. Hosted = an API voice service.",
      "type": "select", "options": ["local", "openai-compatible", "elevenlabs"]},
@@ -1656,8 +1632,36 @@ def _read_disk_config():
     try:
         with open(ep.CONFIG_FILE, encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
-        return {}
+    except FileNotFoundError:
+        return {}  # first save on a fresh install creates the file
+    except Exception as e:
+        # Never fall back to {} here: every save writes the dict back, so
+        # a corrupt/unreadable file would be replaced by a one-key stub
+        # and the rest of the configuration silently lost.
+        raise HTTPException(500, f"config.json is unreadable ({e}) - "
+                                 "fix or restore it before saving settings")
+
+
+def _config_disk_lock():
+    """Cross-process lock for config read-modify-write cycles. The atomic
+    writer's own lock only serializes the final swap, not the window
+    between read and write where a concurrent save (or the producer's
+    auto-tuner) can be silently clobbered."""
+    return FileLock(ep.CONFIG_FILE.with_suffix(".lock"), blocking=True, timeout=15)
+
+
+def _mtime_or_0(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _scene_num(s, i):
+    try:
+        return int(s.get("scene_number"))
+    except (TypeError, ValueError):
+        return i + 1
 
 
 _SECRET_MASK = "********"
@@ -1782,6 +1786,8 @@ async def api_settings_set(request: Request, req: SettingsReq):
     try:
         t = spec["type"]
         if t == "bool":
+            if isinstance(v, (dict, list)):
+                raise ValueError("bool is not structured")
             if isinstance(v, str):
                 v = v.lower() in ("1", "true", "yes", "on")
             v = bool(v)
@@ -1801,6 +1807,8 @@ async def api_settings_set(request: Request, req: SettingsReq):
             if v not in spec["options"]:
                 raise HTTPException(400, f"Must be one of {spec['options']}")
         elif t == "string":
+            if isinstance(v, (dict, list)):
+                raise ValueError("string is not structured")
             v = str(v) if v is not None else ""
     except HTTPException:
         raise
@@ -1808,9 +1816,10 @@ async def api_settings_set(request: Request, req: SettingsReq):
         raise HTTPException(400, f"Bad value for {req.key}")
     cfg_path = ep.CONFIG_FILE
     try:
-        disk = _read_disk_config()
-        disk[req.key] = v
-        ep._atomic_write_json(cfg_path, disk, indent=2)
+        with _config_disk_lock():
+            disk = _read_disk_config()
+            disk[req.key] = v
+            ep._atomic_write_json(cfg_path, disk, indent=2)
     except Exception as e:
         raise HTTPException(500, f"Could not save config: {e}")
     live_applied = True
@@ -1873,6 +1882,8 @@ def _clean_setting_value(spec, v):
     key, t = spec["key"], spec["type"]
     try:
         if t == "bool":
+            if isinstance(v, (dict, list)):
+                raise ValueError("bool is not structured")
             if isinstance(v, str):
                 v = v.lower() in ("1", "true", "yes", "on")
             v = bool(v)
@@ -1976,13 +1987,14 @@ async def api_settings_batch(request: Request, req: SettingsBatchReq):
             clamped = True
     cfg_path = ep.CONFIG_FILE
     try:
-        disk = _read_disk_config()
-        if "voice_speeds" in clean:
-            merged = dict(disk.get("voice_speeds") or {}) if isinstance(disk.get("voice_speeds"), dict) else {}
-            merged.update(clean["voice_speeds"])
-            clean["voice_speeds"] = merged
-        disk.update(clean)
-        ep._atomic_write_json(cfg_path, disk, indent=2)
+        with _config_disk_lock():
+            disk = _read_disk_config()
+            if "voice_speeds" in clean:
+                merged = dict(disk.get("voice_speeds") or {}) if isinstance(disk.get("voice_speeds"), dict) else {}
+                merged.update(clean["voice_speeds"])
+                clean["voice_speeds"] = merged
+            disk.update(clean)
+            ep._atomic_write_json(cfg_path, disk, indent=2)
     except Exception as e:
         raise HTTPException(500, f"Could not save config: {e}")
     live_applied = True
@@ -2081,17 +2093,22 @@ async def api_set_engine(req: EngineConfigReq):
     # fails on. Write-only decoration is worse than no decoration.
 
     # config.json is what the render actually reads.
-    disk = ep.read_json_file(ep.CONFIG_FILE, {}) or {}
-    disk["video_engine"] = req.engine
-    disk["quality"] = req.quality
     try:
-        ep._atomic_write_json(ep.CONFIG_FILE, disk, indent=2)
+        with _config_disk_lock():
+            disk = _read_disk_config()
+            disk["video_engine"] = req.engine
+            disk["quality"] = req.quality
+            ep._atomic_write_json(ep.CONFIG_FILE, disk, indent=2)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"config.json not written: {e}") from e
-    # Live-update this process so the NEXT render here uses it too.
-    ep.CONFIG["video_engine"] = req.engine
-    ep.CONFIG["quality"] = req.quality
-    ep._validate_config(ep.CONFIG, getattr(ep, "_DEFAULTS", {}))
+    # Live-update this process so the NEXT render here uses it too —
+    # unless one is running, which keeps its snapshot (settings-save rule).
+    if not _live_render():
+        ep.CONFIG["video_engine"] = req.engine
+        ep.CONFIG["quality"] = req.quality
+        ep._validate_config(ep.CONFIG, getattr(ep, "_DEFAULTS", {}))
     effective = ep.CONFIG.get("quality")
     return {"video_engine": ep.CONFIG.get("video_engine"), "quality": effective,
             "requested_quality": req.quality,
@@ -2120,9 +2137,6 @@ async def api_preflight(request: Request, chapter: int = 1,
         hints.append(f"No chapter text found for Ch {chapter}.")
     if not scenes_file.exists():
         hints.append("No script yet — one will be written on first render (takes a few minutes).")
-    lip_hint = _lip_sync_hint()
-    if lip_hint:
-        hints.append(lip_hint)
     pf = (await asyncio.to_thread(ep.preflight, chapter, novel=novel)) if (txt and ok) else False
     if txt and ok and not pf:
         approval = _approval_hints(n, chapter)
@@ -2192,7 +2206,7 @@ async def api_approve_all(request: Request, req: ApproveAllReq):
     chapters = req.chapters or [d["chapter"] for d in _chapter_list(n)]
     approved_dirs = []
     m = load_rights_manifest(n.root)
-    _approve_rights_manifest(m, now)
+    _approve_rights_manifest(m, now, n.root)
     for chapter in chapters:
         dp = n.scenes_dir() / f"ch{chapter:03d}_director.json"
         if not dp.exists():
@@ -2248,22 +2262,19 @@ async def api_scenes_status(chapter: int = 1, novel: str = DEFAULT_NOVEL_ID):
     for i, s in enumerate(scenes):
         if not isinstance(s, dict):
             continue
-        num = s.get("scene_number", i + 1)
+        num = _scene_num(s, i)
         stills = [p for p in n.images_dir().glob(f"ch{chapter:03d}_s{num:02d}_*.png")
                   if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
         clips = [p for p in n.images_dir().glob(f"ch{chapter:03d}_*an{num:02d}.mp4")]
-        if not clips:
-            clips = [p for p in n.images_dir().glob(f"ch{chapter:03d}_echo{num:02d}.mp4")]
         if not clips:
             clips = [p for p in n.images_dir().glob(f"ch{chapter:03d}_h3{num:02d}.mp4")]
         if not clips:
             clips = [p for p in n.images_dir().glob(f"ch{chapter:03d}_ltx{num:02d}.mp4")]
         voice = n.voice_dir() / f"ch{chapter:03d}_s{num:02d}.wav"
-        echofail = (n.images_dir() / f"ch{chapter:03d}_echofail{num:02d}.flag").exists()
         line = s.get("narration") or s.get("dialogue") or ""
         out.append({"scene": num,
                     "has_still": bool(stills), "has_clip": bool(clips),
-                    "has_voice": voice.exists(), "no_face": echofail,
+                    "has_voice": voice.exists(),
                     "grip": scene_grip(str(line), num == 1),
                     "shot": s.get("shot_size", ""), "mood": s.get("mood", ""),
                     "characters": s.get("characters", []),
@@ -2323,13 +2334,13 @@ async def api_workbench(chapter: int = 1, novel: str = DEFAULT_NOVEL_ID):
     for i, s in enumerate(scenes):
         if not isinstance(s, dict):
             continue
-        num = s.get("scene_number", i + 1)
+        num = _scene_num(s, i)
         st = stat.get(num, {})
         stills = [p for p in n.images_dir().glob(f"ch{chapter:03d}_s{num:02d}_*.png")
                   if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name]
         # filenames end in uuid4().hex, so sorted()[-1] is a RANDOM still.
         # Newest by mtime, same rule as the producer's _newest().
-        newest = max(stills, key=lambda p: (p.stat().st_mtime, p.name)) if stills else None
+        newest = max(stills, key=lambda p: (_mtime_or_0(p), p.name)) if stills else None
         cards.append({"scene": num,
                       "narration": s.get("narration", ""), "dialogue": s.get("dialogue", ""),
                       "image_prompt": s.get("image_prompt", ""),
@@ -2343,7 +2354,7 @@ async def api_workbench(chapter: int = 1, novel: str = DEFAULT_NOVEL_ID):
                       "characters": s.get("characters", []),
                       "still": newest.name if newest else None,
                       "has_clip": bool(st.get("has_clip")), "has_voice": bool(st.get("has_voice")),
-                      "no_face": bool(st.get("no_face")), "pinned": str(num) in pins})
+                      "pinned": str(num) in pins})
     try:
         with open(ROOT / "quality_log.json", encoding="utf-8") as f:
             hist = json.load(f)
@@ -2459,13 +2470,15 @@ async def api_tuning_ledger(req: TuningLedgerReq):
     new = max(2, min(6, int(target.get("new", 4))))
     cfg_path = ep.CONFIG_FILE
     try:
-        disk = _read_disk_config()
-        disk["face_check_max_reframes"] = new
-        ep._atomic_write_json(cfg_path, disk, indent=2)
+        with _config_disk_lock():
+            disk = _read_disk_config()
+            disk["face_check_max_reframes"] = new
+            ep._atomic_write_json(cfg_path, disk, indent=2)
     except Exception as e:
         raise HTTPException(500, f"Could not save config: {e}")
     try:
-        ep.CONFIG["face_check_max_reframes"] = new
+        if not _live_render():
+            ep.CONFIG["face_check_max_reframes"] = new
     except Exception:
         pass
     target["outcome"] = "accepted"

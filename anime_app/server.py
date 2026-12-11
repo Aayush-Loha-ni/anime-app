@@ -37,6 +37,7 @@ try:
 except ImportError:  # starlette >= 0.37 renamed it
     from starlette.background import BackgroundTask as Background
 
+import autoshutdown
 import clients
 import keepawake
 import ledger as ledger_mod
@@ -101,18 +102,17 @@ def _kit_serve_done(path, consume):
 
 
 class _LocalOnlyMiddleware:
-    """Pure-ASGI guard: mutating requests must be same-site/local --
-    Host (port stripped) and any Origin hostname must be in
-    {127.0.0.1, localhost, testserver}. GETs untouched. A cross-site
-    form/fetch from a malicious page has neither (its Host may still
-    pass via DNS rebinding, but its Origin gives it away)."""
+    """Pure-ASGI guard: requests must be same-site/local -- Host (port
+    stripped) is always checked, and any Origin hostname must be in
+    {127.0.0.1, localhost, testserver}. The Host check applies to GETs
+    too: under DNS rebinding a malicious page's Host still passes its
+    own hostname, which is exactly how it would read local files."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and scope.get("method") in (
-                "POST", "PUT", "PATCH", "DELETE"):
+        if scope.get("type") == "http":
             headers = {}
             for k, v in scope.get("headers", []):
                 headers[k.decode("latin-1").lower()] = v.decode("latin-1")
@@ -276,13 +276,13 @@ PLATFORM_CHOICES = {"youtube", "landscape", "tiktok", "vertical",
                     "reels", "shorts"}
 
 # Timings labels: perf_log keys are note_phase numbers ("3", "2b", ...);
-# progress_live phases are set_progress names ("images", "talking", ...).
+# progress_live phases are set_progress names ("images", "clips", ...).
 _PERF_LABELS = {"0": "Preflight", "1": "Script", "1.5": "Director",
                 "2": "Voice", "2b": "Timing", "3": "Stills", "4": "Clips",
-                "5": "Talking heads", "6": "Subtitles", "7": "Assembly",
+                "6": "Subtitles", "7": "Assembly",
                 "8": "Rating", "9": "Release", "done": "Finish"}
 _PROGRESS_LABELS = {"script": "Script", "voice": "Voice", "images": "Stills",
-                    "clips": "Clips", "talking": "Talking heads",
+                    "clips": "Clips",
                     "assembly": "Assembly", "characters": "Characters",
                     "cooling": "Cooling", "starting": "Starting",
                     "done": "Done", "stopped": "Stopped", "error": "Error"}
@@ -346,6 +346,11 @@ class DownloadReq(BaseModel):
 
 class KeepAwakeReq(BaseModel):
     enabled: bool
+
+
+class AutoShutdownReq(BaseModel):
+    enabled: bool
+    after: int = Field(default=1, ge=1, le=999)
 
 
 class CloneAnalyzeReq(BaseModel):
@@ -586,6 +591,18 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
     dest = kit_dir / f"{job['id']}.zip"
     srt = output.with_suffix(".srt")
     script = novel.scenes_dir() / f"ch{job['chapter']:03d}.json"
+
+    def _contained(p, parent):
+        # Sidecars are zipped by path as-is; a symlink escaping the novel
+        # folder (e.g. from an extracted pack) must not smuggle outside
+        # files (config.json with API keys) into the kit.
+        try:
+            return parent.resolve() in p.resolve().parents
+        except OSError:
+            return False
+
+    srt_ok = srt.is_file() and _contained(srt, novel.videos_dir())
+    script_ok = script.is_file() and _contained(script, novel.scenes_dir())
     # Cache is stale if ANY input is newer than the kit (mp4 alone missed
     # regenerated subs/scenes). A kit built while ffmpeg/llama were down
     # keeps its gaps until an input changes -- refresh=1 forces a rebuild.
@@ -648,9 +665,9 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
                 cover = cand
         if cover is None:
             missing.append("cover.jpg (ffmpeg frame extract failed)")
-        if not srt.is_file():
+        if not srt_ok:
             missing.append("subs.srt (no sidecar written by the producer)")
-        if not script.is_file():
+        if not script_ok:
             missing.append("script.json (no scenes file)")
         manifest = "".join(f"missing: {m}\n" for m in missing)
         with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
@@ -664,9 +681,9 @@ def build_kit(job, root=None, kit_dir=None, refresh=False):
                 shutil.copyfileobj(_src, _dst, 1024 * 1024)
             if cover:
                 z.write(cover, arcname="cover.jpg")
-            if srt.is_file():
+            if srt_ok:
                 z.write(srt, arcname="subs.srt")
-            if script.is_file():
+            if script_ok:
                 z.write(script, arcname="script.json")
             z.writestr("copy.txt", copy_txt + ("\n" + manifest if manifest else ""))
     # Atomic publish; a reader streaming the previous kit can block the
@@ -835,6 +852,20 @@ def _register_static_setup_routes(app, root, service_starter):
         keepawake.set_enabled(req.enabled)
         return {"enabled": keepawake.is_enabled()}
 
+    @app.get("/api/settings/autoshutdown")
+    def autoshutdown_get():
+        return autoshutdown.state()
+
+    @app.post("/api/settings/autoshutdown")
+    def autoshutdown_setting(req: AutoShutdownReq):
+        autoshutdown.configure(req.enabled, req.after)
+        return autoshutdown.state()
+
+    @app.post("/api/settings/autoshutdown/cancel")
+    def autoshutdown_cancel():
+        autoshutdown.cancel_pending()
+        return autoshutdown.state()
+
     @app.get("/api/setup/status")
     def setup_status():
         return setup_mod.detect(root=root)
@@ -948,9 +979,13 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             except Exception:
                 logger.exception("eager service start skipped")
         yield
+        # Store first: it writes stop.requested and kills the producer
+        # tree synchronously. The supervisor's stop can take up to its
+        # 30s join budget, which must never starve that step (a desktop
+        # exit at 10s would otherwise orphan the producer).
+        get_store().stop()
         if sup_holder["sup"] is not None:
             sup_holder["sup"].stop()
-        get_store().stop()
 
     app = FastAPI(title="Anime App", lifespan=lifespan)
     app.add_middleware(_LocalOnlyMiddleware)
@@ -1059,7 +1094,7 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
     @app.get("/api/novels/{novel_id}/chapters/{chapter}/scenes")
     def chapter_scenes(novel_id: str, chapter: int):
         """Storyboard status, mirroring pipeline_server /api/scenes/status
-        globs exactly (still = newest A-still, clip = an/echo/h3, voice wav).
+        globs exactly (still = newest A-still, clip = an/h3, voice wav).
         Read-only: state comes from the producer's own files, so the view is
         correct whether or not the dashboard is up."""
         novel = _get_novel_or_404(novel_id, root=root)
@@ -1123,7 +1158,6 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
             has_clip = any(
                 fnmatch.fnmatch(nm, pat)
                 for pat in (f"ch{chapter:03d}_*an{num:02d}.mp4",
-                            f"ch{chapter:03d}_echo{num:02d}.mp4",
                             f"ch{chapter:03d}_h3{num:02d}.mp4",
                             f"ch{chapter:03d}_ltx{num:02d}.mp4")
                 for nm in names)
@@ -1144,7 +1178,6 @@ def create_app(store=None, root=None, kit_dir=None, service_starter=None,
                 "text_field": "narration" if s.get("narration") else "dialogue",
                 "full_text": full_line,
                 "grip": _scene_grip(full_line, num == 1),
-                "no_face": f"ch{chapter:03d}_echofail{num:02d}.flag" in name_set,
                 "shot": str(s.get("shot_size") or ""),
                 "mood": str(s.get("mood") or ""),
                 "animation_style": str(s.get("animation_style") or ""),

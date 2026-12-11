@@ -243,6 +243,25 @@ class ProducerStateTests(unittest.TestCase):
         self.assertTrue(final.exists())
         self.assertTrue(versioned.exists())
 
+    def test_artifact_scene_parses_chunk_k_stills(self):
+        # Angled chunk stills (sNNk{index}_) must classify to their scene
+        # or the keep-valid purge deletes them as unclassifiable.
+        self.assertEqual(ep._artifact_scene(Path("ch001_s02k1_abc_00001_.png"), 1), 2)
+        self.assertEqual(ep._artifact_scene(Path("ch001_s02c_abc_00001_.png"), 1), 2)
+        self.assertEqual(ep._artifact_scene(Path("ch001_s02_abc_00001_.png"), 1), 2)
+
+    def test_pinned_still_must_stay_inside_images_dir(self):
+        inside = self.root / "images" / "keep.png"
+        inside.write_bytes(b"pinned")
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"outside")
+        self.assertEqual(ep._pinned_still(1, 1, {"still": str(inside)}),
+                         inside.resolve())
+        with self.assertRaises(ValueError):
+            ep._pinned_still(1, 1, {"still": str(outside)})
+        with self.assertRaises(ValueError):
+            ep._pinned_still(1, 1, {"still": "../outside.png"})
+
     def test_comfy_argv_rebuilds_relative_main_py(self):
         # restart_comfyui() relaunches ComfyUI from the live process's own
         # command line. Comfy-Desktop launches it as a RELATIVE "main.py", so
@@ -310,20 +329,20 @@ class ProducerStateTests(unittest.TestCase):
             self.assertEqual(post.call_count, 2)
             self.assertEqual(output.with_suffix(".txt").read_text(), "Different words")
 
-    def test_echo_fingerprint_invalidates_on_audio_change(self):
+    def test_cache_matches_invalidates_on_audio_change(self):
         aud = self.root / "voice" / "ch001_s01.wav"
         aud.write_bytes(b"voice take one")
         still = self.root / "images" / "ch001_s01_c.png"
         still.write_bytes(b"face still")
-        echo = self.root / "images" / "ch001_echo01.mp4"
-        echo.write_bytes(b"lips")
+        clip = self.root / "images" / "ch001_clip01.mp4"
+        clip.write_bytes(b"frames")
         fingerprint = {"text": "spoken", "audio": ep._file_fingerprint(aud)}
-        echo.with_suffix(".cache.json").write_text(json.dumps(fingerprint), encoding="utf-8")
-        self.assertTrue(ep._cache_matches(echo, dict(fingerprint, text="spoken")))
-        self.assertFalse(ep._cache_matches(echo, dict(fingerprint, text="revised")))
+        clip.with_suffix(".cache.json").write_text(json.dumps(fingerprint), encoding="utf-8")
+        self.assertTrue(ep._cache_matches(clip, dict(fingerprint, text="spoken")))
+        self.assertFalse(ep._cache_matches(clip, dict(fingerprint, text="revised")))
         changed = self.root / "voice" / "ch001_s01.wav"
         changed.write_bytes(b"voice take two")
-        self.assertFalse(ep._cache_matches(echo, dict(fingerprint, audio=ep._file_fingerprint(changed))))
+        self.assertFalse(ep._cache_matches(clip, dict(fingerprint, audio=ep._file_fingerprint(changed))))
 
 
     def test_produce_episode_lifecycle_and_error_recovery(self):
@@ -629,14 +648,14 @@ class ProducerStateTests(unittest.TestCase):
                                  ["balance"], 10)
 
     def test_beat_and_companion_stills_are_sidecar_gated(self):
-        """beat-2 (`_sNNb_`) and the lip-sync companion (`_sNNc_`) must be
+        """beat-2 (`_sNNb_`) and close-up companion (`_sNNc_`) stills must be
         validated against a provenance sidecar, not merely exist.
 
         ponytail: glob existence was the ENTIRE cache policy for both, so a
         companion rendered from a different prompt — or against an older
-        character bible — was replayed forever as the EchoMimic identity
-        source. A 0-byte PNG must also be refused (that is a half-written
-        artefact, never a keeper).
+        character bible — was replayed forever as the chunk close-up
+        identity source. A 0-byte PNG must also be refused (that is a
+        half-written artefact, never a keeper).
         """
         images = self.root / "images"
         images.mkdir(parents=True, exist_ok=True)
@@ -671,24 +690,6 @@ class ProducerStateTests(unittest.TestCase):
         scene = {"image_prompt": "x", "characters": ["kael"]}
         self.assertEqual(ep._visual_fingerprint(scene), ep._visual_fingerprint(scene))
         json.dumps(ep._visual_fingerprint(scene))  # must survive a round trip
-
-    def test_echo_fingerprint_tracks_the_fields_that_build_the_prompt(self):
-        """shot_size and mood compose the EchoMimic prompt; they must invalidate
-        a cached lip clip. They used to be absent from the key."""
-        audio = self.root / "a.wav"
-        audio.write_bytes(b"wav")
-        still = self.root / "s.png"
-        still.write_bytes(b"png")
-        scene = {"narration": "hello", "shot_size": "medium", "mood": "cold",
-                 "_dur": 4.0}
-        base = ep._echo_fingerprint(still, audio, scene)
-        for key, newval in (("shot_size", "close-up"), ("mood", "warm")):
-            with self.subTest(field=key):
-                moved = dict(scene)
-                moved[key] = newval
-                self.assertNotEqual(
-                    ep._echo_fingerprint(still, audio, moved), base,
-                    f"{key} changes the lip-sync prompt but not the cache key")
 
     def test_still_cache_rejects_half_written_png(self):
         # An interrupted write leaves a 0-byte file. Adopting it would pin a

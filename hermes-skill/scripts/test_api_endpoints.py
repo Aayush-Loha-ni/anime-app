@@ -335,10 +335,19 @@ class MutatingEndpointTests(unittest.TestCase):
         self.assertEqual(srv._clean_tts_replacements({"Talia": 3}),
                          {"Talia": "3"})
 
-    def test_unknown_override_key_is_400(self):
-        r = self.client.post("/api/start",
-                             json={"chapter": 1, "overrides": {"not_a_key": 1}})
-        self.assertEqual(r.status_code, 400, r.text)
+    def test_scene_num_degrades_bad_values(self):
+        self.assertEqual(srv._scene_num({"scene_number": 3}, 9), 3)
+        self.assertEqual(srv._scene_num({"scene_number": "4"}, 9), 4)
+        self.assertEqual(srv._scene_num({"scene_number": None}, 9), 10)
+        self.assertEqual(srv._scene_num({}, 9), 10)
+
+    def test_unknown_override_key_is_skipped(self):
+        # Stale tabs from before a settings change may still send removed
+        # keys; they are dropped, not fatal to the whole request.
+        self.assertEqual(srv._validate_overrides({"not_a_key": 1}), {})
+        self.assertEqual(
+            srv._validate_overrides({"not_a_key": 1, "voice_speed": 1.5}),
+            {"voice_speed": 1.5})
 
     def test_override_validation_select_and_clamp(self):
         from fastapi import HTTPException

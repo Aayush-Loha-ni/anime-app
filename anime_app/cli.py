@@ -33,7 +33,7 @@ class _ApiFailed(Exception):
 
 
 # -- transport --------------------------------------------------------------
-def _urllib_transport(base_url, method, path, body=None, params=None):
+def _urllib_transport(base_url, method, path, body=None, params=None, timeout=30):
     url = base_url.rstrip("/") + "/" + path.lstrip("/")
     if params:
         query = urllib.parse.urlencode(
@@ -46,7 +46,7 @@ def _urllib_transport(base_url, method, path, body=None, params=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
     except urllib.error.HTTPError as e:  # 4xx/5xx carries the server's body
         return e.code, dict(e.headers.items()) if e.headers else {}, e.read()
@@ -55,8 +55,20 @@ def _urllib_transport(base_url, method, path, body=None, params=None):
 def make_urllib_transport(base_url):
     """transport(method, path, body=None, params=None) -> (status, headers, bytes)"""
     def _transport(method, path, body=None, params=None):
-        return _urllib_transport(base_url, method, path, body=body, params=params)
+        # Board builds run server-side for minutes; everything else
+        # should fail fast instead of hanging on a wedged server.
+        timeout = 960 if "/board" in path else 30
+        return _urllib_transport(base_url, method, path, body=body,
+                                 params=params, timeout=timeout)
     return _transport
+
+
+def _write_atomic(dest, raw):
+    """Write via a sibling temp + replace: a failed/interrupted write
+    never truncates a previously downloaded good file."""
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(dest)
 
 
 def _detail_text(raw):
@@ -292,7 +304,7 @@ def _cmd_board(args, transport):
     out = Path(args.out) if args.out else Path(f"ch{args.chapter:03d}_storyboard.jpg")
     if out.parent and str(out.parent) != "":
         out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(raw)
+    _write_atomic(out, raw)
     if args.json:
         _emit_json({"path": str(out), "size": len(raw)})
     else:
@@ -322,7 +334,7 @@ def _cmd_kit(args, transport):
         out = Path(_kit_filename(headers, args.job_id))
     if out.parent and str(out.parent) != "":
         out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(raw)
+    _write_atomic(out, raw)
     if args.json:
         _emit_json({"path": str(out), "size": len(raw)})
     else:

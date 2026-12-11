@@ -7,7 +7,7 @@ source of truth the producer reads), with loopback defaults here when unset:
                       POST /v1/chat/completions        (llm_chat in producer)
   ComfyUI    :8188  GET  /system_stats               (ensure_comfyui probe)
                       render submit/poll stays in the producer: it owns the
-                      workflow graphs (still/H3/EchoMimic) and cache keys.
+                      workflow graphs (still/H3) and cache keys.
   Qwen3-TTS  :5003  GET  /health {status, loaded, stale}
                       POST /cosy {text, speed} -> audio/wav
                       (cosy-server/server.py; voice clone ref is server-side
@@ -24,18 +24,17 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
-import jobs  # no cycle: jobs imports keepawake+stdlib only
+import jobs  # no cycle: jobs imports keepawake/autoshutdown + stdlib only
 
 SCRIPTS = jobs.pipeline_scripts_dir()
 _DEFAULT_SCRIPTS = SCRIPTS
-CONFIG_PATH = SCRIPTS / "config.json"
 DASHBOARD_URL = "http://127.0.0.1:8000"
 
 
 def engine_config():
     try:
-        # Dynamic at call time, not the import-time CONFIG_PATH: honor a
-        # redirected jobs.SCRIPTS, else re-probe the layout (1-2 stats/call).
+        # Dynamic at call time: honor a redirected jobs.SCRIPTS, else
+        # re-probe the layout (1-2 stats/call).
         scripts = (jobs.SCRIPTS if jobs.SCRIPTS != _DEFAULT_SCRIPTS
                    else jobs.pipeline_scripts_dir())
         data = json.loads((scripts / "config.json").read_text(encoding="utf-8"))

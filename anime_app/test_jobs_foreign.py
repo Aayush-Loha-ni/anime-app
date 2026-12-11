@@ -117,5 +117,31 @@ class ForeignRenderGuardTests(unittest.TestCase):
         popen.assert_not_called()
 
 
+class ForeignIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        (self.root / "render.pid").write_text("424242")
+
+    def test_pid_identity_must_be_the_producer(self):
+        alive = lambda pid: True  # noqa: E731
+        prod = lambda pid: ["python", "hermes-skill/scripts/episode_producer.py", "12"]  # noqa: E731
+        other = lambda pid: ["notepad.exe"]  # noqa: E731
+        self.assertTrue(jobs.foreign_render_alive(
+            self.root, pid_alive_fn=alive, cmdline_fn=prod))
+        # Recycled PID owned by an unrelated process: not a render.
+        self.assertFalse(jobs.foreign_render_alive(
+            self.root, pid_alive_fn=alive, cmdline_fn=other))
+        # Unverifiable identity fails open (the producer's own lock is
+        # still the ultimate guard), never wedges every job forever.
+        def boom(pid):
+            raise OSError("gone")
+        self.assertFalse(jobs.foreign_render_alive(
+            self.root, pid_alive_fn=alive, cmdline_fn=boom))
+        self.assertFalse(jobs.foreign_render_alive(
+            self.root, pid_alive_fn=lambda p: False, cmdline_fn=prod))
+
+
 if __name__ == "__main__":
     unittest.main()

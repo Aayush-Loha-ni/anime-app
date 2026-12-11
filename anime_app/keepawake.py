@@ -21,6 +21,7 @@ _owner_tid = None  # thread that applied the Windows inhibitor (per-thread API)
 _os_on = False     # OS-level inhibition actually applied (by _owner_tid)
 _home_tid = None   # first acquire() thread; the only thread that may start/stop on Windows
 _pending = False   # a start was deferred to the home thread
+_pending_stop = False  # a stop was deferred to the home thread (toggle-off)
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
@@ -33,19 +34,33 @@ def is_enabled():
 
 
 def set_enabled(enabled):
-    global _enabled
+    global _enabled, _pending_stop
     with _lock:
         _enabled = bool(enabled)
-        if _count > 0 and _active and not _enabled:
-            _stop_os()
-        elif _count > 0 and not _active and _enabled:
-            _start_os()
+        if _enabled:
+            _pending_stop = False
+            if _count > 0 and not _active:
+                _start_os()
+        elif _count > 0 and _active:
+            if _owner_tid == threading.get_ident():
+                _stop_os()
+            else:
+                # Windows release is per-thread: defer to the owning
+                # (worker) thread instead of clearing state we did not
+                # actually release - the toggle would lie (reported
+                # disabled while the OS keeps the machine awake).
+                _pending_stop = True
 
 
 def acquire():
     """Take a hold on the sleep inhibitor. Returns True iff counted."""
-    global _count, _home_tid, _proc, _active
+    global _count, _home_tid, _proc, _active, _pending_stop
     with _lock:
+        # A deferred toggle-off lands here, on the owning thread.
+        if _pending_stop and not _enabled and _home_tid is not None \
+                and _home_tid == threading.get_ident():
+            _stop_os()
+            _pending_stop = False
         if not _enabled:
             return False
         if _home_tid is None:
@@ -69,7 +84,7 @@ def acquire():
 
 
 def release():
-    global _count
+    global _count, _pending_stop
     with _lock:
         if _count <= 0:
             return
@@ -79,6 +94,7 @@ def release():
                 _stop_os()
             except Exception as e:
                 logger.warning("keepawake: failed to release sleep inhibitor: %s", e)
+            _pending_stop = False
 
 
 def _start_os():

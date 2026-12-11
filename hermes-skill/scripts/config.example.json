@@ -120,7 +120,6 @@
   "face_check_retry_offset": 50000,
   "face_check_max_reframes": 4,
   "motion_prompt_extend": false,
-  "lipsync_engine": "echo",
   "shorts_enabled": false,
   "vlm_narrative": false,
   "animation_style": "gothic",

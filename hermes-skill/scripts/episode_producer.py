@@ -227,6 +227,9 @@ def load_config():
         # faster); "native" is the old one-long-generation-per-scene path.
         "clip_strategy": "chunked",
         "chunk_seconds": 5.0,
+        # Chunk cuts at spoken-sentence boundaries (estimated timing);
+        # False restores the balanced clock split (and its cache keys).
+        "clip_sentence_boundaries": True,
         # Stills: TRIED the GPU and reverted. Same seed, CPU 138s vs GPU 58s
         # per still (2.4x) with an identical picture (correlation 0.99889,
         # MAE 0.415). But in a real render the extra resident VRAM tips
@@ -250,18 +253,7 @@ def load_config():
         "comfyui_output": "",
         "gpu_max_temp": 85,
         "gpu_cooldown_temp": 78,
-        "echo_enabled": True,
-        "lipsync_engine": "echo",
-        "echo_version": "V1",
         "shorts_enabled": False,
-        "echo_shots": ["close-up", "medium"],
-        "echo_size": 512,
-        "echo_frames": 100,
-        "echo_steps": 6,
-        "echo_cfg": 2.5,
-        "echo_fps": 24,
-        "echo_infer_mode": "audio_drived_acc",
-        "echo_vae": "sd-vae-ft-mse.safetensors",
         "narration_only": True,
         "animation_style": "cinematic",
         # Every key in _CONFIG_SCHEMA needs a shipped default, otherwise an
@@ -392,11 +384,6 @@ _CONFIG_SCHEMA = {
     "voice_speed": (float, 0.5, 2.0),
     "music_volume": (float, 0.0, 1.0),
     "lufs_target": (float, -30.0, 0.0),
-    "echo_size": (int, 128, 2048),
-    "echo_frames": (int, 8, 500),
-    "echo_steps": (int, 1, 100),
-    "echo_cfg": (float, 0.1, 20.0),
-    "echo_fps": (int, 8, 60),
     "face_check_max_reframes": (int, 0, 12),
     "face_check_retry_offset": (int, 0, 999999),
     "sheet_anchor_denoise": (float, 0.0, 1.0),
@@ -1110,8 +1097,8 @@ def _apply_clip_grade(src, dst, filter_chain, out_w, out_h, timeout=300,
     that is: a FRAME-RATE CONVERSION that duplicates frames, not optical
     flow. It removes the timebase mismatch on a cached low-fps clip but it
     does NOT synthesise intermediate motion — a 12fps source promoted this
-    way still shows each frame twice. Real interpolation needs the RIFE
-    enhancer (rife_double), which only runs on the frame-sequence path.
+    way still shows each frame twice. Real interpolation is not wired
+    into this path.
     """
     # ponytail: a bare scale was squashing 960x544 into 1920x1080 — 2.000x
     # horizontally against 1.985x vertically, a 0.74% stretch baked into every
@@ -1392,7 +1379,7 @@ PHASE_RULES = {
     "images": ("images", "shot-aware framing (no torso), euler/simple CFG 1 (flow-match), pure T2I, grade-once"),
     "clips": ("motion", "H3 Ref2VA int8, turbo LoRA, res_multistep/simple 4 steps, prompt describes scene + identity, 24fps"),
     "voice": ("voice", "Qwen3-TTS user-clone, sidecar-fresh, -50dB trim, stereo master"),
-    "lips": ("lipsync", "close-up only, 24fps echo, fail-mark fast"),
+
     "assembly": ("assembly", "no bridges, stereo, ducked normalize=0 mix, "
                  "post-music norm, -14 LUFS TP-2.0, captions 42cpl/17CPS/"
                  "sentence-case, receipt"),
@@ -4729,7 +4716,7 @@ def _shot_norm(scene):
 
     ponytail: the LLM emits variants ('extreme wide', 'close up'); every
     gate compared raw strings, so variants silently fell through to the
-    wrong branch (full-body fallback, face-lock kept, echo skipped).
+    wrong branch (full-body fallback, face-lock kept).
     """
     if not isinstance(scene, dict):
         return ""
@@ -6296,7 +6283,7 @@ def _h3_cache_sidecar_path(clip_path):
 
 def _h3_cache_fingerprint(scene, still_path=None, quality=None, relay=False,
                           plan_sig=None):
-    """What an H3 cache adoption must prove (modelled on _echo_fingerprint).
+    """What an H3 cache adoption must prove (modelled on the still fingerprint).
 
     Stable subset of _h3_cfg: tier + steps/fps/dims + model/sampler/scheduler
     names that determine the pixels. Excluded on purpose: frames/length (the
@@ -6658,15 +6645,71 @@ def _snap_h3_frames(n):
     return 17 * max(1, math.ceil((int(n) - 5) / 17)) + 5
 
 
+def _spoken_text(scene):
+    """Text TTS actually speaks for this scene (Phase-2 selection, shared
+    so chunk timing estimates the same words that were voiced)."""
+    narration = str(scene.get("narration") or "")
+    dialogue = str(scene.get("dialogue") or "")
+    if CONFIG.get("narration_only", True):
+        return narration or dialogue
+    return dialogue if (dialogue and not narration) else narration
+
+
+def _sentence_chunk_durations(scene, slot, cap, n):
+    """Group spoken sentences into <=n chunks cut at sentence boundaries.
+
+    Durations sum to slot; returns None when the text gives no usable
+    boundary (no/short text) and the caller falls back to an equal split.
+    shortcut: sentence timing is estimated char/rate-proportionally using
+    the same narration_direction plan TTS used, because TTS records no
+    per-segment durations; upgrade to recorded segment timings if a cut
+    audibly lands mid-sentence.
+    """
+    text = clean_tts_text(_spoken_text(scene))
+    if not text:
+        return None
+    segs = split_for_tts(text)
+    if len(segs) < 2:
+        return None
+    try:
+        from pipeline import narration_direction as _nd
+        rates = [p["rate"] for p in _nd.direct_all(segs, base_rate=1.0)]
+    except Exception:
+        rates = [1.0] * len(segs)
+    weights = [len(s) / r if r > 0 else float(len(s))
+               for s, r in zip(segs, rates)]
+    total = sum(weights)
+    if total <= 0:
+        return None
+    est = [slot * w / total for w in weights]
+    target = slot / n
+    floor = max(1.5, cap * 0.35)
+    groups, cur, cur_n = [], 0.0, 0
+    for d in est:
+        if (cur_n and len(groups) < n - 1 and cur >= floor
+                and abs(cur - target) <= abs(cur + d - target)):
+            groups.append(cur)
+            cur, cur_n = 0.0, 0
+        cur += d
+        cur_n += 1
+    if cur:
+        groups.append(cur)
+    if len(groups) > 1 and groups[-1] < floor:
+        groups[-2] += groups[-1]
+        groups.pop()
+    return groups or None
+
+
 def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
     """Split one scene's narration slot into endpoint-planned chunks.
 
     native -> one chunk (today's single long generation). chunked/limited
-    -> balanced ~chunk_seconds chunks with a planned angle rotation;
-    limited renders odd chunks as held-still camera moves instead of
-    generations. Chunk 0 keeps the scene's own still and prompt; later
-    chunks get their own planned-angle still (resolved in Phase 3) plus a
-    camera/angle prompt extra for the video model.
+    -> balanced ~chunk_seconds chunks with a planned angle rotation,
+    cut at spoken-sentence boundaries when the text allows (equal split
+    is the fallback); limited renders odd chunks as held-still camera
+    moves instead of generations. Chunk 0 keeps the scene's own still
+    and prompt; later chunks get their own planned-angle still (resolved
+    in Phase 3) plus a camera/angle prompt extra for the video model.
     """
     strat = (str(strategy).strip().lower() if strategy else _clip_strategy())
     if strat not in ("chunked", "limited", "native"):
@@ -6707,9 +6750,11 @@ def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
         return [_one()]
     even_side = "left" if scene_num % 2 == 0 else "right"
     odd_side = "right" if even_side == "left" else "left"
-    dur = slot / n
-    chunks = [_one(0, dur)]
-    for idx in range(1, n):
+    durations = (_sentence_chunk_durations(scene, slot, cap, n)
+                 if CONFIG.get("clip_sentence_boundaries", True) else None) or [slot / n] * n
+    chunks = [_one(0, durations[0])]
+    for idx in range(1, len(durations)):
+        dur = durations[idx]
         if idx == 1 and has_cast:
             angle, sk, side = "close-up", "closeup", ""
             extra = ", tight close-up framing, camera slowly pushes in toward the subject"
@@ -6761,10 +6806,10 @@ def _chunk_plan_signature(plan, chunk_stills):
 def _chunk_still_copy(scene, chunk):
     """Scene copy whose prompt builds this chunk's planned-angle still.
 
-    Same mechanism as the lip-sync companion: a dict copy with shot_size /
-    image_prompt overridden, generated by the normal still path and cached
-    by its sidecar fingerprint. Close-up chunks reuse the companion ("c")
-    still family; angled chunks get their own k{index} stills.
+    A dict copy with shot_size / image_prompt overridden, generated by
+    the normal still path and cached by its sidecar fingerprint.
+    Close-up chunks use the "c" still family; angled chunks get their
+    own k{index} stills.
     """
     c = dict(scene)
     if chunk.get("still_kind") == "closeup":
@@ -7006,349 +7051,6 @@ def extend_motion_prompt(base_prompt, scene, still_path=None):
         return base_prompt
 
 
-def _echo_frames(scene):
-    return min(5000, max(12, math.ceil(float(scene.get("_dur") or CONFIG["scene_duration"])
-                                       * int(CONFIG.get("echo_fps", 24)))))
-
-
-def _echo_fingerprint(still, audio, scene):
-    return {"text": clean_tts_text(scene.get("narration") or scene.get("dialogue") or ""),
-            "still": _file_fingerprint(still), "audio": _file_fingerprint(audio),
-            "lead": float(scene.get("_lead", 0.2)), "duration": float(scene["_dur"]),
-            # ponytail: shot_size and mood build the EchoMimic prompt (see
-            # generate_echomimic_clip: "Anime {shot} portrait, ... {mood}
-            # mood") but were absent from this key, so re-shooting a scene at a
-            # different shot size replayed the cached lips from the old one.
-            # Anything else the workflow hardcodes belongs here too.
-            "prompt": {"shot": _shot_norm(scene) or "close-up",
-                           "mood": str(scene.get("mood") or "neutral"),
-                       "negative_prompt": str(scene.get("negative_prompt") or "")},
-            "config": {"engine": str(CONFIG.get("lipsync_engine", "echo")).lower(),
-                       "version": str(CONFIG.get("echo_version", "V1")),
-                       "size": int(CONFIG.get("echo_size", 512)),
-                        # must track echo_fps — frames_to_clip uses it and a
-                        # hardcoded 24 here meant changing echo_fps never
-                        # invalidated a cached lip clip.
-                        "fps": int(CONFIG.get("echo_fps", 24)),
-                        "steps": int(CONFIG.get("echo_steps", 6)),
-                        "cfg": float(CONFIG.get("echo_cfg", 2.5)), "frames": _echo_frames(scene),
-                        "mode": str(CONFIG.get("echo_infer_mode", "audio_drived_acc")),
-                        "vae": CONFIG.get("echo_vae", "sd-vae-ft-mse.safetensors")}}
-
-
-def _stage_echo_audio(audio, scene):
-    temp = _asset("_temp")
-    temp.mkdir(exist_ok=True)
-    padded = temp / f"{Path(audio).stem}.{uuid.uuid4().hex}.echo.wav"
-    try:
-        lead = float(scene.get("_lead", 0.2))
-        dur = float(scene["_dur"])
-        proc = subprocess.run(
-            [CONFIG["ffmpeg"], "-y", "-v", "error", "-i", str(audio), "-af",
-             f"adelay={round(lead * 1000)}:all=1,apad=whole_dur={dur}",
-             "-t", str(dur), "-c:a", "pcm_s16le", str(padded)],
-            capture_output=True, timeout=60)
-        if proc.returncode or not padded.is_file():
-            raise RuntimeError(f"Echo audio padding failed: {proc.stderr!r}")
-        return stage_comfy_input(padded)
-    finally:
-        padded.unlink(missing_ok=True)
-
-
-_ECHO_NODES = ("Echo_LoadModel", "Echo_Predata", "Echo_Sampler")
-_echo_node_cache = {}
-
-
-def _echo_nodes_available():
-    """True when the EchoMimic pack is actually installed. Probed once.
-
-    ponytail: the pack was never installed, so every talking-head scene built
-    a full workflow and POSTed it only for ComfyUI to answer HTTP 400
-    missing_node_type -- 12 wasted round-trips and 12 identical warnings per
-    chapter, all of them noise that buried the real warnings. Asking
-    /object_info once turns that into a single line at the point it matters,
-    and makes the fallback a stated decision instead of a mystery.
-    """
-    if "ok" in _echo_node_cache:
-        return _echo_node_cache["ok"]
-    try:
-        info = httpio.http_get(f"{CONFIG['comfyui_url']}/object_info", timeout=60)
-        missing = [n for n in _ECHO_NODES if n not in info]
-        ok = not missing
-        if not ok:
-            log("  [WARN] lip-sync disabled: EchoMimic pack not installed in "
-                f"ComfyUI (missing {', '.join(missing)}). Talking-head scenes "
-                "will keep the still clip. Install "
-                "smthemex/ComfyUI_EchoMimic into custom_nodes to enable it.", 1)
-    except Exception as e:
-        # NOT cached: a timeout on a multi-MB /object_info while ComfyUI is
-        # mid-render is transient. Caching it disabled lip-sync for the rest
-        # of the process -- and across chapters inside pipeline_server.
-        log(f"  [WARN] lip-sync node probe failed ({str(e)[:70]}) - not "
-            f"cached, will re-probe", 1)
-        return False
-    _echo_node_cache["ok"] = ok
-    return ok
-
-
-def generate_echomimic_clip(still_name, wav_name, scene, chapter_num):
-    """Talking-head clip: EchoMimic V1 animates a close-up still with dialogue audio.
-
-    still_name/wav_name are ComfyUI input-dir filenames (see stage_comfy_input).
-    Returns the output filename in the ComfyUI output dir (SaveImage sequence),
-    or None — every failure returns None so the caller keeps the existing clip.
-    """
-    if not CONFIG.get("echo_enabled", True):
-        return None
-    scene_num = scene.get("scene_number", 1)
-    size = int(CONFIG.get("echo_size", 512))
-    frames = _echo_frames(scene)
-    seed = 7000 + chapter_num * 100 + scene_num
-    # P1: PID in prefix like H3 — without run isolation find_comfy_file
-    # serves stale lips from previous days.
-    prefix = f"ch{chapter_num:03d}_echo{scene_num:02d}_{seed}_{uuid.uuid4().hex}"
-    mood = scene.get("mood", "neutral")
-    shot = _shot_norm(scene) or "close-up"
-    prompt_text = (f"Anime {shot} portrait, character speaking with natural "
-                   f"lip movement, subtle head motion, {mood} mood")
-    negative = ("blurry, low quality, deformed, bad anatomy, photorealistic, "
-                "3d render, watermark, text")
-    workflow = {
-        "1": {"class_type": "LoadImage", "inputs": {"image": still_name}},
-        "2": {"class_type": "LoadAudio", "inputs": {"audio": wav_name}},
-        "3": {"class_type": "Echo_LoadModel",
-              "inputs": {"vae": CONFIG.get("echo_vae", "sd-vae-ft-mse.safetensors"),
-                         "lora": "None", "denoising": True,
-                         "infer_mode": CONFIG.get("echo_infer_mode", "audio_drived_acc"),
-                         # Default False: the pack's lowvram branch calls
-                         # enable_sequential_cpu_offload() and its sampler
-                         # then .to(device) — current diffusers rejects
-                         # that combination outright (verified live).
-                         "lowvram": bool(CONFIG.get("echo_lowvram", False)),
-                         "teacache_offload": True,
-                          "block_offload": True, "use_mmgp": "None",
-                          # m6: version from config (was hardcoded V1, default dead).
-                          "version": str(CONFIG.get("echo_version", "V1"))}},
-        "4": {"class_type": "Echo_Predata",
-              "inputs": {"info": ["3", 1], "image": ["1", 0], "audio": ["2", 0],
-                         "prompt": prompt_text, "negative_prompt": negative,
-                         "pose_dir": "pose_01", "width": size, "height": size,
-                          "fps": float(CONFIG.get("echo_fps", 24)), "facemask_ratio": 0.1,
-                         "facecrop_ratio": 0.8, "length": frames,
-                         "partial_video_length": 33, "draw_mouse": False,
-                         "motion_sync_": False}},
-        "5": {"class_type": "Echo_Sampler",
-              "inputs": {"model": ["3", 0], "emb": ["4", 0], "seed": seed,
-                         "cfg": float(CONFIG.get("echo_cfg", 2.5)),
-                         "steps": int(CONFIG.get("echo_steps", 6)),
-                         "sample_rate": 16000, "context_frames": 12,
-                         "context_overlap": 3, "save_video": False}},
-        "6": {"class_type": "SaveImage",
-              "inputs": {"filename_prefix": prefix, "images": ["5", 0]}},
-    }
-    try:
-        result = http_post_json(f"{CONFIG['comfyui_url']}/prompt",
-                                {"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=30)
-        prompt_id = result["prompt_id"]
-    except httpio.ComfyUIError as e:
-        # The pack being absent is now caught up front by
-        # _echo_nodes_available(); reaching here means it IS installed and
-        # something else is wrong, so say which.
-        log(f"  [WARN] EchoMimic rejected ({str(e)[:120]})")
-        return None
-    try:
-        return _comfy_output_filename(_comfy_wait(prompt_id, 120, 5, "echo"))
-    except httpio.ComfyUIError as e:
-        # lipsync is a nice-to-have — the still clip is kept instead.
-        log(f"  [WARN] EchoMimic poll failed ({str(e)[:120]})")
-        return None
-
-
-def generate_lipsync_clip(still_name, wav_name, scene, chapter_num):
-    """P2 dispatcher: lipsync_engine echo|latentsync|s2v (default echo V1).
-
-    - echo: proven EchoMimic V1 path (face>=25%, echofail markers).
-    - latentsync: pilot — needs ComfyUI-LatentSync nodes + 512px model;
-      falls back to echo until nodes present (re-dub, no pose input, 4-8GB).
-    - s2v: pilot — needs Wan2.2-S2V-14B (~30GB disk, 480p fp8+offload trial,
-      Wan-family, NOT staged — pipeline is Wan-free since 2026-09-25);
-      falls back to echo until weights present. S2V collapses motion+lips
-      into one audio-driven pass when it lands.
-    """
-    if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal":
-        # Hosted lip-sync: returns a finished mp4 bare filename (the caller
-        # branches on the .mp4 suffix), or None to keep the still clip —
-        # the same failure contract as generate_echomimic_clip.
-        try:
-            still = _find_staged_input(still_name)
-            wav = _find_staged_input(wav_name)
-            if still is None or wav is None:
-                raise RuntimeError(
-                    f"fal lipsync: staged input not found ({still_name}, {wav_name})")
-            scene_num = scene.get("scene_number", 1)
-            seed = 7000 + chapter_num * 100 + scene_num
-            prefix = f"ch{chapter_num:03d}_echo{scene_num:02d}_{seed}_{uuid.uuid4().hex}"
-            mood = scene.get("mood", "neutral")
-            shot = _shot_norm(scene) or "close-up"
-            prompt_text = (f"Anime {shot} portrait, character speaking with natural "
-                           f"lip movement, subtle head motion, {mood} mood")
-            payload = {
-                "image_url": _fal_upload_file(still),
-                "audio_url": _fal_upload_file(wav),
-                "prompt": prompt_text,
-            }
-            model = str(CONFIG.get("video_lipsync_model") or "fal-ai/echomimic-v3")
-            key = _fal_key()
-            headers = {"Authorization": f"Key {key}"} if key else {}
-            submit = http_post_json(f"{_fal_base()}/{model}", payload,
-                                    timeout=120, headers=headers)
-            result = _fal_poll_result(
-                submit, key,
-                timeout_s=int(CONFIG.get("video_api_timeout", 900) or 900),
-                interval_s=5)
-            url = _fal_media_url(result)
-            if not url:
-                raise RuntimeError(f"fal lipsync reply has no video url: {str(result)[:200]}")
-            data = _fetch_bytes(url)
-            dirs = _comfy_dirs("output")
-            if not dirs:
-                raise RuntimeError("fal lipsync: no ComfyUI output directory configured")
-            out_dir = dirs[0]
-            out_dir.mkdir(parents=True, exist_ok=True)
-            name = f"{prefix}.mp4"
-            (out_dir / name).write_bytes(data)
-            return name
-        except Exception as e:
-            log(f"  [WARN] fal lipsync failed ({str(e)[:200]})")
-            return None
-    engine = str(CONFIG.get("lipsync_engine", "echo")).lower()
-    if engine == "echo" and not _echo_nodes_available():
-        return None
-    if engine == "latentsync":
-        log("  [PILOT] latentsync selected but nodes not wired — falling back to echo V1", 2)
-    elif engine == "s2v":
-        log("  [PILOT] s2v selected but 14B weights not staged — falling back to echo V1", 2)
-    elif engine not in ("echo",):
-        log(f"  [WARN] unknown lipsync_engine={engine} — using echo", 2)
-    return generate_echomimic_clip(still_name, wav_name, scene, chapter_num)
-
-
-def _tool_exe(*parts):
-    p = ROOT / "_models" / Path(*parts)
-    return str(p) if p.exists() else None
-
-
-def cugan_frames(seqdir, scale=2, jobs=2):
-    """Real-CUGAN 2x anime upscale, in place. Skips silently if missing."""
-    exe = _tool_exe("realcugan", "realcugan-ncnn-vulkan-20220728-windows",
-                    "realcugan-ncnn-vulkan.exe")
-    if not exe or not bool(CONFIG.get("cugan_enabled", True)):
-        return False
-    import concurrent.futures as _cf
-    frames = sorted(Path(seqdir).glob("f*.png"))
-    if not frames:
-        return False
-    tmp = Path(seqdir) / "_up"
-    tmp.mkdir(exist_ok=True)
-
-    def _one(fr):
-        out = tmp / fr.name
-        r = subprocess.run([exe, "-i", str(fr), "-o", str(out),
-                            "-s", str(scale), "-m", "models-se", "-n", "1"],
-                           capture_output=True, timeout=300)
-        return r.returncode == 0 and out.exists()
-
-    try:
-        with _cf.ThreadPoolExecutor(max_workers=max(1, int(jobs))) as ex:
-            done = sum(1 for ok in ex.map(_one, frames) if ok)
-    except Exception as e:
-        log(f"  [WARN] CUGAN failed ({e}), Lanczos fallback", 2)
-        return False
-    if done != len(frames):
-        log(f"  [WARN] CUGAN {done}/{len(frames)}, Lanczos fallback", 2)
-        return False
-    for fr in frames:
-        (tmp / fr.name).replace(fr)
-    shutil.rmtree(tmp, ignore_errors=True)
-    return True
-
-
-def rife_double(seqdir):
-    """RIFE 2x interpolation of a PNG sequence, in place. Skips if missing."""
-    exe = _tool_exe("rife", "rife-ncnn-vulkan-20221029-windows",
-                    "rife-ncnn-vulkan.exe")
-    if not exe or not bool(CONFIG.get("rife_enabled", True)):
-        return False
-    tmp = Path(seqdir) / "_2x"
-    tmp.mkdir(exist_ok=True)
-    r = subprocess.run([exe, "-i", str(seqdir), "-o", str(tmp),
-                        "-m", "rife-anime"], capture_output=True, timeout=900)
-    outs = sorted(tmp.glob("*.png"))
-    if r.returncode != 0 or not outs:
-        log("  [WARN] RIFE failed, frame-double fallback", 2)
-        shutil.rmtree(tmp, ignore_errors=True)
-        return False
-    for fr in Path(seqdir).glob("f*.png"):
-        try:
-            fr.unlink()
-        except Exception:
-            pass
-    for i, fr in enumerate(outs, 1):
-        fr.rename(Path(seqdir) / f"f{i:05d}.png")
-    shutil.rmtree(tmp, ignore_errors=True)
-    return True
-
-
-def frames_to_clip(src_file, clip_path, fps=None, max_sec=None):
-    """Assemble a SaveImage frame sequence (EchoMimic stills) into an mp4 clip.
-
-    CUGAN 2x sharpens anime lines/faces before encode; RIFE doubles
-    sub-20fps sequences to real interpolated frames (not duplicated).
-    max_sec trims to the scene slot first so no wasted enhance work.
-    """
-    from pathlib import Path as _P
-    if fps is None:
-        fps = int(CONFIG.get("echo_fps", 24))
-    frames = clip_frames(_P(src_file))
-    if not frames:
-        return False
-    if max_sec:
-        frames = frames[:max(1, int(len(frames) * min(1.0, max_sec / (len(frames) / max(1, fps)))))]
-    work = _P(str(clip_path) + "_frames")
-    work.mkdir(parents=True, exist_ok=True)
-    for i, fr in enumerate(frames, 1):
-        try:
-            shutil.copy2(fr, work / f"f{i:05d}.png")
-        except Exception:
-            shutil.rmtree(work, ignore_errors=True)
-            return False
-    cugan_frames(work)  # ponytail: silent no-op when exe/flag missing
-    out_fps = fps
-    # The old gate compared fps against the literal 20 — but `fps` is the
-    # OUTPUT rate we hand the encoder (echo_fps, 24), so that branch was
-    # never true and RIFE never ran once.
-    #
-    # The honest question for a frame SEQUENCE is: did the engine hand back
-    # enough frames to cover the slot at the timeline rate? If it returned
-    # fewer than max_sec*fps frames, the sequence really is low-fps and
-    # interpolating synthesises new motion rather than duplicating frames.
-    # (An earlier version computed a "native_fps" from the already-trimmed
-    # list, which was self-referentially always ~fps and never fired.)
-    if max_sec and fps > 0:
-        needed = max(1, int(round(float(max_sec) * fps)))
-        delivered = len(frames)
-        if delivered < needed * 0.95 and rife_double(work):
-            out_fps = fps
-            log(f"  frames_to_clip: engine returned {delivered} frames for a "
-                f"{needed}-frame slot — RIFE interpolated to {out_fps}fps", 2)
-    cmd = [CONFIG["ffmpeg"], "-y", "-framerate", str(out_fps), "-start_number", "1",
-           "-i", str(work / "f%05d.png"),
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
-           "-pix_fmt", "yuv420p", str(clip_path)]
-    ok = subprocess.run(cmd, capture_output=True, timeout=300).returncode == 0
-    shutil.rmtree(work, ignore_errors=True)
-    return ok and Path(clip_path).exists()
-
 # --- Clip Grader (VLM-gate proxy: faces + drift + sharpness) --------
 _FACE_MODEL = ROOT / "_models" / "face_detection_yunet_2023mar.onnx"
 _face_detector = None
@@ -7578,13 +7280,6 @@ def grade_clip(frames):
     except Exception as e:
         return False, [f"grader error: {e}"]
     return (len(reasons) == 0), reasons
-
-def clip_frames(src_file):
-    """List all frames of a SaveImage sequence."""
-    from pathlib import Path as _P
-    src_file = _P(src_file)
-    base = re.sub(r"_\d+_\.png$", "", src_file.name)
-    return sorted(src_file.parent.glob(base + "_*.png"))
 
 # --- TTS Engine (Qwen3-TTS clone server, single engine) -----------
 def _tts_provider():
@@ -9569,8 +9264,8 @@ def assemble_video_v2(scene_clips, scenes, dialogue_audios, chapter_num, subtitl
     _receipt = []  # per-scene assembly receipt (src clip dur/slot/loops/seams)
     for idx, (clip, dur) in enumerate(clip_items):
         norm = temp / f"v2norm_{idx:02d}.mp4"
-        # ponytail: computed loops, not fixed -stream_loop 3. Short talking
-        # heads used to restart 2-3x per scene (lip seams at every restart);
+        # ponytail: computed loops, not fixed -stream_loop 3. Short clips
+        # used to restart 2-3x per scene (restart seams at every loop);
         # long clips decoded 4x for nothing. loops=0 (flag omitted)
         # when the clip already covers the slot.
         _cdur = 0.0
@@ -9835,9 +9530,13 @@ def _pinned_still(chapter_num, scene_num, pin):
         path = Path(requested)
         if not path.is_absolute():
             path = images / path
-        if not path.is_file():
+        resolved = path.resolve()
+        if images.resolve() not in resolved.parents:
+            raise ValueError(f"Pinned still escapes the images dir for "
+                             f"scene {scene_num}: {path}")
+        if not resolved.is_file():
             raise ValueError(f"Pinned still missing for scene {scene_num}: {path}")
-        return path
+        return resolved
     candidates = list(images.glob(f"ch{chapter_num:03d}_s{scene_num:02d}_*.png"))
     candidates += list(images.glob(f"ch{chapter_num:03d}_wc{scene_num:02d}_*.png"))
     if not candidates:
@@ -9849,7 +9548,7 @@ def _pinned_still(chapter_num, scene_num, pin):
 
 
 def _artifact_scene(path, chapter_num):
-    match = re.match(rf"ch{chapter_num:03d}_(?:s|wc|h3|ltx|wan|echofail|echo)(\d+)(?=[bc_.]|$)", path.name)
+    match = re.match(rf"ch{chapter_num:03d}_(?:s|wc|h3|ltx|wan)(\d+)(?=[bck_.]|$)", path.name)
     if match:
         return int(match[1])
     match = re.match(r"(scene|norm|v2norm|mixed)_(\d+)(?=[_.]|$)", path.name)
@@ -10690,12 +10389,9 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
             narration = scene.get("narration", "")
             dialogue = scene.get("dialogue", "")
 
-            if narration_only:
-                text_to_speak = narration or dialogue
-            else:
-                characters_in_scene = scene.get("characters", [])
-                is_dialogue_scene = bool(dialogue) and not narration
-                text_to_speak = dialogue if is_dialogue_scene else narration
+            characters_in_scene = scene.get("characters", [])
+            is_dialogue_scene = bool(dialogue) and not narration
+            text_to_speak = _spoken_text(scene)
             if not text_to_speak:
                 dialogue_audios.append(None)
                 continue
@@ -10719,8 +10415,8 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
             if narration_only:
                 # ponytail: character-as-narrator. On-screen character speaks
-                # the narration (voice matches the lips EchoMimic animates).
-                # Faceless shots keep the single narrator voice.
+                # the narration in their own voice. Faceless shots keep the
+                # single narrator voice.
                 chars = scene.get("characters", [])
                 if chars:
                     ok = generate_tts(text_clean, audio_path,
@@ -10810,7 +10506,7 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
 
     # ponytail: TTS is finished, so hand its ~3GB back immediately. The image
     # and clip phases both need the whole card, and nothing downstream reads
-    # the server again — lipsync and assembly work off the wavs on disk.
+    # the server again — assembly works off the wavs on disk.
     try:
         if check_tts_server():
             log("  [MEM] evicting TTS server for the GPU phases (~3GB)", 1)
@@ -10982,41 +10678,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         # gets a real H3 clip now, so the second image is pure GPU spend for
         # a picture nothing receives.
 
-        # Companion close-up for lip-sync (cast + lip-sync shots only).
-        # Fullbody stills starve EchoMimic of face pixels; the "c" still feeds it.
-        # ponytail: the only consumer is the Phase 5 lip pass, which skips when
-        # the EchoMimic pack is absent — and the pack has never been installed
-        # ("Talking heads: 0", zero *echo*.mp4 in four lifetime renders). So
-        # this was spending ~68 min per episode generating 21 images that every
-        # real reader (7661, 9061, quality_evolve, /api/quality) excludes by name.
-        # One memoised /object_info probe decides it; install the pack and this
-        # flips back on with no other change.
-        _csc = None
-        if (scene.get("characters")
-                and not _is_non_anime_style(scene)
-                and _echo_nodes_available()
-                and _shot_norm(scene) in {_shot_norm({"shot_size": s})
-                                          for s in CONFIG.get("echo_shots", ["close-up", "medium"])}):
-            _csc = dict(scene)
-            _csc["shot_size"] = "close-up"
-            _csc["image_prompt"] = (scene.get("image_prompt", "")
-                                   + ", close-up face portrait, face clearly visible")
-            # Sidecar-gated like every other still: glob existence alone meant a
-            # companion from a different prompt or an older bible was replayed
-            # as the lip-sync identity source forever.
-            if _pick_cached_still(
-                    images_dir, f"ch{chapter_num:03d}_s{scene_num:02d}c_*.png",
-                    _csc) is None:
-                log(f"  Scene {scene_num}: companion close-up...", 2)
-                cimg = generate_image(_csc, scene_num, chapter_num,
-                                      suffix="c", seed_offset=700, framing=True)
-                if cimg:
-                    csrc = find_comfy_file(cimg)
-                    if csrc is not None:
-                        cdst = images_dir / cimg
-                        shutil.copy2(csrc, cdst)
-                        _write_still_sidecar(cdst, _csc)
-                        log(f"  Scene {scene_num}: companion done", 2)
 
     if not any(scene_images):
         log("No reference images generated")
@@ -11648,116 +11309,6 @@ def _produce_inner(chapter_num, preserve=False, redo_scene_num=None):
         except Exception as e:
             log(f"  [WARN] Audio plan skipped: {e}", 1)
 
-    # Phase 5: Talking heads — character-as-narrator. Only scenes WITH
-    # an on-screen character get lip-sync (voice already matches lips
-    # from Phase 5). Faceless/establishing shots keep Phase 3 clips.
-    # Failures keep the old clip.)
-    note_phase("5")  # ponytail: own phase, else 55min of lips lands on "5b" in perf
-    # ponytail: the old gate read the CONFIG STRING, so it logged "gate OK:
-    # echo engine path" four seconds before "[WARN] lip-sync disabled: pack not
-    # installed", walked 20 scenes, and reported Talking heads: 0. The FIRST
-    # fix made it fatal — which killed a finished render at Phase 5 because
-    # lip-sync is best-effort by design (every echo failure keeps the old
-    # clip). Probe once: if the engine is absent, say so loudly and SKIP the
-    # phase, which is what the render already does scene-by-scene. Fatal only
-    # if the owner flips echo_required on.
-    _echo_wanted = bool(CONFIG.get("echo_enabled", True))
-    _fal_lipsync = str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal"
-    _echo_up = _echo_wanted and (_fal_lipsync or _echo_nodes_available())
-    if _echo_wanted and not _echo_up and CONFIG.get("echo_required", False):
-        require_phase("lips", [("echo engine available", False)])
-    log("\nPhase 5: Talking-head close-ups..." + ("" if _echo_up else " (skipped: EchoMimic pack not installed)"))
-    echo_count = 0
-    echo_shots = {_shot_norm({"shot_size": s})
-                  for s in CONFIG.get("echo_shots", ["close-up", "medium"])}
-    if _echo_up and (_fal_lipsync or ensure_comfyui()):
-        for i, scene in enumerate(scenes):
-            scene_num = scene.get("scene_number", i + 1)
-            if should_stop():
-                log("Stopped by user.")
-                return None
-            if not scene.get("characters"):
-                continue
-            if _is_non_anime_style(scene):
-                continue  # no face-portrait lip-sync for faceless styles
-            has_voice = bool(scene.get("narration") or scene.get("dialogue"))
-            if not has_voice:
-                continue
-            if _shot_norm(scene) not in echo_shots:
-                continue
-            if scene_clips[i] is None or scene_images[i] is None:
-                continue
-            aud = dialogue_audios[i] if i < len(dialogue_audios) else None
-            if not aud or not Path(aud).exists():
-                continue
-            clip_path = temp / f"scene_{scene_num:02d}.mp4"
-            # _newest() returns a single path, NOT a list — indexing it with
-            # [-1] took the last CHARACTER ("g" of .png) and crashed the
-            # render after every still and clip had been paid for.
-            _comp = _newest(images_dir.glob(
-                f"ch{chapter_num:03d}_s{scene_num:02d}c_*.png"))
-            _echo_fp = _echo_fingerprint(_comp or scene_images[i], aud, scene)
-            cached = _newest(images_dir.glob(f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4"))
-            if cached and _cache_matches(cached, _echo_fp) and _decode_ok(cached):
-                shutil.copy2(cached, clip_path)
-                scene_clips[i] = clip_path
-                log(f"  Scene {scene_num}: talking head exists", 2)
-                continue
-            set_progress("talking", i, len(scenes), f"Scene {scene_num}")
-            gpu_heat_guard()
-            if should_stop():
-                return None
-            try:
-                staged_still = stage_comfy_input(_echo_fp["still"]["path"])
-                staged_wav = _stage_echo_audio(aud, scene)
-                log(f"  Scene {scene_num}: talking head...", 2)
-                echo_src = generate_lipsync_clip(staged_still, staged_wav, scene, chapter_num)
-            except Exception as e:
-                log(f"  Scene {scene_num}: EchoMimic error ({str(e)[:150]}), keeping clip", 2)
-                echo_src = None
-            if echo_src:
-                cand = find_comfy_file(echo_src)
-            else:
-                cand = None
-            if cand is None:
-                continue
-            # Encode to a scratch path and decode-check BEFORE replacing
-            # clip_path: frames_to_clip overwrites (-y), so a corrupt echo
-            # encode used to destroy the good H3 clip it was replacing.
-            _scratch = Path(f"{clip_path}.echo_tmp.mp4")
-            _echo_ok = False
-            try:
-                if str(echo_src).lower().endswith(".mp4"):
-                    # fal lipsync returns a finished mp4, not a PNG sequence:
-                    # use it directly instead of frames_to_clip.
-                    if _decode_ok(cand):
-                        shutil.copy2(cand, clip_path)
-                        _echo_ok = True
-                else:
-                    _echo_ok = frames_to_clip(cand, _scratch, fps=int(CONFIG.get("echo_fps", 24)),
-                                              max_sec=float(scenes[i].get("_dur", 0) or 0) or None) \
-                        and _decode_ok(_scratch)
-                    if _echo_ok:
-                        shutil.copy2(_scratch, clip_path)
-            finally:
-                try:
-                    _scratch.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            if _echo_ok:
-                shutil.copy2(clip_path, images_dir /
-                             f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4")
-                # Not _write_still_sidecar: the echo sidecar carries _echo_fp, which
-                # _cache_matches compares field-for-field against a freshly
-                # computed fingerprint. Atomic so a torn sidecar cannot make a
-                # valid lip clip look invalid (or the reverse).
-                dump_json_atomic(
-                    (images_dir / f"ch{chapter_num:03d}_echo{scene_num:02d}.mp4")
-                    .with_suffix(".cache.json"), _echo_fp, indent=2)
-                scene_clips[i] = clip_path
-                echo_count += 1
-                log(f"  Scene {scene_num}: done (talking head)", 2)
-    log(f"  Talking heads: {echo_count}", 1)
 
     # ponytail: fail loud on gaps — zip() in assembly silently truncates,
     # which once shipped a short episode as "complete".
@@ -12241,7 +11792,7 @@ def _export_edl(chapter_num, scenes, output_path):
         dur = float(scene.get("_dur", scene.get("_cap_dur", CONFIG["scene_duration"])))
         refs = sorted([p.name for p in images_dir.glob(f"ch{chapter_num:03d}_s{num:02d}_*.png")
                        if f"s{num:02d}b_" not in p.name and f"s{num:02d}c_" not in p.name])
-        vids = sorted([p.name for pat in ("h3", "echo", "ltx", "wan")
+        vids = sorted([p.name for pat in ("h3", "ltx", "wan")
                        for p in images_dir.glob(f"ch{chapter_num:03d}_{pat}{num:02d}.mp4")])
         aud = voice_dir / f"ch{chapter_num:03d}_s{num:02d}.wav"
         t = float(scene.get("_cap_start", t))
@@ -12271,16 +11822,13 @@ def _export_edl(chapter_num, scenes, output_path):
                 costs = json.load(f)
         except Exception:
             costs = []
-    counts = {}
-    for _kind in ("h3", "echo"):
-        counts[_kind] = sum(
-            1 for s in scenes if list(images_dir.glob(
-                f"ch{chapter_num:03d}_{_kind}{s.get('scene_number', 0):02d}.mp4")))
+    counts = {"h3": sum(
+        1 for s in scenes if list(images_dir.glob(
+            f"ch{chapter_num:03d}_h3{s.get('scene_number', 0):02d}.mp4")))}
     costs.append({"chapter": chapter_num, "novel": current_novel_id(),
                   "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
                   "scenes": len(scenes),
                   "h3_clips": counts["h3"],
-                  "echo_clips": counts["echo"],
                   "output_mb": round(output_path.stat().st_size / 1048576, 1)
                   if output_path.exists() else 0})
     costs = costs[-200:]  # qa.md: logger caps at 200 rows

@@ -68,12 +68,12 @@ builder now matches it.
 
 ## Cadence law (BINDING, post-9-17 — the wavy-video postmortem)
 
-- **One delivery cadence: 24fps.** Echo generates at 24fps (`echo_fps`).
+- **One delivery cadence: 24fps.** H3 generates at 24fps.
   `fps=` frame-drops (25→24) and frame-dups (12→24) both read as wave —
   never mix cadences and fix it in norm.
 - **Computed loops, never fixed.** Norm uses `loops=ceil(slot/clip)-1`
   (0 = no loop flag when the clip covers the slot). Fixed `-stream_loop 3`
-  restarted 0.76s talking heads 3× per scene (lip seams) and decoded long
+  restarted short clips 3× per scene (restart seams) and decoded long
   clips 4× for nothing. Per-scene clip/slot/loops land in the receipt.
 - **Cache provenance is checked.** A cached motion file under 20fps is a
   stale raw (pre-H3 era, e.g. 12fps LTX): delete once, regenerate

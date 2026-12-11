@@ -799,16 +799,18 @@ def _download_worker(item, files, stream_factory, state):
             _set(downloaded=have)
             resp_cm = stream_factory(url, headers)
             with resp_cm as resp:
+                if hasattr(resp, "raise_for_status"):
+                    resp.raise_for_status()  # never install an HTTP error body
                 if have and resp.status_code != 206:
                     have = 0  # server ignored Range: restart clean
                 elif have and resp.status_code == 206:
                     # A 206 at the wrong offset would splice two partial
-                    # downloads; restart clean when the server says where
-                    # it actually started. (No Content-Range header: trust
-                    # the 206, as before.)
+                    # downloads. Restart clean unless the server proves
+                    # it started exactly at our offset; a missing or
+                    # mismatched Content-Range cannot prove that.
                     m = re.match(r"bytes (\d+)-",
                                  resp.headers.get("content-range", ""))
-                    if m and int(m.group(1)) != have:
+                    if not m or int(m.group(1)) != have:
                         have = 0
                 total = resp.headers.get("content-length")
                 total_all = (int(total) + have) if total and str(total).isdigit() else None

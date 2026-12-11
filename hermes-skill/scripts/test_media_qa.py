@@ -169,25 +169,6 @@ class MediaQATests(unittest.TestCase):
         self.assertEqual(version.read_bytes(), b"older")
         self.assertEqual(list(output.parent.glob("*.candidate.mp4")), [])
 
-    def test_echo_frames_cover_scene_slot(self):
-        def echo(cmd, **kwargs):
-            self.assertFalse(any(arg == "5000" for arg in cmd), "echo frames must be capped at service max")
-            self.assertFalse(any("adelay=0" in str(arg) for arg in cmd))
-            self.assertFalse(any("adelay" in str(arg) for arg in cmd), "lead padding must already be in the staged wav")
-            self.assertFalse(any("stream_loop" in str(arg) for arg in cmd))
-            return self.fake_encode(cmd, **kwargs)
-        scene = {"_dur": 4.5, "_lead": 0.4, "characters": ["a"], "narration": "hello"}
-        self.assertEqual(ep._echo_frames(scene), 108)
-        self.assertEqual(ep._echo_frames({**scene, "_dur": 500}), 5000)
-        self.assertEqual(ep._echo_frames({**scene, "_dur": 0.1}), 12)
-        with patch.object(ep, "http_post_json", return_value={"prompt_id": "p"}), \
-                patch.object(httpio, "http_get", return_value={"p": {"outputs": {"6": {"images": [{"filename": "e.png"}]}}}}), \
-                patch.object(ep, "find_comfy_file", return_value=self.root / "e.png"), \
-                patch.object(ep, "frames_to_clip", side_effect=lambda src, dst, **kw: True), \
-                patch.object(ep, "stage_comfy_input", side_effect=lambda p: str(p)), \
-                patch.object(ep.subprocess, "run", side_effect=echo):
-            self.assertTrue(ep.generate_echomimic_clip("still.png", "voice.wav", scene, 1))
-
     def test_stop_prevents_publish(self):
         output = self.root / "videos" / "episode.mp4"
         output.write_bytes(b"last good")
