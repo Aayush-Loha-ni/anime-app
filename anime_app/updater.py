@@ -45,6 +45,16 @@ def auth_headers():
     return headers
 
 
+def asset_headers():
+    """Asset downloads go through the API asset URL (works public + private);
+    browser_download_url 404s for private repos once redirected."""
+    headers = {"Accept": "application/octet-stream"}
+    token = os.environ.get("ANIME_UPDATE_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def parse_release(data):
     """Shape a GitHub release JSON into the bits the UI/install need."""
     assets = {}
@@ -53,13 +63,17 @@ def parse_release(data):
             assets[a["name"]] = a
     setup = assets.get(SETUP_ASSET)
     sums = assets.get(SUMS_ASSET)
+
+    def _url(a):
+        return a.get("url") or a.get("browser_download_url")
+
     return {
         "version": str(data.get("tag_name") or "").lstrip("v"),
         "release_url": data.get("html_url"),
-        "setup": ({"name": SETUP_ASSET, "url": setup.get("browser_download_url"),
+        "setup": ({"name": SETUP_ASSET, "url": _url(setup),
                    "size": setup.get("size")}
-                  if setup and setup.get("browser_download_url") else None),
-        "sums_url": sums.get("browser_download_url") if sums else None,
+                  if setup and _url(setup) else None),
+        "sums_url": _url(sums) if sums else None,
     }
 
 
@@ -127,7 +141,7 @@ def download_verified(work_dir):
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
         with httpx.Client(timeout=httpx.Timeout(15, connect=5),
-                          headers=auth_headers(),
+                          headers=asset_headers(),
                           follow_redirects=True) as cl:
             sums_resp = cl.get(info["sums_url"])
             sums_resp.raise_for_status()
@@ -142,8 +156,8 @@ def download_verified(work_dir):
     part = dest.with_name(dest.name + ".part")
     try:
         with httpx.stream("GET", info["setup"]["url"],
-                          headers=auth_headers(), follow_redirects=True,
-                          timeout=httpx.Timeout(connect=10, read=300)) as resp:
+                          headers=asset_headers(), follow_redirects=True,
+                          timeout=httpx.Timeout(300, connect=10)) as resp:
             resp.raise_for_status()  # never install an HTTP error body
             with open(part, "wb") as f:
                 for chunk in resp.iter_bytes(1024 * 1024):

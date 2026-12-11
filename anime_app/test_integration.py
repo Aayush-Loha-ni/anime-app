@@ -290,12 +290,13 @@ class Wave2Tests(AnimeAppCase):
             "tag_name": "v9.9.9", "html_url": "https://example.test/r",
             "assets": [
                 {"name": "AnimeApp-Setup.exe",
+                 "url": "https://api.example.test/assets/1",
                  "browser_download_url": "https://example.test/s.exe",
                  "size": 12345},
                 {"name": "SHA256SUMS.txt",
-                 "browser_download_url": "https://example.test/sums"},
+                 "url": "https://api.example.test/assets/2"},
                 {"name": "AnimeApp-Portable.zip",
-                 "browser_download_url": "https://example.test/p.zip",
+                 "url": "https://api.example.test/assets/3",
                  "size": 999},
             ]}
 
@@ -326,7 +327,7 @@ class Wave2Tests(AnimeAppCase):
             self.assertTrue(d["update_available"])
             self.assertEqual(d["asset"], {
                 "name": "AnimeApp-Setup.exe",
-                "url": "https://example.test/s.exe", "size": 12345})
+                "url": "https://api.example.test/assets/1", "size": 12345})
             self.assertIn("installable", d)
 
     def test_update_install_guards_and_happy_path(self):
