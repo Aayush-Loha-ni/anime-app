@@ -97,11 +97,12 @@
   .view { animation:viewin 160ms cubic-bezier(.2,.7,.2,1); }
   .view:focus { outline:none; }
   @keyframes viewin { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
-  .create-grid { display:grid; grid-template-columns:360px minmax(0,1fr); gap:var(--sp-4); align-items:start; }
-  [data-view="create"] .create-grid { max-width:1180px; margin:0 auto; }
-  .render-card { position:sticky; top:76px; }
-  .view-narrow { max-width:1180px; margin:0 auto; }
-  .connect-grid { display:grid; grid-template-columns:minmax(0,1.45fr) minmax(300px,1fr); gap:var(--sp-4); align-items:start; max-width:1180px; margin:0 auto; }
+  /* Single scrolling column on every view: no side-by-side cells, so no
+     blank column under the shorter card (render / connect). */
+  .create-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--sp-4); max-width:900px; margin:0 auto; }
+  [data-view="create"] .create-grid > div:last-child { order:-1; }
+  .view-narrow { max-width:900px; margin:0 auto; }
+  .connect-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--sp-4); max-width:900px; margin:0 auto; }
   /* Projects tab: novel project cards, folder tiles, typed file rows. */
   .proj-card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:22px 24px; margin:0 0 var(--sp-4); }
   .proj-head { display:flex; align-items:center; gap:var(--sp-4); flex-wrap:wrap; }
@@ -258,14 +259,7 @@
   .set-group h3 { font-size:15px; font-weight:600; }
   .set-tools { position:sticky; top:56px; z-index:4; background:var(--panel); padding:var(--sp-2) 0 6px; }
   .set-nav { display:flex; gap:6px; flex-wrap:wrap; margin-top:var(--sp-2); }
-  @media (min-width: 1100px) {
-    .settings-layout { display:flex; gap:16px; }
-    .settings-layout .set-tools { width:220px; flex:none; position:sticky; top:76px; align-self:flex-start;
-      display:flex; flex-direction:column; }
-    .settings-layout .set-nav { flex-direction:column; flex-wrap:nowrap; }
-    .settings-layout .set-chip { width:100%; text-align:left; }
-    .settings-layout .set-fields { flex:1; min-width:0; }
-  }
+  /* Settings: tools bar on top, fields below — one scroll, no side column. */
   /* Job history filters + finished-episode thumbnail cards */
   .job-tools { display:flex; gap:var(--sp-2); align-items:center; flex-wrap:wrap; margin-bottom:10px; }
   .job-tools .seg { flex:none; }
