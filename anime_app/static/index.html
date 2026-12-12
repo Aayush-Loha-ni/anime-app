@@ -226,13 +226,20 @@
   .dim { color:var(--dim); font-size:13px; } .err { color:var(--err); } .okmsg { color:var(--ok); }
   tbody td.dim { text-align:center; color:var(--muted); padding:28px 16px; }
   .hidden { display:none !important; }
-  .style-gallery { display:flex; gap:var(--sp-2); overflow-x:auto; padding:6px 2px; margin-top:6px; }
-  .style-thumb { flex:0 0 84px; width:84px; padding:0; background:transparent; border:none; min-height:0; }
-  .style-thumb:hover { background:transparent; border:none; }
-  .style-thumb img { width:84px; height:56px; object-fit:cover; border-radius:6px; display:block; }
+  .style-gallery { display:flex; gap:var(--sp-2); overflow-x:auto; padding:8px 4px 10px; margin-top:6px;
+    scroll-snap-type:x proximity; scrollbar-width:thin; scrollbar-color:var(--line2) transparent; }
+  .style-gallery::-webkit-scrollbar { height:6px; }
+  .style-gallery::-webkit-scrollbar-thumb { background:var(--line2); border-radius:999px; }
+  .style-gallery::-webkit-scrollbar-track { background:transparent; }
+  .style-thumb { flex:0 0 96px; width:96px; padding:5px; background:var(--panel2); border:1px solid var(--line);
+    border-radius:10px; min-height:0; cursor:pointer; scroll-snap-align:start;
+    transition:border-color .12s ease, transform .12s ease; }
+  .style-thumb:hover { background:var(--panel2); border-color:var(--acc); transform:translateY(-1px); }
+  .style-thumb img { width:84px; height:56px; object-fit:cover; border-radius:6px; display:block; margin:0 auto; }
   .style-thumb span { display:block; font-size:11px; text-align:center; margin-top:3px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .style-thumb[aria-pressed="true"], .style-thumb[aria-checked="true"] { border-color:var(--acc); }
   .style-thumb[aria-pressed="true"] img, .style-thumb[aria-checked="true"] img { outline:2px solid var(--acc); outline-offset:2px; box-shadow:0 0 0 3px var(--acc-wash); }
-  .set-style-grid { flex:1; min-width:0; margin-top:0; flex-wrap:wrap; overflow:visible; }
+  .set-style-grid { flex:1 1 100%; min-width:0; margin-top:0; }
   #style-hover-pop { position:fixed; z-index:80; width:344px; max-width:92vw; background:var(--panel2);
     border:1px solid var(--line2); border-radius:10px; padding:8px; pointer-events:none;
     box-shadow:0 12px 32px rgba(0,0,0,.45); }
@@ -688,12 +695,20 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const ANIM_STYLES = [{k:"cinematic",label:"Cinematic anime"},{k:"retro-cel",label:"Retro 90s cel"},{k:"painterly",label:"Painterly light"},{k:"gothic",label:"Dark gothic"},{k:"noir",label:"Ink noir"},{k:"soft",label:"Soft watercolor"},{k:"chibi",label:"Chibi cute"},{k:"pixar3d",label:"Pixar-style 3D"},{k:"stickman",label:"Stickman"},{k:"flat-vector",label:"Flat vector explainer"},{k:"claymation",label:"Claymation"},{k:"pixel",label:"Pixel art 16-bit"}];
 const styleImgSrc = key => `/static/styles/${key}.jpg`;
+function scrollThumbCenter(gal, thumb, behavior) {
+  if (!gal || !thumb) return;
+  const gr = gal.getBoundingClientRect(), tr = thumb.getBoundingClientRect();
+  gal.scrollTo({left: gal.scrollLeft + (tr.left - gr.left) - (gal.clientWidth - tr.width) / 2,
+    behavior: behavior || (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth")});
+}
 function syncCreateStylePreview() {
   const v = $("ov-animation-style")?.value || "";
   const img = $("style-preview-create");
   if (img) { img.src = v ? styleImgSrc(v) : ""; img.classList.toggle("hidden", !v); }
   document.querySelectorAll("#style-gallery .style-thumb").forEach(b =>
     b.setAttribute("aria-pressed", b.dataset.style === v ? "true" : "false"));
+  scrollThumbCenter($("style-gallery"),
+    document.querySelector("#style-gallery [aria-pressed='true']"));
 }
 (function initStyleGallery() {
   const gal = $("style-gallery"); if (!gal) return;
@@ -705,6 +720,14 @@ function syncCreateStylePreview() {
   $("ov-animation-style")?.addEventListener("change", syncCreateStylePreview);
   syncCreateStylePreview();
 })();
+// Mouse-wheel over a style strip scrolls it sideways instead of the page.
+document.addEventListener("wheel", e => {
+  const gal = e.target.closest?.(".style-gallery");
+  if (!gal || gal.scrollWidth <= gal.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    gal.scrollLeft += e.deltaY; e.preventDefault();
+  }
+}, {passive: false});
 // Hover zoom: large style preview following the mouse over any style picker
 // thumbnail/preview (Create gallery, Settings grid, storyboard + Studio imgs).
 (function initStyleHoverPop() {
@@ -2103,8 +2126,11 @@ function renderSettings(schema, values) {
         const on = b === btn;
         b.setAttribute("aria-checked", on ? "true" : "false");
       });
+      scrollThumbCenter(btn.closest(".style-gallery"), btn);
     }
   });
+  scrollThumbCenter(form.querySelector(".set-style-grid"),
+    form.querySelector("[data-style-key][aria-checked='true']"), "auto");
   const sSearch = form.querySelector("#settings-search");
   if (sSearch) sSearch.addEventListener("input", () => {
     const q = sSearch.value.trim().toLowerCase();
