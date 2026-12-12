@@ -4,7 +4,17 @@ Turn novel chapters into finished anime episodes — locally, with your own AI m
 One installable Windows app: create/import chapters → script → character stills →
 voice acting → animated clips → assembled episode with captions, publish kit included.
 
-![Creator app](docs/shots/creator.jpg)
+![Creator app — light theme](docs/shots/creator-light.png)
+![Creator app — dark theme](docs/shots/creator-dark.png)
+
+## Made with Anime Creator
+
+[![He Defeated Amon, Stole His Power, and Entered the World of Lord of Mysteries!](https://i.ytimg.com/vi/sbzHqebfJE8/hqdefault.jpg)](https://www.youtube.com/watch?v=sbzHqebfJE8)
+
+**[He Defeated Amon, Stole His Power, and Entered the World of Lord of Mysteries!](https://www.youtube.com/watch?v=sbzHqebfJE8)** — [OtakuFictionTales](https://www.youtube.com/@OtakuFictionTales)
+
+A full episode rendered locally with Anime Creator's own models — local LLM script,
+Qwen-Image stills, MiniMax H3 animated clips, Qwen3-TTS voice. No cloud rendering.
 
 ## Download & install
 
@@ -56,11 +66,17 @@ chapters, and press **Generate**.
   with one-click native resolution. Left sub-menu jumps between panels.
 - **Settings** — all pipeline settings grouped (Video/Voice/Audio/Look/Advanced/APIs/Publish/Expert)
   with search, one-click presets (Fast draft / Balanced / Best quality), per-character
-  voice speeds and pronunciations, and a **visual animation-style picker**.
+  voice speeds and pronunciations, and a **visual animation-style picker
+  (horizontal scroll strip — scroll sideways, click to apply)**.
 - **Animation styles (12)** — Cinematic, Retro 90s cel, Painterly, Dark gothic, Ink noir,
   Soft watercolor, **Chibi cute**, **Pixar-style 3D**, **Stickman**, **Flat vector explainer**,
   **Claymation**, and **Pixel art 16-bit** — each with a reference thumbnail (the original
   seven rendered by the pipeline itself); hover any thumbnail in Create/Storyboard/Studio/Settings to see it big.
+  Styles are picked from a horizontally scrolling thumbnail strip in Settings and Create.
+- **Stable characters on long scenes** — long narration renders as ~5-second shots
+  (front → medium close-up → faceless detail insert → three-quarter angle), each
+  re-anchored to the scene's approved keyframe, so faces hold across cuts instead
+  of drifting through one long generation.
 - **Connect models** — first-run detection wizard for llama.cpp/ComfyUI/TTS, model
   downloads, voice preview and narrator-voice change, cost tracking, update checks.
 - **Desktop app** — native window (Tauri) with an embedded Python runtime; attaches to a
@@ -73,7 +89,8 @@ chapters, and press **Generate**.
   TikTok natively; Facebook and X via an Upload-Post account you link. Sign-in tokens live
   in `~/.anime_pipeline_publish.json`, never in the app.
 - Light/dark themes (follows your OS on first run), `Ctrl+K` command palette,
-  keyboard shortcuts `1–7`, fully local by default — nothing leaves your machine except an
+  keyboard shortcuts `1–7`, one scrolling layout on every view (no blank gaps),
+  fully local by default — nothing leaves your machine except an
   optional update check, hosted APIs you opt into, and whatever *you* publish.
 
 ## How it works
