@@ -1923,6 +1923,8 @@ def ensure_services(auto_start=True, wait_s=180):
     if all(status.values()) or not auto_start:
         for k, v in status.items():
             log(f"[{'OK' if v else 'FAIL'}] {k}")
+        if status.get("comfyui"):
+            _capture_comfy_launch()
         result = (all(status.values()), status)
         if auto_start is False:
             _svc_cache_ep.update(ts=time.time(), data=result)
@@ -1981,6 +1983,8 @@ def ensure_services(auto_start=True, wait_s=180):
     if missing:
         log(f"Unrecovered modes: {missing} "
             f"({'; '.join(FAILURE_MODES.get(m + '_down', ('?', '?'))[1] for m in missing)})")
+    if status.get("comfyui"):
+        _capture_comfy_launch()
     result = (all(status.values()), status)
     _svc_cache_ep.update(ts=time.time(), data=result)
     return result
@@ -3158,6 +3162,34 @@ def _recall_comfy_launch():
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return None, None
+
+
+_COMFY_LAUNCH_RECORDED = False
+
+
+def _capture_comfy_launch():
+    """Record the running backend's argv once per process.
+
+    Crash recovery (_recall_comfy_launch) can only relaunch what was
+    recorded while the server was alive, but the only recorder was
+    restart-while-alive — a cold-started backend that later died left
+    recovery blind: recall empty, Desktop-shell fallback never respawns
+    the backend (ch015 app render died at scene 12 exactly this way).
+    Attempt once per process; the record file persists across processes.
+    """
+    global _COMFY_LAUNCH_RECORDED
+    if _COMFY_LAUNCH_RECORDED:
+        return
+    _COMFY_LAUNCH_RECORDED = True
+    try:
+        pid, cmd = _comfy_owner_cmd()
+        if not pid:
+            return
+        argv, cwd = _comfy_argv(cmd)
+        if argv:
+            _remember_comfy_launch(argv, cwd)
+    except Exception:
+        pass
 
 
 def restart_comfyui(why="", wait_s=240):

@@ -76,6 +76,23 @@ class LlmLaunchGuardTests(unittest.TestCase):
                          "still loading - it loses the bind race and strands "
                          "its model in RAM")
 
+    def test_healthy_comfy_launch_is_recorded_once(self):
+        # Regression (ch015 app render): ComfyUI died mid-clips and crash
+        # recovery found no recorded launch to recall, because nothing
+        # recorded a cold-started backend while it was alive. Capture
+        # must record from the live owner cmdline, once per process.
+        with patch.object(ep, "_COMFY_LAUNCH_RECORDED", False), \
+                patch.object(ep, "_comfy_owner_cmd",
+                             return_value=(4242, '"py" main.py --port 8188')) as owner, \
+                patch.object(ep, "_comfy_argv",
+                             return_value=(["py", "main.py"], "C:/comfy")) as argv_m, \
+                patch.object(ep, "_remember_comfy_launch") as remember:
+            ep._capture_comfy_launch()
+            ep._capture_comfy_launch()
+        owner.assert_called_once()
+        argv_m.assert_called_once()
+        remember.assert_called_once_with(["py", "main.py"], "C:/comfy")
+
     def test_llm_is_launched_when_no_server_exists(self):
         with patch.object(ep, "llm_health", return_value=False), \
                 patch.object(httpio, "http_get", return_value={"status": "ok",
