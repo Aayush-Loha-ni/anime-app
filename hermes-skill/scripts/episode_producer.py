@@ -3482,6 +3482,12 @@ def _h3_vram_gate():
     re-measure -> restart only if STILL over. Raises exactly as the old
     inline block did when the restart itself fails.
     """
+    # The clip phase needs no LLM (vision grading is deferred past
+    # assembly, which re-ensures services). A resident llama inflates the
+    # board-total fallback measurement and provokes a pointless ComfyUI
+    # restart whose relaunch races the just-freed VRAM (ch015 continue
+    # died exactly there: board total 4517 MiB was mostly llama).
+    unload_llm()
     resident = _measured_resident_mib()
     if resident is None or resident <= _H3_HEADROOM_MIN_MIB:
         return

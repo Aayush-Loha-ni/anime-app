@@ -103,6 +103,21 @@ class LlmLaunchGuardTests(unittest.TestCase):
         self.assertTrue(launch.called)
 
 
+class H3VramGateTests(unittest.TestCase):
+    def test_gate_unloads_llm_before_measuring(self):
+        # Regression (ch015 continue): resident llama inflated the
+        # board-total fallback measurement past the headroom threshold,
+        # provoking a ComfyUI restart that cannot free llama VRAM and
+        # whose relaunch raced the teardown. The clip phase needs no
+        # LLM, so the gate must unload it before measuring.
+        with patch.object(ep, "unload_llm") as unload, \
+                patch.object(ep, "_measured_resident_mib",
+                             return_value=500) as measure:
+            ep._h3_vram_gate()
+        unload.assert_called_once()
+        measure.assert_called_once()
+
+
 class ShotDiversityTests(unittest.TestCase):
     """The diversity enforcer must SPREAD the pool, not fill it front to back.
 
