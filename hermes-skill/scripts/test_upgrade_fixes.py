@@ -1014,6 +1014,20 @@ class ContinuityRelayTests(unittest.TestCase):
         for token in ("face", "hair", "wardrobe", "lighting"):
             self.assertIn(token, roles)
 
+    def test_anchor_adds_second_reference_and_names_its_job(self):
+        refs, roles = ep._h3_references("keyframe.png", None, "main.png")
+        self.assertEqual(set(refs), {"ref_image_1", "ref_image_2"})
+        self.assertEqual(refs["ref_image_2"], ["3", 0])
+        self.assertIn("identity anchor", roles)
+        self.assertIn("same character", roles)
+
+    def test_relay_wins_over_anchor_when_both_staged(self):
+        refs, roles = ep._h3_references("keyframe.png", "prev.png",
+                                        "main.png")
+        self.assertEqual(set(refs), {"ref_image_1", "ref_image_2"})
+        self.assertIn("final frame of the previous shot", roles)
+        self.assertNotIn("identity anchor", roles)
+
     def test_relay_node_id_does_not_collide_with_a_sampler_node(self):
         """Node "3" is the relay LoadImage. Parking it on an id the workflow
         also assigns meant workflow.update() clobbered it and the second

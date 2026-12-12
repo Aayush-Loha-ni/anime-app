@@ -1553,6 +1553,12 @@ SETTINGS_SCHEMA = [
              "the face, hair, wardrobe and lighting carry across cuts. ON = "
              "fewer identity jumps; OFF = slightly faster.",
      "type": "bool"},
+    {"key": "h3_chunk_anchor", "group": "Look", "label": "Chunk identity anchor",
+     "hint": "Chunked clips: give every chunk after the first the scene's "
+             "main still as a second H3 reference, so the same face is "
+             "re-anchored at every angle change. ON = less identity drift "
+             "between chunks; OFF = slightly faster.",
+     "type": "bool"},
     # Hosted APIs (optional): each service falls back to its local default
     # when its provider key is unset/comfyui/local, so local-only installs
     # are unaffected. Placed last in the schema: renderSettings appends the

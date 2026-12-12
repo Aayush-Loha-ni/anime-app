@@ -268,6 +268,11 @@ def load_config():
         # (<Picture 2>) so identity/lighting carry across cuts. Costs one
         # extra reference encode per clip; disable to go back to single-ref.
         "h3_continuity_relay": True,
+        # Chunked clips: chunks >=1 also get the scene's main still as
+        # <Picture 2> (identity anchor), instead of trusting their own
+        # freshly rolled T2I still alone. Measured H3 practice: a reference
+        # in every clip is what lets identity return after angle changes.
+        "h3_chunk_anchor": True,
         # Temporal luminance smoothing on generated clips (ffmpeg deflicker).
         # Safe: measured on the 19 real H3 clips of ch001 it moved episode
         # mean luma by -0.33 and preserved scene ordering exactly (r=1.000).
@@ -6129,7 +6134,7 @@ def _extract_last_frame(clip_path, dest):
     return None
 
 
-def _h3_references(image_path, relay_frame=None):
+def _h3_references(image_path, relay_frame=None, anchor_frame=None):
     """Build the ref_images dict + the per-reference role sentences.
 
     MiniMax H3's ReferenceToVideo node takes up to 9 reference images in a
@@ -6154,6 +6159,18 @@ def _h3_references(image_path, relay_frame=None):
         roles += (" <Picture 2> is the final frame of the previous shot — "
                   "continue from it: the same face, hair, wardrobe, lighting "
                   "and environment, no new character.")
+    elif anchor_frame:
+        # Same node 3 slot as the relay (never both). The anchor is this
+        # scene's own approved main still: <Picture 1> (this chunk's still)
+        # sets the new angle, <Picture 2> pins WHO it is — the identity
+        # carry the relay used to provide, without forcing continuity of
+        # the previous chunk's framing.
+        refs["ref_image_2"] = ["3", 0]
+        roles += (" <Picture 2> is the approved keyframe of this same "
+                  "scene — identity anchor: the same character's exact "
+                  "face, hair, wardrobe and lighting as in <Picture 1>, "
+                  "even though this shot's camera angle differs. Keep "
+                  "that identity; only the angle changes.")
     return refs, roles
 
 
@@ -6435,7 +6452,7 @@ def _adopt_cached_clip(scene, scene_num, existing_video, still_path, relay,
 
 def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=None,
                           length=None, seed_offset=0, relay_frame=None,
-                          prompt_extra=""):
+                          prompt_extra="", anchor_frame=None):
     """Hosted fal clip. Bare mp4 filename in the ComfyUI output dir.
 
     Failures raise RuntimeError, exactly like a local _try_h3_clip failure,
@@ -6451,6 +6468,8 @@ def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=Non
             raise RuntimeError(f"fal H3: staged still not found in ComfyUI input dirs: {image_path}")
         if relay_frame:
             log("  [fal] continuity relay frame dropped for hosted clip", 2)
+        if anchor_frame:
+            log("  [fal] chunk identity anchor dropped for hosted clip", 2)
         image_url = _fal_upload_file(still)
         scene_num = scene.get("scene_number", 1)
         seed = 9000 + chapter_num * 100 + scene_num + seed_offset
@@ -6492,13 +6511,15 @@ def _generate_h3_clip_fal(image_path, scene, chapter_num, width=None, height=Non
 
 
 def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, length=None,
-                     seed_offset=0, relay_frame=None, prompt_extra=""):
+                     seed_offset=0, relay_frame=None, prompt_extra="",
+                     anchor_frame=None):
     """Generate H3 Ref2VA clip with quality tier + OOM fallback."""
     if str(CONFIG.get("video_provider", "comfyui") or "comfyui") == "fal":
         return _generate_h3_clip_fal(image_path, scene, chapter_num,
                                      width=width, height=height, length=length,
                                      seed_offset=seed_offset, relay_frame=relay_frame,
-                                     prompt_extra=prompt_extra)
+                                     prompt_extra=prompt_extra,
+                                     anchor_frame=anchor_frame)
     # ponytail: remember whether the caller pinned the dims. The old
     # fallback re-called _try_h3_clip with the SAME width/height, so an OOM
     # at 1280x720 dropped steps and frames but kept the resolution that
@@ -6510,24 +6531,28 @@ def generate_h3_clip(image_path, scene, chapter_num, width=None, height=None, le
     fallback = CONFIG.get("_yaml_fallback", True)
     try:
         return _try_h3_clip(image_path, scene, chapter_num, quality, width, height,
-                            length, seed_offset, relay_frame, prompt_extra)
+                            length, seed_offset, relay_frame, prompt_extra,
+                            anchor_frame=anchor_frame)
     except (RuntimeError, MemoryError, ConnectionError) as e:
         if fallback and quality == "final":
             fw, fh = (width, height) if explicit_dims else h3_dims("fast")
             log(f"  [H3] OOM/error on final tier: {e} — falling back to fast "
                 f"({fw}x{fh})")
             return _try_h3_clip(image_path, scene, chapter_num, "fast", fw, fh,
-                                length, seed_offset, relay_frame, prompt_extra)
+                                length, seed_offset, relay_frame, prompt_extra,
+                                anchor_frame=anchor_frame)
         raise
 
 
 def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
-                 seed_offset=0, relay_frame=None, prompt_extra=""):
+                 seed_offset=0, relay_frame=None, prompt_extra="",
+                 anchor_frame=None):
     """Internal: try H3 Ref2VA clip. Returns filename or raises.
 
     Graph: UNETLoader(int8) + turbo LoRA (model-only) ->
     MiniMaxH3ReferenceToVideo(this shot's keyframe as <Picture 1>, plus the
-    previous shot's last frame as <Picture 2> when a relay frame is staged) ->
+    previous shot's last frame as <Picture 2> when a relay frame is staged,
+    or this scene's main still as identity anchor in chunked clips) ->
     the official sampler chain (RandomNoise/BasicGuider/KSamplerSelect/
     BasicScheduler/SamplerCustomAdvanced, res_multistep+simple, 4 steps) ->
     VAEDecode + VAEDecodeAudio -> CreateVideo -> SaveVideo. H3 also generates
@@ -6580,14 +6605,16 @@ def _try_h3_clip(image_path, scene, chapter_num, quality, width, height, length,
         workflow["8"] = {"class_type": "VAELoader", "inputs": {"vae_name": audio_vae}}
     workflow, _mref, _cref = _h3_lora_chain(workflow, ["1", 0], ["0", 0],
                                             tier=(quality or "fast"))
-    # Continuity relay: node "3" loads the previous shot's final frame as
-    # <Picture 2>. Only wired when a relay frame was actually staged.
+    # Continuity relay / chunk anchor: node "3" loads the second reference
+    # (previous shot's final frame, or the scene main still as identity
+    # anchor) as <Picture 2>. Only wired when one was actually staged.
     # ponytail: "3" is the free slot — "5" is the sampler and workflow.update()
     # below would clobber a LoadImage parked there.
-    if relay_frame:
+    _second_ref = relay_frame or anchor_frame
+    if _second_ref:
         workflow["3"] = {"class_type": "LoadImage",
-                         "inputs": {"image": str(relay_frame)}}
-    _refs, _roles = _h3_references(image_path, relay_frame)
+                         "inputs": {"image": str(_second_ref)}}
+    _refs, _roles = _h3_references(image_path, relay_frame, anchor_frame)
     _h3_inputs = {"clip": _cref, "vae": ["7", 0],
                   "prompt": f"{_roles} {prompt_text}",
                   "width": width, "height": height, "length": length,
@@ -6638,6 +6665,11 @@ def _clip_strategy():
     """Normalized clip_strategy setting; unknown values fall back to chunked."""
     _s = str(CONFIG.get("clip_strategy", "chunked") or "chunked").strip().lower()
     return _s if _s in ("chunked", "limited", "native") else "chunked"
+
+
+def _chunk_anchor_on():
+    """Main-still identity anchor on chunked clips >=1 (h3_chunk_anchor)."""
+    return bool(CONFIG.get("h3_chunk_anchor", True))
 
 
 def _snap_h3_frames(n):
@@ -6755,16 +6787,21 @@ def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
     chunks = [_one(0, durations[0])]
     for idx in range(1, len(durations)):
         dur = durations[idx]
+        # No tight close-up in the rotation: a face filling the frame
+        # drifts in ~3s on H3, under the ~chunk_seconds a chunk runs.
+        # Medium-close (chunk 1) and faceless inserts survive the length;
+        # the insert is also the diversity beat (hands/props/setting).
         if idx == 1 and has_cast:
-            angle, sk, side = "close-up", "closeup", ""
-            extra = ", tight close-up framing, camera slowly pushes in toward the subject"
+            angle, sk, side = "medium close-up", "medclose", ""
+            extra = ", medium close-up framing, camera slowly pushes in toward the subject"
         elif idx == 2:
+            angle, sk, side = "insert", "insert", ""
+            extra = (", detail insert shot on hands and foreground objects, "
+                     "no faces in frame, camera slowly pushes in")
+        elif idx == 3:
             angle, sk, side = "three-quarter", "angled", odd_side
             extra = (f", three-quarter view from the {side}, camera gently "
                      f"arcs from the {side} toward the front")
-        elif idx == 3 and has_cast:
-            angle, sk, side = "close-up", "closeup", ""
-            extra = ", close-up framing with a subtle handheld drift"
         elif idx == 1 or idx % 2 == 1:
             angle, sk, side = "three-quarter", "angled", even_side
             extra = (f", three-quarter view from the {side}, camera gently "
@@ -6798,7 +6835,8 @@ def _chunk_plan_signature(plan, chunk_stills):
             _fp = None
         items.append([ch["index"], ch["kind"], ch["frames"], ch["angle"],
                       ch["prompt_extra"], _fp])
-    raw = json.dumps({"strategy": _clip_strategy(), "chunks": items},
+    raw = json.dumps({"strategy": _clip_strategy(),
+                      "chunk_anchor": _chunk_anchor_on(), "chunks": items},
                      sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -6808,15 +6846,29 @@ def _chunk_still_copy(scene, chunk):
 
     A dict copy with shot_size / image_prompt overridden, generated by
     the normal still path and cached by its sidecar fingerprint.
-    Close-up chunks use the "c" still family; angled chunks get their
-    own k{index} stills.
+    Medium-close chunks use the "m{index}" still family, inserts "i{index}";
+    angled chunks get their own k{index} stills.
     """
     c = dict(scene)
-    if chunk.get("still_kind") == "closeup":
-        c["shot_size"] = "close-up"
+    if chunk.get("still_kind") == "medclose":
+        c["shot_size"] = "medium"
         c["image_prompt"] = ((scene.get("image_prompt", "")
-                              + ", close-up face portrait, face clearly visible"))
-        return c, "c"
+                              + ", medium close-up portrait, chest-up, "
+                                "face clearly visible, not filling the frame"))
+        return c, f"m{int(chunk.get('index', 1))}"
+    if chunk.get("still_kind") == "insert":
+        # Faceless beat: no cast, so no bible face tags enter the prompt.
+        c["characters"] = []
+        c["shot_size"] = "close-up"
+        _focus = (props_for_scene(scene) or scene.get("location")
+                  or "the foreground objects and setting of the scene")
+        c["image_prompt"] = (f"detail insert shot of {_focus}, hands and "
+                             "foreground objects in sharp detail, detailed "
+                             "setting, no people in frame, no faces")
+        c["negative_prompt"] = ((scene.get("negative_prompt", "") or "")
+                                + ", face, portrait, person, people, "
+                                  "looking at viewer")
+        return c, f"i{int(chunk.get('index', 2))}"
     side = chunk.get("side") or "left"
     c["shot_size"] = "medium"
     c["angle"] = f"three-quarter view from the {side}"
@@ -6891,9 +6943,11 @@ def _render_chunked_scene_clip(scene, scene_num, chapter_num, temp_dir,
     """Render an endpoint-planned chunked scene clip; concat to one mp4.
 
     Each chunk renders from its own planned-angle still. Chunk 0 gets the
-    continuity relay; later chunks get none — the angle changed on
-    purpose, so the previous chunk's last frame would fight the new
-    angle. Returns the concatenated mp4 path, or None on any failure
+    continuity relay; later chunks get the scene's main still as identity
+    anchor (<Picture 2>) instead of the previous chunk's last frame — the
+    angle changed on purpose, so last-frame continuity would fight it, but
+    the anchor keeps every chunk's face the same approved character.
+    Returns the concatenated mp4 path, or None on any failure
     (the caller falls back to a single long generation).
     """
     fps = int(_h3_cfg(str(CONFIG.get("quality", "fast") or "fast")).get("fps") or 24)
@@ -6930,6 +6984,8 @@ def _render_chunked_scene_clip(scene, scene_num, chapter_num, temp_dir,
                         staged, scene, chapter_num, length=int(chunk["frames"]),
                         seed_offset=idx * 131 + attempt * 977,
                         relay_frame=relay0 if idx == 0 else None,
+                        anchor_frame=(main_still if idx > 0
+                                      and _chunk_anchor_on() else None),
                         prompt_extra=chunk.get("prompt_extra", ""))
                 except Exception as e:
                     _dead = ("unreachable" in str(e).lower() or "10061" in str(e))

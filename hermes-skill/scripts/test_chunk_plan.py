@@ -43,9 +43,12 @@ class ChunkPlanTests(_CapPatch, unittest.TestCase):
                                    chunk_seconds=5.0)
         self.assertEqual(len(plan), 2)
         self.assertAlmostEqual(sum(c["duration"] for c in plan), 10.0)
-        self.assertEqual(plan[1]["angle"], "close-up")
-        self.assertEqual(plan[1]["still_kind"], "closeup")
-        self.assertIn("close-up", plan[1]["prompt_extra"])
+        # Medium close-up, not tight: a face filling the frame drifts in
+        # ~3s on H3, under the ~5s a chunk runs.
+        self.assertEqual(plan[1]["angle"], "medium close-up")
+        self.assertEqual(plan[1]["still_kind"], "medclose")
+        self.assertIn("medium close-up", plan[1]["prompt_extra"])
+        self.assertNotIn("tight", plan[1]["prompt_extra"])
 
     def test_chunked_no_cast_uses_angled_not_closeup(self):
         plan = ep._clip_chunk_plan(_scene(10.0, cast=False),
@@ -58,7 +61,18 @@ class ChunkPlanTests(_CapPatch, unittest.TestCase):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="limited",
                                    chunk_seconds=3.0)
         self.assertEqual([c["kind"] for c in plan], ["gen", "hold", "gen"])
-        self.assertEqual(plan[2]["still_kind"], "angled")
+        self.assertEqual(plan[2]["still_kind"], "insert")
+
+    def test_rotation_never_repeats_tight_closeup(self):
+        # 25s -> 5 chunks: main, medium-close, faceless insert,
+        # three-quarter, wider front. No tight close-up anywhere: at
+        # ~5s per chunk it outlives its ~3s drift-free window on H3.
+        plan = ep._clip_chunk_plan(_scene(25.0), strategy="chunked",
+                                   chunk_seconds=5.0)
+        self.assertEqual([c["still_kind"] for c in plan],
+                         ["main", "medclose", "insert", "angled", "main"])
+        self.assertNotIn("closeup", [c["still_kind"] for c in plan])
+        self.assertIn("no faces", plan[2]["prompt_extra"])
 
     def test_short_slot_stays_single(self):
         plan = ep._clip_chunk_plan(_scene(4.0), strategy="chunked",
@@ -151,20 +165,42 @@ class ChunkSignatureTests(_CapPatch, unittest.TestCase):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="native")
         self.assertIsNone(ep._chunk_plan_signature(plan, [None]))
 
+    def test_signature_tracks_anchor_setting(self):
+        # Anchoring changes what the generator sees, so flipping it must
+        # retire cached chunked clips instead of adopting unanchored ones.
+        plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
+                                   chunk_seconds=5.0)
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td) / "a.png"
+            a.write_bytes(b"aaa")
+            on = ep._chunk_plan_signature(plan, [a, a])
+            with mock.patch.dict(ep.CONFIG, {"h3_chunk_anchor": False}):
+                off = ep._chunk_plan_signature(plan, [a, a])
+            self.assertNotEqual(on, off)
+
 
 class ChunkStillCopyTests(_CapPatch, unittest.TestCase):
-    def test_closeup_copy_uses_companion_family(self):
+    def test_medclose_copy_uses_own_family(self):
         plan = ep._clip_chunk_plan(_scene(10.0), strategy="chunked",
                                    chunk_seconds=5.0)
         copy, suffix = ep._chunk_still_copy(_scene(10.0), plan[1])
-        self.assertEqual(suffix, "c")
-        self.assertEqual(copy["shot_size"], "close-up")
+        self.assertEqual(suffix, "m1")
+        self.assertEqual(copy["shot_size"], "medium")
+
+    def test_insert_copy_is_faceless(self):
+        plan = ep._clip_chunk_plan(_scene(15.0), strategy="chunked",
+                                   chunk_seconds=5.0)
+        copy, suffix = ep._chunk_still_copy(_scene(15.0), plan[2])
+        self.assertEqual(suffix, "i2")
+        self.assertEqual(copy["characters"], [])
+        self.assertIn("no faces", copy["image_prompt"])
+        self.assertIn("face", copy["negative_prompt"])
 
     def test_angled_copy_gets_own_suffix(self):
-        plan = ep._clip_chunk_plan(_scene(10.0), strategy="limited",
-                                   chunk_seconds=3.0)
-        copy, suffix = ep._chunk_still_copy(_scene(10.0), plan[2])
-        self.assertEqual(suffix, "k2")
+        plan = ep._clip_chunk_plan(_scene(20.0), strategy="chunked",
+                                   chunk_seconds=5.0)
+        copy, suffix = ep._chunk_still_copy(_scene(20.0), plan[3])
+        self.assertEqual(suffix, "k3")
         self.assertIn("three-quarter", copy["image_prompt"])
 
 
@@ -297,6 +333,20 @@ class ChunkRenderTests(unittest.TestCase):
         self.assertEqual(self.calls[1].get("prompt_extra"), "EXTRA")
         dur = ep.video_fps_duration(out)[1]
         self.assertTrue(3.7 <= dur <= 4.3, dur)
+
+    def test_later_chunks_get_main_still_anchor(self):
+        # Identity anchor: chunk 0 alone uses the relay slot; chunks >=1
+        # get the scene's main still as <Picture 2> instead of nothing.
+        out = self._render()
+        self.assertIsNotNone(out)
+        self.assertIsNone(self.calls[0].get("anchor_frame"))
+        self.assertEqual(self.calls[1].get("anchor_frame"), self.stills[0])
+
+    def test_anchor_off_passes_no_anchor(self):
+        with mock.patch.dict(ep.CONFIG, {"h3_chunk_anchor": False}):
+            out = self._render()
+        self.assertIsNotNone(out)
+        self.assertIsNone(self.calls[1].get("anchor_frame"))
 
     def test_chunk_render_grade_crash_returns_none_not_raise(self):
         out = self._render(grade_side_effect=RuntimeError("grade boom"))
