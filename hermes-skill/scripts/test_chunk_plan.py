@@ -122,6 +122,15 @@ class SentenceChunkTests(_CapPatch, unittest.TestCase):
         self.assertAlmostEqual(plan[1]["duration"], 8.0, places=1)
         self.assertAlmostEqual(sum(c["duration"] for c in plan), 12.0)
 
+    def test_long_medclose_chunk_demotes_to_angled(self):
+        # Sentence grouping stretches chunk 1 to 8s — past the measured
+        # ~6s waist-up drift limit. It demotes to three-quarter (face
+        # smaller/turned) instead of holding a medium close-up that long.
+        plan = ep._clip_chunk_plan(_sent_scene(12.0, 3), strategy="chunked",
+                                   chunk_seconds=5.0)
+        self.assertEqual(plan[1]["still_kind"], "angled")
+        self.assertAlmostEqual(plan[1]["duration"], 8.0, places=1)
+
     def test_single_sentence_falls_back_to_equal_split(self):
         # No internal boundary exists; the balanced split is unchanged.
         plan = ep._clip_chunk_plan(_sent_scene(10.0, 1), strategy="chunked",
@@ -270,7 +279,7 @@ class ChunkRenderTests(unittest.TestCase):
         self.addCleanup(self.td.cleanup)
         self.dir = Path(self.td.name)
         self.fakes, self.fake_map = [], {}
-        for i in range(2):
+        for i in range(3):
             f = self.dir / f"fake{i}.mp4"
             r = subprocess.run(
                 [self.ff, "-y", "-f", "lavfi", "-i",
@@ -347,6 +356,28 @@ class ChunkRenderTests(unittest.TestCase):
             out = self._render()
         self.assertIsNotNone(out)
         self.assertIsNone(self.calls[1].get("anchor_frame"))
+
+    def test_insert_chunk_gets_no_anchor(self):
+        # Inserts are faceless beats: feeding them the main-still face
+        # anchor pulls a person into the prop shot. Angled chunks keep it.
+        extra = self.dir / "c.png"
+        extra.write_bytes(b"x")
+        self.stills = self.stills + [extra]
+        self.plan = [
+            {"index": 0, "duration": 2.0, "frames": 48, "kind": "gen",
+             "angle": "front", "still_kind": "main", "side": "",
+             "prompt_extra": ""},
+            {"index": 1, "duration": 2.0, "frames": 48, "kind": "gen",
+             "angle": "insert", "still_kind": "insert", "side": "",
+             "prompt_extra": ""},
+            {"index": 2, "duration": 2.0, "frames": 48, "kind": "gen",
+             "angle": "three-quarter", "still_kind": "angled",
+             "side": "left", "prompt_extra": ""},
+        ]
+        out = self._render()
+        self.assertIsNotNone(out)
+        self.assertIsNone(self.calls[1].get("anchor_frame"))
+        self.assertEqual(self.calls[2].get("anchor_frame"), self.stills[0])
 
     def test_chunk_render_grade_crash_returns_none_not_raise(self):
         out = self._render(grade_side_effect=RuntimeError("grade boom"))

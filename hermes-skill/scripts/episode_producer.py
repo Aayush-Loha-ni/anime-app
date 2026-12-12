@@ -6147,6 +6147,11 @@ def _h3_references(image_path, relay_frame=None, anchor_frame=None):
     identity anchor); <Picture 2> is the previous shot's final frame, whose
     face / hair / wardrobe / lighting must carry forward. Without a job
     description the encoder has no idea which reference means what.
+
+    Chunked clips instead pass anchor_frame: <Picture 2> is then this
+    scene's own approved main still, pinning identity across the scene's
+    angle changes while <Picture 1> sets the new angle. Relay wins when
+    both are staged (chunk 0 of a chunked scene).
     """
     refs = {"ref_image_1": ["4", 0]}
     roles = ("<Picture 1> is this shot's keyframe: it sets the composition, "
@@ -6791,7 +6796,10 @@ def _clip_chunk_plan(scene, strategy=None, chunk_seconds=None):
         # drifts in ~3s on H3, under the ~chunk_seconds a chunk runs.
         # Medium-close (chunk 1) and faceless inserts survive the length;
         # the insert is also the diversity beat (hands/props/setting).
-        if idx == 1 and has_cast:
+        # Past ~6s even waist-up drifts (measured), and sentence grouping
+        # can stretch chunk 1 to ~8s — then it demotes to three-quarter
+        # via the odd-chunk branch below.
+        if idx == 1 and has_cast and dur <= 6.0:
             angle, sk, side = "medium close-up", "medclose", ""
             extra = ", medium close-up framing, camera slowly pushes in toward the subject"
         elif idx == 2:
@@ -6984,7 +6992,10 @@ def _render_chunked_scene_clip(scene, scene_num, chapter_num, temp_dir,
                         staged, scene, chapter_num, length=int(chunk["frames"]),
                         seed_offset=idx * 131 + attempt * 977,
                         relay_frame=relay0 if idx == 0 else None,
+                        # Inserts are faceless beats: anchoring them to a
+                        # face still pulls a person into the prop shot.
                         anchor_frame=(main_still if idx > 0
+                                      and chunk.get("still_kind") != "insert"
                                       and _chunk_anchor_on() else None),
                         prompt_extra=chunk.get("prompt_extra", ""))
                 except Exception as e:

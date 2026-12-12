@@ -1092,6 +1092,35 @@ class ContinuityRelayTests(unittest.TestCase):
         # "max" can distort identity per the H3 docs
         self.assertEqual(node2["inputs"]["ref_image_size"], "match")
 
+    def test_anchor_wires_loadimage_node_3_and_names_its_job(self):
+        """The anchor must land on node "3" as ref_image_2 with its role
+        text in the built prompt — the refs-dict test alone would pass
+        even if _try_h3_clip wired the wrong thing."""
+        captured = {}
+
+        def fake_post(url, payload, timeout=60):
+            captured["wf"] = payload["prompt"]
+            return {"prompt_id": "x"}
+
+        with mock.patch.object(ep, "http_post_json", fake_post), \
+             mock.patch.object(ep, "_comfy_wait", lambda *a, **k: {"outputs": {}}), \
+             mock.patch.object(ep, "_comfy_output_filename", lambda e: "out.mp4"), \
+             mock.patch.object(ep, "_h3_lora_chain",
+                               lambda wf, m, c, start_id=20, tier="fast": (wf, m, c)), \
+             mock.patch.object(ep, "stage_comfy_input", lambda p: str(p)):
+            ep._try_h3_clip("keyframe.png", {"scene_number": 1}, 1, "fast",
+                            960, 544, 124, 0, None, "",
+                            anchor_frame="main.png")
+        wf = captured["wf"]
+        self.assertEqual(wf["3"]["class_type"], "LoadImage")
+        self.assertEqual(wf["3"]["inputs"]["image"], "main.png")
+        node2 = wf["2"]
+        self.assertEqual(node2["inputs"]["ref_images"]["ref_image_2"],
+                         ["3", 0])
+        self.assertIn("identity anchor", node2["inputs"]["prompt"])
+        self.assertNotIn("final frame of the previous shot",
+                         node2["inputs"]["prompt"])
+
     def test_no_relay_leaves_node_3_unwired(self):
         from unittest import mock
         captured = {}
